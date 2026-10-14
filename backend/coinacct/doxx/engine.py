@@ -181,7 +181,7 @@ def doxx(
                 kept = tags.get(outpoint, {}).get(k)
                 if kept is None or _stronger(value, kept):
                     suppressed.setdefault(outpoint, {})[k] = value
-    known = {(r.outpoint, r.entity) for r in received} | removed
+    known = {(r.outpoint, r.entity) for r in received} | {(o.outpoint, o.entity) for o in overrides}
     suggested = sorted(
         {
             Suggestion(o.outpoint, i.entity, t.txid)
@@ -290,34 +290,37 @@ def _reuse(state: _State) -> None:
 
 def _cluster(state: _State, clusters: list[_Cluster]) -> None:
     """Backward cluster: a tag at one address of a common-input cluster is inferred, as a heuristic, at
-    the cluster's other addresses, hop by hop from the strongest holder's: each tag names the co-spend
-    transaction of its hop and a coin at the hop's other address that holds the tag (the co-spent one
-    where it does), so its transactions lead back to the holder. A hop from an address where no coin
-    holds the tag (the user removed it from all of them) isn't made."""
-    for members, edges in clusters:
-        best: dict[str, tuple[int, bool, tuple[str, int], str]] = {}  # entity -> its best holder
+    the cluster's other addresses, hop by hop through its co-spends from every address holding it
+    (strongest holder first): each tag names the co-spend transaction of its hop and a coin at the hop's
+    other address that holds the tag (the co-spent one where it does), so its transactions lead back to
+    a holder. A hop from an address where no coin holds the tag (the user removed it from all of them)
+    isn't made."""
+    for members, spends, joined in clusters:
+        best: dict[str, dict[str, tuple[int, bool, tuple[str, int]]]] = {}  # entity -> address -> holder
         for a in members:
             for c in state.by_address.get(a, ()):
                 for k, value in state.tags.get(c, {}).items():
-                    mine = (-STRENGTH[value[0]], value[4], _key(c), c)
-                    if k not in best or mine < best[k]:
-                        best[k] = mine
-        for k, holder in sorted(best.items()):
-            root = state.address_of[holder[3]]
-            reached = {root}
-            queue = deque([root])
+                    mine = (-STRENGTH[value[0]], value[4], _key(c))
+                    held = best.setdefault(k, {})
+                    if a not in held or mine < held[a]:
+                        held[a] = mine
+        for k, held in sorted(best.items()):
+            seeds = sorted(held, key=lambda a: held[a])
+            reached = set(seeds)
+            queue = deque(seeds)
             while queue:
                 here = queue.popleft()
-                for txid, there, coin_here, _ in edges[here]:
-                    if there in reached:
-                        continue
-                    source = _holding(state, here, coin_here, k)
-                    if source is None:  # no coin there holds it (the user removed it): no hop from here
-                        continue
-                    reached.add(there)
-                    queue.append(there)
-                    for c in state.by_address[there]:
-                        state.give(c, k, ("inferred", "cluster_backward", txid, source, True))
+                for txid in spends[here]:
+                    for there, _ in joined[txid]:
+                        if there in reached:
+                            continue
+                        source = _holding(state, here, dict(joined[txid])[here], k)
+                        if source is None:  # no coin here holds it (the user removed it): no hop from here
+                            break
+                        reached.add(there)
+                        queue.append(there)
+                        for c in state.by_address[there]:
+                            state.give(c, k, ("inferred", "cluster_backward", txid, source, True))
 
 
 def _holding(state: _State, address: str, preferred: str, entity: str) -> str | None:
@@ -365,16 +368,17 @@ def _stronger(new: _Value, old: _Value) -> bool:
     return rank(new) < rank(old)
 
 
-type _Edge = tuple[str, str, str, str]  # txid, the other address, the coin here and the coin there
-type _Cluster = tuple[list[str], dict[str, list[_Edge]]]
+# a cluster's addresses, each address's co-spends (txids), and each co-spend's addresses with their coins
+type _Cluster = tuple[list[str], dict[str, list[str]], dict[str, tuple[tuple[str, str], ...]]]
 
 
 def _clusters(txs: Sequence[Tx]) -> list[_Cluster]:
-    """The common-input clusters of the user's addresses (co-spent in a transaction that isn't mixing),
-    with their co-spend edges: each transaction joins its lowest address to each other one it spends
-    from, through the lowest coin it spends at each. Edges sort by txid, then address."""
+    """The common-input clusters of the user's addresses (co-spent in a transaction that isn't mixing):
+    each with the co-spends of each address (by txid) and, for each co-spend, every address it spends
+    from with the lowest coin it spends there (a co-spend joins all its addresses to each other)."""
     parent: dict[str, str] = {}
-    edges: dict[str, list[_Edge]] = {}
+    spends: dict[str, list[str]] = {}
+    joined: dict[str, tuple[tuple[str, str], ...]] = {}
 
     def find(a: str) -> str:
         while parent.setdefault(a, a) != a:
@@ -388,17 +392,20 @@ def _clusters(txs: Sequence[Tx]) -> list[_Cluster]:
         at: dict[str, str] = {}
         for i in sorted((i for i in t.inputs if i.owned), key=lambda i: _key(i.outpoint)):
             at.setdefault(i.address, i.outpoint)
-        hub, *others = sorted(at) or [""]
+        if len(at) < 2:
+            continue
+        joined[t.txid] = tuple(sorted(at.items()))
+        first, *others = sorted(at)
+        for a in at:
+            spends.setdefault(a, []).append(t.txid)
         for a in others:
-            edges.setdefault(hub, []).append((t.txid, a, at[hub], at[a]))
-            edges.setdefault(a, []).append((t.txid, hub, at[a], at[hub]))
-            parent[find(a)] = find(hub)
-    for listed in edges.values():
+            parent[find(a)] = find(first)
+    for listed in spends.values():
         listed.sort()
     groups: dict[str, list[str]] = {}
     for a in sorted(parent):
         groups.setdefault(find(a), []).append(a)
-    return [(g, {a: edges[a] for a in g}) for g in groups.values() if len(g) > 1]
+    return [(g, {a: spends[a] for a in g}, joined) for g in groups.values() if len(g) > 1]
 
 
 def _key(outpoint: str) -> tuple[str, int]:

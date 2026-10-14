@@ -575,3 +575,37 @@ def test_removing_every_coin_at_an_address_cuts_the_cluster_there_t511() -> None
 def test_the_largest_vout_is_accepted() -> None:
     tx = Tx("t", (mine("a:4294967295", "A"),), (theirs("t:0", "X", "exch"),))
     assert [g.outpoint for g in doxx([tx], K).tags] == ["a:4294967295"]
+
+
+def test_a_co_spend_joins_all_its_addresses_t511() -> None:
+    # t spends from A, B and C; b:0 is received from exch and a:0's tag removed: c:0, co-spent directly
+    # with b:0, is still inferred, from b:0 through t
+    txs = [
+        Tx("f", (theirs("e:0", "E"),), (mine("f:0", "A"), mine("f:1", "B"), mine("f:2", "C"))),
+        Tx("t", (mine("f:0", "A"), mine("f:1", "B"), mine("f:2", "C")), (theirs("t:0", "Y"),)),
+    ]
+    result = doxx(txs, K, [Received("f:1", "exch")], [Override("f:0", "exch", False)])
+    tags_ = {t.outpoint: t for t in result.tags}
+    assert (tags_["f:2"].reason, tags_["f:2"].txid, tags_["f:2"].source) == ("cluster_backward", "t", "f:1")
+    assert [t.outpoint for t in result.suppressed] == ["f:0"]
+
+
+def test_every_holder_passes_the_cluster_on_past_a_removal_t511() -> None:
+    # A-B (t1), B-C (t2), C-D (t3); A and C are received from exch, B's coins removed: D, co-spent with
+    # C, is inferred from C through t3, and isn't blamed on the removal
+    txs = [
+        Tx("f", (theirs("e:0", "E"),), tuple(mine(f"f:{i}", a) for i, a in enumerate("ABBCCD"))),
+        Tx("t1", (mine("f:0", "A"), mine("f:1", "B")), (theirs("t1:0", "Y"),)),
+        Tx("t2", (mine("f:2", "B"), mine("f:4", "C")), (theirs("t2:0", "Y"),)),
+        Tx("t3", (mine("f:3", "C"), mine("f:5", "D")), (theirs("t3:0", "Y"),)),
+    ]
+    received = [Received("f:0", "exch"), Received("f:3", "exch")]
+    result = doxx(txs, K, received, [Override("f:1", "exch", False), Override("f:2", "exch", False)])
+    tags_ = {t.outpoint: t for t in result.tags}
+    assert (tags_["f:5"].txid, tags_["f:5"].source) == ("t3", "f:3")
+    assert {t.outpoint for t in result.suppressed} == {"f:1", "f:2"}
+
+
+def test_a_receipt_the_user_tagged_by_hand_isnt_suggested() -> None:
+    withdrawal = Tx("w", (theirs("x:0", "X", "exch"),), (mine("w:0", "A"),))
+    assert doxx([withdrawal], K, overrides=[Override("w:0", "exch", True)]).suggested == ()
