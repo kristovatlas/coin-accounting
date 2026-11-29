@@ -39,14 +39,16 @@ Chosen option: 1, because a rejection answers the question the heuristic asks ("
 
 **Stored data** (added to PLAN §2 in this PR):
 - **`suggestion_rejection`:** id, `kind`, the address's `script_hex`, the rejected `entity_id`, the `source_txid` it was rejected from, `rejected_at`, and `withdrawn_at` (null while it holds). `kind` is `cospend` for now.
-- **`entity_id`** is `REFERENCES entity (id) ON DELETE RESTRICT`, like every entity key in m0005: an entity with rejections can't be deleted, never cascading into the user's answers.
-- **`script_hex`** has the same format CHECK as `address.script_hex`, and no foreign key, since a rejected address is by definition not in the user DB.
+- **`entity_id`** is `REFERENCES entity (id) ON DELETE RESTRICT`, like every entity key in m0005: an entity with rejections can't be deleted, never cascading into the user's answers. This counts withdrawn rows too, so an entity that was ever rejected is kept; that is intended, since its rows are history. No path deletes an entity today.
+- **`script_hex`** has the same format CHECK as `address.script_hex`, and no foreign key, since a rejected address is by definition not in the user DB. **`source_txid`** has `event.txid`'s CHECK: 64 lowercase hex characters.
+- **Times:** `rejected_at` and `withdrawn_at` are the app's UTC form, `isoformat(timespec="seconds")` (as `storage/change_log` writes `at`), and a CHECK fixes it: 25 characters ending in `+00:00`. So comparing them as text orders them correctly.
 - **At most one holding rejection** per (kind, script, entity), enforced by a partial unique index on the rows whose `withdrawn_at` is null.
-- **A rejection names an owner, never an account.** If S is the user's but the suggested account is wrong, the user accepts and picks another account, or none. Rejecting the user hides every user account for S.
+- **A rejection names an owner, never an account.** If S is the user's but the suggested account is wrong, the user accepts and picks another of the user's self-custody accounts (an address the user owns always names exactly one, m0005). Rejecting the user hides every user account for S.
 - **The source transaction** is a record of where the answer was given. A rejection stands if a reorg removes that transaction (T-506): it answers a question about S and E, not about the transaction.
 
 **Schema rules** (the migration adds them, each with a `_t408` test that it refuses):
 - a trigger refusing DELETE on `suggestion_rejection`
+- `suggestion_rejection_no_replace`, a BEFORE INSERT trigger like m0007's and m0009's `change_log_no_replace`: with recursive triggers off, `INSERT OR REPLACE` and `REPLACE` delete the old row without firing a DELETE trigger. It refuses an insert whose `NEW.id` (only when `NEW.id >= 1`, as m0009 learned) is already taken, or whose (kind, script, entity) already holds. Both REPLACE forms get a test.
 - a trigger refusing an UPDATE of any column but `withdrawn_at`
 - `withdrawn_at` may only go from null to a value, once: a trigger refuses clearing or re-dating it
 - a CHECK that `withdrawn_at` is null or not before `rejected_at`; both times are set by the app, never taken from the request
@@ -54,18 +56,21 @@ Chosen option: 1, because a rejection answers the question the heuristic asks ("
 **Undoing:** a rejection is withdrawn, never deleted. Rejecting the same owner again later adds a new row. The history shows every rejection and withdrawal.
 
 **Change log:**
-- Each rejection and each withdrawal is logged as kind `suggestion_rejection`, origin `user`. Its subject names the rejection's kind, script and entity, so later suggestion sources use the same change-log kind with their own `suggestion_rejection.kind` value, and need no further rebuild.
+- Each rejection and each withdrawal is logged as kind `suggestion_rejection`. Its subject is the bare script, as an `address_tag` row's is, so it always fits m0011's 20,000-character subject CHECK. `after` (and `before`, for a withdrawal) holds the rejection's `id`, kind and entity. Later suggestion sources use the same change-log kind with their own `suggestion_rejection.kind` value, and need no further rebuild.
 - Adding the kind rebuilds `change_log` as m0011 did. The rebuild recreates every CHECK, trigger and index of m0011's `change_log` unchanged, and adds only the new kind: the `at`, `subject`, `before` and `after` CHECKs, the rule that `heuristic` is allowed only on `tx_flag` (T-504), and the triggers `change_log_is_append_only_update`, `change_log_is_append_only_delete`, `change_log_no_replace`, `change_log_ids_are_positive` and `change_log_names_its_origin` (T-408). It copies every row and checks the copy is equal.
-- The origin CHECK also requires origin `user` on a `suggestion_rejection` row. That makes the DB refuse more, never less.
+- **Origin:** a rejection is always the user's (origin `user`). A withdrawal takes the origin of the write that made it: `user` for an undo or a tag from the graph, `import` or `descriptor` when an import records S as E (below). The origin CHECK refuses `heuristic`, `suggestion` and `discovery` on a `suggestion_rejection` row. That makes the DB refuse more, never less.
 - The migration's tests rerun the existing T-408 and T-504 schema tests against the upgraded DB, as m0011's `test_the_upgrade_keeps_every_change_log_row_and_its_rules_t408` does.
 
 **Effect on suggestions:**
 - `services/` reads the holding rejections for the transaction's unrecorded scripts through `storage/`, and passes them to `doxx/cospend.py` as values (doxx stays a pure engine, architecture §2).
-- Rejected owners are left out of a suggestion's choices. A suggestion whose every candidate is rejected is still returned, **marked rejected**, so the panel can show it with an undo. That is how every holding rejection stays reachable.
-- **Bounded:** the reply lists the holding rejections once, as a flat list of (script, entity) pairs, not per suggestion. Its length is at most the number of rejections the user made for those scripts. Past a fixed cap (at most `chain/txs.MAX_PARENTS`, which already bounds a transaction's parents, T-205), the reply returns no suggestions and gives the reason, rather than returning part of them.
-- A rejection never blocks the user from tagging S by hand. **Tagging S as E by hand** withdraws a holding rejection of (S, E) in the same write, logged, so the DB never holds both answers at once. A rejection doesn't change anything the user has already tagged.
+- Rejected owners are left out of a suggestion's choices. A suggestion whose every candidate is rejected is still returned, **marked rejected**, so the panel can show it with an undo.
+- **Bounded:** the reply lists the holding rejections once, as a flat list of (script, entity) pairs, not per suggestion, and only pairs whose entity is a candidate in this transaction. Its length is at most the number of rejections the user made for those scripts. Past a fixed cap (at most `chain/txs.MAX_PARENTS`, which already bounds a transaction's parents, T-205), the reply returns no suggestions and gives the reason, rather than returning part of them.
+- **Elsewhere:** an address's holding rejections are also listed, with a withdraw action, from the address itself (a per-script read bounded by the number of entities). So a rejection stays reachable past the cap, or where it isn't a candidate.
+- A rejection never blocks the user from tagging S by hand. **Every write that records S as E's** (a tag from the graph, an address or descriptor import) withdraws a holding rejection of (S, E) in the same transaction, logged with that write's origin, so the DB never holds both answers at once. A rejection doesn't change anything the user has already tagged.
 
-**The guard** (`storage.tags.SuggestionGuard`): accepting a suggestion also refuses if a holding rejection exists for (kind, S, chosen owner) at write time, checked inside the write's transaction. A pick of one of the user's accounts is checked against a rejection of the user.
+**The guard** (`storage.tags.SuggestionGuard`), inside the write's transaction:
+- **Accepting** a suggestion also refuses if a holding rejection exists for (kind, S, chosen owner) at write time. A pick of one of the user's accounts is checked against a rejection of the user.
+- **Rejecting** runs the same guard as accepting: S must still be an unrecorded input of the source transaction, E must still be one of its candidates, and nothing that withholds its suggestions may hold (the mixing flag, the review queue, an unknown block). A rejection from a stale panel is refused, so it can't hide a suggestion it was never shown.
 
 **THREAT_MODEL:** T-408's and T-504's mitigations name rejections as planned (ADR 0047) in this PR. Their statuses and evidence change with the implementing PR.
 
@@ -74,7 +79,7 @@ Chosen option: 1, because a rejection answers the question the heuristic asks ("
 - Good: PLAN §3's "rejections are remembered" holds, with one answer per question instead of one per transaction.
 - Good: the user's answers are durable, backed up with the volume, change-logged, and can be undone. Every holding rejection stays visible where it applies.
 - Bad: rebuilding `change_log` to add a kind is a migration of the table T-408's append-only rule protects. It is the same kind of rebuild m0011 did, with every rule named above and the same copy check, and the review panel and the tripwire look at it.
-- Bad: a rejection made from one transaction also hides the owner in a transaction where the evidence is stronger. The panel shows the rejected suggestion there with an undo, so the user can withdraw it.
+- Bad: a rejection made from one transaction also hides the owner in a transaction where the evidence is stronger. The panel shows the rejected suggestion there with an undo, and the address lists it too, so the user can withdraw it.
 - Bad: other suggestion sources (PLAN §3's suggested events) will need their own `suggestion_rejection.kind` value and may need other keys. That changes the table's CHECK, not the change log. This ADR covers co-spend suggestions only.
 
 ## References
