@@ -38,7 +38,7 @@ Chosen option: 1, because a rejection answers the question the heuristic asks ("
 - **Option 4** fails PLAN §3's "remembered", and would lose the user's answers with the browser profile.
 
 **Stored data** (added to PLAN §2 in this PR):
-- **`suggestion_rejection`:** id, `kind`, the address's `script_hex`, the rejected `entity_id`, the `source_txid` it was rejected from, `rejected_at`, and `withdrawn_at` (null while it holds). `kind` is `cospend` for now.
+- **`suggestion_rejection`:** id, `kind`, the address's `script_hex`, the rejected `entity_id`, the `source_txid` it was rejected from, `rejected_at`, and `withdrawn_at` (null while it holds). `kind` is `cospend` for now, enforced by `CHECK (kind IN ('cospend'))`.
 - **`entity_id`** is `REFERENCES entity (id) ON DELETE RESTRICT`, like every entity key in m0005: an entity with rejections can't be deleted, never cascading into the user's answers. This counts withdrawn rows too, so an entity that was ever rejected is kept; that is intended, since its rows are history. No path deletes an entity today.
 - **`script_hex`** has the same format CHECK as `address.script_hex`, and no foreign key, since a rejected address is by definition not in the user DB. **`source_txid`** has `event.txid`'s CHECK: 64 lowercase hex characters.
 - **Times:** `rejected_at` and `withdrawn_at` are the app's UTC form, `isoformat(timespec="seconds")` (as `storage/change_log` writes `at`), and a CHECK fixes it with a full GLOB, `'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]+00:00'`. So comparing them as text orders them correctly.
@@ -48,28 +48,33 @@ Chosen option: 1, because a rejection answers the question the heuristic asks ("
 
 **Schema rules** (the migration adds them, each with a `_t408` test that it refuses):
 - a trigger refusing DELETE on `suggestion_rejection`
+- a new row starts holding: a BEFORE INSERT trigger refuses `NEW.withdrawn_at IS NOT NULL`, so a withdrawal is always an UPDATE with its own change-log row
 - ids are positive: a trigger like m0008's `change_log_ids_are_positive` refuses an `id` below 1, so no row escapes the next rule
 - `suggestion_rejection_no_replace`, a BEFORE INSERT trigger like m0007's and m0009's `change_log_no_replace`: with recursive triggers off, `INSERT OR REPLACE` and `REPLACE` delete the old row without firing a DELETE trigger. It refuses an insert whose `NEW.id` (only when `NEW.id >= 1`, as m0009 learned) is already taken, or whose (kind, script, entity) already holds. Both REPLACE forms get a test, and so do ids of zero and below.
 - a trigger refusing an UPDATE of any column but `withdrawn_at`
 - `withdrawn_at` may only go from null to a value, once: a trigger refuses clearing or re-dating it
-- a CHECK that `withdrawn_at` is null or not before `rejected_at`; both times are set by the app, never taken from the request
+- a CHECK that `withdrawn_at` is null or not before `rejected_at`; both times are set by the app, never taken from the request. A withdrawal's time is the later of the clock and `rejected_at`, so a clock that moved back can't make an undo, a tag or an import fail (a test sets the clock back)
 
 **Undoing:** a rejection is withdrawn, never deleted. Rejecting the same owner again later adds a new row. The history shows every rejection and withdrawal.
 
 **Change log:**
 - Each rejection and each withdrawal is logged as kind `suggestion_rejection`. Its subject is the bare script, as an `address_tag` row's is, so it always fits m0011's 20,000-character subject CHECK. `after` (and `before`, for a withdrawal) holds the rejection's whole row: `id`, kind, entity, `source_txid`, `rejected_at` and `withdrawn_at`. A withdrawal's `before` has `withdrawn_at` null and its `after` has the time, so the two always differ; a test checks that a withdrawal writes exactly one row, with `before` unlike `after`. Later suggestion sources use the same change-log kind with their own `suggestion_rejection.kind` value, and need no further rebuild.
 - Adding the kind rebuilds `change_log` as m0011 did. The rebuild recreates every CHECK, trigger and index of m0011's `change_log` unchanged, and adds only the new kind and its origin rules (below): the `at`, `subject`, `before` and `after` CHECKs, the rule that `heuristic` is allowed only on `tx_flag` (T-504), and the triggers `change_log_is_append_only_update`, `change_log_is_append_only_delete`, `change_log_no_replace`, `change_log_ids_are_positive` and `change_log_names_its_origin` (T-408). It copies every row and checks the copy is equal.
-- **Origin:** a rejection is always the user's. A withdrawal takes the origin of the write that made it: `user` for an undo or a tag from the graph, and `import`, `descriptor` or `discovery` when one of those records S as E (below). The schema enforces both: the origin CHECK adds `kind <> 'suggestion_rejection' OR (before IS NULL AND origin = 'user') OR (before IS NOT NULL AND origin NOT IN ('heuristic', 'suggestion'))`, keeping m0010's rule that `heuristic` is allowed only on `tx_flag`. Each case gets a `_t504` refusal test. That makes the DB refuse more, never less.
+- **Origin:** a rejection is always the user's. A withdrawal takes the origin of the write that made it: `user` for an undo or a tag from the graph, and `import`, `descriptor` or `discovery` when one of those records S as E (below). The origin CHECK adds, for `kind = 'suggestion_rejection'`, that `origin IS NOT NULL` and the row is one of:
+  - a rejection: `before IS NULL`, `origin = 'user'`, and `json_extract(after, '$.withdrawn_at') IS NULL`
+  - a withdrawal: `json_extract(before, '$.withdrawn_at') IS NULL`, `json_extract(after, '$.withdrawn_at') IS NOT NULL`, the same `$.id` in both, and `origin NOT IN ('heuristic', 'suggestion')`
+
+  It keeps m0010's rule that `heuristic` is allowed only on `tx_flag`. Each case, a non-null `before` on a rejection, and a NULL origin get a `_t504` refusal test. The origin rule makes the DB refuse more, never less; apart from it, the rebuild accepts only the new kind.
 - The migration's tests rerun the existing T-408 and T-504 schema tests against the upgraded DB, as m0011's `test_the_upgrade_keeps_every_change_log_row_and_its_rules_t408` does.
 
 **Effect on suggestions:**
 - `services/` reads the holding rejections for the transaction's unrecorded scripts through `storage/`, and passes them to `doxx/cospend.py` as values (doxx stays a pure engine, architecture §2).
 - Rejected owners are left out of a suggestion's choices. A suggestion whose every candidate is rejected is still returned, **marked rejected**, so the panel can show it with an undo.
 - **Bounded:** the reply lists the holding rejections once, as a flat list of (rejection id, script, entity), not per suggestion, and only those whose entity is a candidate in this transaction. Candidates are counted before rejected owners are left out. Its length is at most the number of rejections the user made for those scripts. Past a fixed cap (at most `chain/txs.MAX_PARENTS`, which already bounds a transaction's parents, T-205), the reply returns no suggestions and gives the reason, rather than returning part of them.
-- **Elsewhere:** an address's holding rejections are also listed, with a withdraw action, in the graph's output panel (`OutputPanel`), which opens any output and already tags addresses the user DB doesn't hold. A co-spent input is an output of the transaction it spends, so its address opens there. The list has the same fixed cap, and past it returns the reason, not part of the list. That address's history reads both its `address_tag` and its `suggestion_rejection` rows. So a rejection stays reachable past the per-transaction cap, or where it isn't a candidate.
+- **Elsewhere:** an address's holding rejections are also listed, with a withdraw action, page by page in id order, in the graph's output panel (`OutputPanel`), which opens any output and already tags addresses the user DB doesn't hold. A co-spent input is an output of the transaction it spends, so its address opens there. Each page has the same fixed cap, so every holding rejection is reachable however many there are. That address's history reads both its `address_tag` and its `suggestion_rejection` rows. So a rejection stays reachable past the per-transaction cap, or where it isn't a candidate.
 - **Undo names the row:** a withdrawal names the rejection's id and refuses if that row no longer holds, so a stale panel can't withdraw a later rejection of the same pair.
-- **Routes (T-105):** reject and the per-address list take the script and txid in a POST body, never in a URL; withdraw takes only the rejection's id, also in a POST body.
-- A rejection never blocks the user from tagging S by hand. **Every write that records S as E's** (a tag from the graph, an address or descriptor import) withdraws a holding rejection of (S, E) in the same transaction, logged with that write's origin, so the DB never holds both answers at once. A rejection doesn't change anything the user has already tagged.
+- **Routes (T-105):** reject takes the script, txid and entity, and the per-address list the script and a page, each in a POST body, never in a URL; withdraw takes only the rejection's id, also in a POST body.
+- A rejection never blocks the user from tagging S by hand. **Every write that records S as E's** (a tag from the graph, an address or descriptor import, and descriptor window growth, `storage.accounts.extend_descriptor`, each with a test) withdraws a holding rejection of (S, E) in the same transaction, logged with that write's origin, so the DB never holds both answers at once. A rejection doesn't change anything the user has already tagged.
 
 **The guard** (`storage.tags.SuggestionGuard`), inside the write's transaction:
 - **Accepting** a suggestion also refuses if a holding rejection exists for (kind, S, chosen owner) at write time. A pick of one of the user's accounts is checked against a rejection of the user.
@@ -83,7 +88,7 @@ Chosen option: 1, because a rejection answers the question the heuristic asks ("
 - Good: the user's answers are durable, backed up with the volume, change-logged, and can be undone. Every holding rejection stays visible where it applies.
 - Bad: rebuilding `change_log` to add a kind is a migration of the table T-408's append-only rule protects. It is the same kind of rebuild m0011 did, with every rule named above and the same copy check, and the review panel and the tripwire look at it.
 - Bad: a rejection made from one transaction also hides the owner in a transaction where the evidence is stronger. The panel shows the rejected suggestion there with an undo, and the address lists it too, so the user can withdraw it.
-- Bad: other suggestion sources (PLAN §3's suggested events) will need their own `suggestion_rejection.kind` value and may need other keys. That changes the table's CHECK, not the change log. This ADR covers co-spend suggestions only.
+- Bad: other suggestion sources (PLAN §3's suggested events) will need their own `suggestion_rejection.kind` value and may need other keys. That changes the table's `kind` CHECK, not the change log; SQLite can't alter a CHECK, so it rebuilds `suggestion_rejection` as m0011 rebuilt the log, every rule recreated and the copy checked. This ADR covers co-spend suggestions only.
 
 ## References
 
