@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from coinacct.services.events import Events
 from coinacct.services.ledger import Ledger
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
+from coinacct.storage import tracing
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import DbBusy, open_db, open_reader
@@ -36,6 +38,8 @@ class World:
         record_chain(self.db, "regtest")
         self.wallet = ac.add_tax_account(self.db, "Wallet", "self_custody")  # automatic, the default
         self.manual = ac.add_tax_account(self.db, "Manual wallet", "self_custody", automatic=False)
+        for wallet in (self.wallet, self.manual):  # tracked from the start: the tests' spends block apart
+            tracing.set_tracking_start(self.db, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=NOW)
         exchange = ac.add_entity(self.db, "Some exchange", "exchange")
         self.exchange = ac.add_tax_account(self.db, "Exchange", "custodial", entity_id=exchange)
         reader = lambda: open_reader(data)  # noqa: E731 - one opener for both services
@@ -121,13 +125,16 @@ def test_automatic_mode_shows_the_lots_it_used_adr0021(world: World) -> None:
         }
     ]
     assert out["created"] == []
-    assert (out["automatic"], out["stale"], out["late"], out["blocking"], out["replay_stopped"]) == (
+    assert (out["automatic"], out["stale"], out["traced"], out["late"], out["replay_stopped"]) == (
         [],
         [],
         [],
         [],
         None,
     )
+    # the spend names no transaction the chain cache holds, so the wallet's figures are FIFO's,
+    # provisionally, and block (ADR 0041)
+    assert out["blocking"] == [{"kind": "untraced", "event": spend, "reason": "no_transaction"}]
 
 
 def test_a_late_choice_comes_with_the_standing_methods_figures_adr0008(world: World) -> None:
@@ -160,7 +167,11 @@ def test_moves_gifts_and_what_blocks_a_report(world: World) -> None:
         (g["event"], g["lot"], g["sats"], g["unknown_basis"], g["always_long"]) for g in out["gifts"]
     ] == [(gift, str(a), 400, False, False)]
     assert (move["carried_fee"], move["carried_from"]) == (100, [])  # the fee's basis rides on (ADR 0043)
-    assert out["blocking"] == [{"kind": "missing_lots", "event": short, "sats": 400, "proceeds": "20.00"}]
+    assert out["blocking"] == [
+        {"kind": "missing_lots", "event": short, "sats": 400, "proceeds": "20.00"},
+        {"kind": "untraced", "event": deposit, "reason": "no_transaction"},  # no chain data: provisional
+        {"kind": "untraced", "event": gift, "reason": "no_transaction"},
+    ]
 
 
 def test_a_sales_rows_say_whether_each_lot_was_inherited_or_bought_there(world: World) -> None:
@@ -220,14 +231,20 @@ def test_an_engine_refusal_is_a_422_naming_only_the_event_t403(
 
 
 def test_a_self_transfer_blocks_as_untraced_naming_only_the_event_adr0041(world: World) -> None:
-    """The ledger doesn't pass coin-traced wallets yet (#293), so the engine blocks a self-transfer,
-    figuring it by FIFO meanwhile. The reply gives the event and the reason, not the engine's detail."""
+    """A self-transfer whose transaction the chain cache doesn't hold leaves its wallet out of coin
+    tracing (`no_transaction`), so the engine blocks it as a self-transfer from an account that isn't
+    coin-traced, figuring it by FIFO meanwhile; the wallet it arrives in has no tracking start, which
+    blocks too. The reply gives the event or account and the reason, not the engine's detail."""
     world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
     cold = ac.add_tax_account(world.db, "Cold wallet", "self_custody")
     move = world.add("self_transfer", world.wallet, "2024-03-02T12:00:00Z", 1_000, to=cold)
     reply = world.ledger()
     assert reply.status == 200
-    assert reply.json()["blocking"] == [{"kind": "untraced", "event": move, "reason": "mixed_transfer"}]
+    assert reply.json()["blocking"] == [
+        {"kind": "untraced", "account": cold, "reason": "no_tracking_start"},
+        {"kind": "untraced", "event": move, "reason": "mixed_transfer"},
+        {"kind": "untraced", "event": move, "reason": "no_transaction"},
+    ]
     assert "coin-traced" not in reply.body.decode()  # nothing of the engine's detail text
 
 
@@ -317,7 +334,10 @@ def test_a_gifted_inheritance_stays_long_term_and_an_unrecorded_withdrawal_makes
         500,
         True,
     )
-    assert out["blocking"] == [{"kind": "unknown_basis", "lot": made["lot"]}]
+    assert out["blocking"] == [
+        {"kind": "unknown_basis", "lot": made["lot"]},
+        {"kind": "untraced", "event": gift, "reason": "no_transaction"},  # no chain data: provisional
+    ]
 
 
 def test_a_withdrawals_missing_basis_in_an_account_with_lots_is_a_422_naming_it(world: World) -> None:

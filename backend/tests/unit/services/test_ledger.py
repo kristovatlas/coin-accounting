@@ -6,16 +6,20 @@ from __future__ import annotations
 import functools
 import sqlite3
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
+    CONFIRMATIONS,
     Ledger,
+    Run,
+    Unchecked,
     _stale_choice,
     automatic_accounts,
     engine_events,
@@ -23,17 +27,20 @@ from coinacct.services.ledger import (
     standing_methods,
 )
 from coinacct.storage import accounts as ac
+from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
 from coinacct.storage import settings
-from coinacct.storage.chain_state import record_chain
+from coinacct.storage import tracing as tr
+from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
 from coinacct.tax import engine
-from coinacct.tax.engine import Acquisition, Disposal, Pick, Transfer
+from coinacct.tax.engine import Acquisition, Coin, Disposal, Pick, Spent, Transfer, Untraced, WalletTx
 
 AT = "2026-10-14T12:00:00+00:00"
 D = Decimal
 NEW_YORK = ZoneInfo("America/New_York")
+ALLOWED = timedelta(hours=2)
 
 
 @pytest.fixture
@@ -366,6 +373,7 @@ UNNAMED = "the lot engine can't use the stored events: check them, or restore fr
         ("an event names its id and its account", UNNAMED),
         ("event 'x@1' appears twice", UNNAMED),
         ("event '012' appears twice", UNNAMED),
+        ("wallet tx 'tx5': its outputs pay its leaving events, and only those", NAMED.format(5)),
     ],
 )
 def test_an_engine_refusal_names_only_the_event_t403(message: str, expected: str) -> None:
@@ -383,6 +391,7 @@ def test_a_withdrawals_choice_in_an_account_left_without_lots_falls_back(
     exchange = ac.add_entity(conn, "Some exchange", "exchange")
     x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange, automatic=False)
     cold = ac.add_tax_account(conn, "Cold", "self_custody")
+    tr.set_tracking_start(conn, cold, datetime(2020, 1, 1, tzinfo=UTC), at=AT)  # it doesn't block apart
     a = ev.add_event(
         conn, ev.Event("buy", wallet, datetime(2024, 1, 2, tzinfo=UTC), 1_000, D("10.00")), at=AT
     )
@@ -446,3 +455,316 @@ def test_a_damaged_stored_choice_is_refused_with_its_remedy_t408(
     conn.execute("UPDATE identification SET sats = 999")
     with pytest.raises(ImportRefused, match="damaged"):
         ledger.run()
+
+
+# Coin-traced wallets (ADR 0041, #293): synthetic scripts, txids and blocks only.
+WALLET_SCRIPT = "0014" + "11" * 20
+OTHER_SCRIPT = "0014" + "22" * 20  # another of the user's wallets
+STRANGER = "0014" + "33" * 20  # nobody the user records
+BOUGHT = datetime(2024, 1, 2, 12, tzinfo=UTC)
+SPENT = datetime(2025, 3, 1, 12, tzinfo=UTC)
+
+
+def h(n: int) -> str:
+    return f"{n:064x}"
+
+
+class Chain:
+    """A wallet with a tracking start, its script, and a chain cache whose tip is at `TIP_HEIGHT`."""
+
+    TIP_HEIGHT = 200
+
+    def __init__(self, conn: sqlite3.Connection, *, automatic: bool = True) -> None:
+        self.conn = conn
+        self.wallet = ac.add_tax_account(conn, "Wallet", "self_custody", automatic=automatic)
+        self.other = ac.add_tax_account(conn, "Other wallet", "self_custody")
+        for account, script in ((self.wallet, WALLET_SCRIPT), (self.other, OTHER_SCRIPT)):
+            ac.add_addresses(conn, [(script, None)], entity_id=1, tax_account_id=account, source="manual")
+            tr.set_tracking_start(conn, account, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
+        self.tip = Tip(h(10_000 + self.TIP_HEIGHT), self.TIP_HEIGHT)
+        set_tip(conn, self.tip)
+
+    def tx(
+        self,
+        txid: str,
+        height: int,
+        when: datetime,
+        inputs: tuple[tuple[Outpoint, TxOut], ...],
+        outputs: tuple[TxOut, ...],
+    ) -> Tx:
+        """Cache a confirmed transaction in block `height`, with block time `when`."""
+        tx = Tx(
+            txid,
+            h(10_000 + height),
+            self.TIP_HEIGHT - height + 1,
+            int(when.timestamp()),
+            tuple(TxIn(prev, 0xFFFFFFFD, spent) for prev, spent in inputs),
+            outputs,
+        )
+        cc.put_tx(self.conn, tx, height, self.tip)
+        return tx
+
+    def bought(self, *, script: str = WALLET_SCRIPT, at: datetime = BOUGHT, txid: str | None = None) -> int:
+        """A buy of 1,000 sats into the wallet, linked to output 0 of tx 1, paying `script`, in block 100."""
+        self.tx(
+            h(1),
+            100,
+            BOUGHT,
+            ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+            (
+                TxOut(1_000, script, "witness_v0_keyhash"),
+                TxOut(3_900, STRANGER, "witness_v0_keyhash"),
+            ),
+        )
+        buy = ev.add_event(self.conn, ev.Event("buy", self.wallet, at, 1_000, D("10.00"), txid=txid), at=AT)
+        tr.add_link(self.conn, buy, tr.Link(h(1), 0, 1_000), at=AT)
+        return buy
+
+    def spend(self, *, height: int = 150, txid: str = h(2), prevout: Outpoint | None = None) -> int:
+        """A spend of 600 sats from output 0 of tx 1, with 390 sats of change and a 10-sat fee."""
+        coin = Outpoint(h(1), 0) if prevout is None else prevout
+        self.tx(
+            txid,
+            height,
+            SPENT,
+            ((coin, TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash")),),
+            (
+                TxOut(600, STRANGER, "witness_v0_keyhash"),
+                TxOut(390, WALLET_SCRIPT, "witness_v0_keyhash"),
+            ),
+        )
+        return ev.add_event(
+            self.conn, ev.Event("spend", self.wallet, SPENT, 600, D("30.00"), txid=txid), at=AT
+        )
+
+
+@pytest.fixture
+def chain(db: tuple[sqlite3.Connection, Ledger]) -> Chain:
+    return Chain(db[0])
+
+
+def wallet_txs(run: Run) -> list[WalletTx]:
+    return [e for e in run.inputs if isinstance(e, WalletTx)]
+
+
+def test_every_self_custody_account_is_coin_traced_and_one_without_a_tracking_start_blocks_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A self-custody account is never figured by FIFO without a block: each goes to the engine as a
+    coin-traced wallet, and one without a tracking start blocks (ADR 0041 §3), an exchange account not."""
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    tr.clear_tracking_start(conn, chain.other, at=AT)
+    run = ledger.run()
+    assert [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)] == [
+        (str(chain.other), "no_tracking_start")
+    ]
+
+
+def test_a_wallet_spend_goes_as_its_transaction_from_the_chain_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The buy's link puts its lot on the coin; the spend takes it from that coin, with its inputs (in vin
+    order, with their values and owners) and outputs from the chain cache. The fee's sats are part of
+    the disposal (ADR 0043), and the change keeps the rest of the lot."""
+    _, ledger = db
+    buy = chain.bought()
+    spend = chain.spend()
+    run = ledger.run()
+    (bought,) = [e for e in run.inputs if isinstance(e, Acquisition)]
+    assert bought.coins == (Coin(f"{h(1)}:0", 1_000, 1_000),)
+    (wtx,) = wallet_txs(run)
+    assert (wtx.txid, wtx.inputs) == (h(2), (Spent(f"{h(1)}:0", 1_000, str(chain.wallet)),))
+    assert [(o.vout, o.value, o.account, o.event) for o in wtx.outputs] == [
+        (0, 600, None, str(spend)),  # pays the spend
+        (1, 390, str(chain.wallet), None),  # the change
+    ]
+    (row,) = run.result.allocations
+    assert (row.disposal, row.lot, row.sats, row.basis, row.carried_fee) == (
+        str(spend),
+        str(buy),
+        600,
+        D("6.10"),
+        10,
+    )
+    assert (run.blocking, run.unchecked) == ((), ())
+    assert [(c.outpoint, c.lot, c.sats) for c in run.result.coins] == [(f"{h(2)}:1", str(buy), 390)]
+
+
+def test_a_traced_spends_stored_choice_isnt_used_whatever_the_wallets_mode_adr0041(
+    db: tuple[sqlite3.Connection, Ledger],
+) -> None:
+    """The coins a wallet spends identify its lots, so its stored choice is listed as not used
+    (`traced`), never as automatic mode's: the automatic filter doesn't apply to a coin-traced wallet
+    (#315's note on #293)."""
+    conn, ledger = db
+    chain = Chain(conn, automatic=True)
+    buy = chain.bought()
+    spend = chain.spend()
+    ev.identify(conn, spend, (ev.Choice(str(buy), 600),), SPENT, at=AT)
+    run = ledger.run()
+    assert (run.traced, run.automatic, run.stale, run.ignored) == ((spend,), (), (), (spend,))
+    (wtx,) = wallet_txs(run)
+    assert wtx.leaving is not None and wtx.leaving.picks is None
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["another_wallets_output", "a_strangers_output", "another_txid", "late", "not_cached"],
+)
+def test_a_link_the_chain_doesnt_bear_out_is_left_out_and_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, fault: str
+) -> None:
+    """A link's output must be its wallet's, its txid the event's, and the lot must have entered no more
+    than two hours after the output's block time (ADR 0041 §1). Otherwise the event's links are left out
+    and it blocks; spending the coin then blocks too, named by its leaving event."""
+    conn, ledger = db
+    buy = chain.bought(
+        script={"another_wallets_output": OTHER_SCRIPT, "a_strangers_output": STRANGER}.get(
+            fault, WALLET_SCRIPT
+        ),
+        txid=h(7) if fault == "another_txid" else None,
+        at=BOUGHT + ALLOWED + timedelta(seconds=1) if fault == "late" else BOUGHT,
+    )
+    spend = chain.spend()
+    if fault == "not_cached":
+        conn.execute("DELETE FROM tx_cache WHERE txid = ?", (h(1),))
+    run = ledger.run()
+    (bought,) = [e for e in run.inputs if isinstance(e, Acquisition)]
+    assert bought.coins == ()
+    assert Unchecked(buy, "bad_link") in run.unchecked
+    assert (str(spend), "uncovered") in [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)]
+
+
+def test_a_lot_entered_two_hours_after_its_outputs_block_time_is_allowed_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    _, ledger = db
+    chain.bought(at=BOUGHT + ALLOWED, txid=h(1))  # naming its own transaction is fine too
+    chain.spend()
+    run = ledger.run()
+    assert (run.unchecked, run.blocking) == ((), ())
+
+
+@pytest.mark.parametrize("which", ["spend", "link"])
+def test_a_transaction_below_the_confirmation_threshold_blocks_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, which: str
+) -> None:
+    """A wallet transaction with fewer than `CONFIRMATIONS` blocks the report (ADR 0041 §5, T-207): a
+    spend's, and a linked output's. One with exactly that many doesn't."""
+    _, ledger = db
+    buy = chain.bought()
+    shallow = Chain.TIP_HEIGHT - CONFIRMATIONS + 2  # CONFIRMATIONS - 1
+    if which == "link":
+        chain.conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (shallow, h(1)))
+        spend = chain.spend(height=Chain.TIP_HEIGHT)
+    else:
+        spend = chain.spend(height=shallow)
+    run = ledger.run()
+    named = buy if which == "link" else spend
+    assert Unchecked(named, "unconfirmed") in run.unchecked
+    assert run.blocking[-len(run.unchecked) :] == run.unchecked
+
+
+def test_a_spend_with_exactly_the_threshold_doesnt_block_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    _, ledger = db
+    chain.bought()
+    chain.spend(height=Chain.TIP_HEIGHT - CONFIRMATIONS + 1)
+    assert ledger.run().unchecked == ()
+
+
+def test_a_spend_without_its_transaction_leaves_its_wallet_out_and_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A spend naming no cached transaction can't be traced: its wallet goes to the engine as an
+    exchange account would, figured by FIFO provisionally, and blocks (`no_transaction`); its links are
+    left out, since the engine links only a coin-traced wallet's outputs."""
+    conn, ledger = db
+    chain.bought()
+    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 600, D("30.00")), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(spend, "no_transaction"),)
+    assert wallet_txs(run) == []
+    (row,) = run.result.allocations
+    assert (row.disposal, row.sats) == (str(spend), 600)
+
+
+def test_two_cached_spends_of_one_coin_stop_the_run_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Vins come from the chain, and a coin is spent once: two cached transactions spending the same
+    outpoint (data a reorg left behind) stop the run, as do two events naming one transaction."""
+    _, ledger = db
+    chain.bought()
+    chain.spend()
+    chain.spend(txid=h(4))
+    with pytest.raises(ImportRefused, match="spends one coin twice"):
+        ledger.run()
+
+
+def test_two_spends_naming_one_transaction_stop_the_run_naming_them(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    conn, ledger = db
+    chain.bought()
+    first = chain.spend()
+    second = ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 600, D("30.00"), txid=h(2)), at=AT)
+    with pytest.raises(ImportRefused) as refusal:
+        ledger.run()
+    assert str(refusal.value) == f"events {first} and {second} name one transaction: correct one of them"
+
+
+def test_a_deposits_fee_must_be_its_transactions_adr0043(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    chain.bought()
+    chain.tx(
+        h(2),
+        150,
+        SPENT,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash")),),
+        (
+            TxOut(600, STRANGER, "witness_v0_keyhash"),
+            TxOut(390, WALLET_SCRIPT, "witness_v0_keyhash"),
+        ),
+    )
+    deposit = ev.add_event(
+        conn, ev.Event("deposit", chain.wallet, SPENT, 609, to=x, fee_sats=9, txid=h(2)), at=AT
+    )
+    with pytest.raises(ImportRefused) as refusal:
+        ledger.run()
+    assert str(refusal.value) == f"event {deposit}'s fee isn't its transaction's: correct its fee (ADR 0043)"
+    conn.execute("UPDATE event SET sats = 610, fee_sats = 10 WHERE id = ?", (deposit,))
+    run = ledger.run()
+    (moved,) = run.result.moves
+    assert (moved.transfer, moved.to, moved.sats) == (str(deposit), str(x), 600)
+    (wtx,) = wallet_txs(run)
+    assert [(o.account, o.kind, o.event) for o in wtx.outputs] == [
+        (str(x), "custodial", str(deposit)),  # the exchange's deposit address
+        (str(chain.wallet), "self_custody", None),
+    ]
+
+
+def test_an_arrivals_links_go_in_the_canonical_order_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Its lots fill the outputs largest first, then by script (ADR 0041 §1, §2.3), never by position."""
+    conn, ledger = db
+    chain.tx(
+        h(1),
+        100,
+        BOUGHT,
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(300, WALLET_SCRIPT, "witness_v0_keyhash"), TxOut(700, WALLET_SCRIPT, "witness_v0_keyhash")),
+    )
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, BOUGHT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(1), 0, 300), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(1), 1, 700), at=AT)
+    (bought,) = [e for e in ledger.run().inputs if isinstance(e, Acquisition)]
+    assert bought.coins == (Coin(f"{h(1)}:1", 700, 700), Coin(f"{h(1)}:0", 300, 300))

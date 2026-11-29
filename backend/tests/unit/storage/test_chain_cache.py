@@ -62,6 +62,16 @@ def spend(height: int, prevout: Outpoint) -> Activity:
     return Activity("spend", PAY.script_hex, h(21), 0, 5000, block(height).blockhash, height, prevout)
 
 
+def test_every_cached_copy_of_a_txid_is_found_by_height_t208(conn: sqlite3.Connection) -> None:
+    """BIP30's duplicate coinbases: one txid can be cached in two blocks; the ledger reads every copy."""
+    early, late = tx_at(80), tx_at(90)
+    early = Tx(early.txid, block(80).blockhash, 21, early.block_time, early.inputs, early.outputs)
+    cc.put_tx(conn, late, 90, TIP)
+    cc.put_tx(conn, early, 80, TIP)
+    assert cc.cached_txs(conn, h(7)) == [early, late]
+    assert cc.cached_txs(conn, h(8)) == []
+
+
 def test_a_cached_transaction_round_trips_with_confirmations_from_the_tip(conn: sqlite3.Connection) -> None:
     tx = tx_at(90)
     cc.put_tx(conn, tx, 90, TIP)

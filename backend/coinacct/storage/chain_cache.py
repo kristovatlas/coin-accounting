@@ -188,6 +188,15 @@ def get_tx(conn: sqlite3.Connection, txid: str, blockhash: str) -> Tx | None:
     return _decode(txid, blockhash, tip.height - height + 1, str(row[1]))
 
 
+def cached_txs(conn: sqlite3.Connection, txid: str) -> list[Tx]:
+    """Every cached copy of transaction `txid`, by height (two only for BIP30's duplicate coinbases),
+    each with its confirmations counted from the reference tip; `[]` if none is cached."""
+    rows = conn.execute(
+        "SELECT blockhash FROM tx_cache WHERE txid = ? ORDER BY height, blockhash", (txid,)
+    ).fetchall()
+    return [tx for (blockhash,) in rows if (tx := get_tx(conn, txid, str(blockhash))) is not None]
+
+
 def put_spender(conn: sqlite3.Connection, outpoint: Outpoint, spent_by: SpentBy, at: Tip) -> None:
     """Record a confirmed spend. It replaces an "unspent" snapshot of the output; recording it again
     is a no-op, and a different spend of the same output is refused."""
