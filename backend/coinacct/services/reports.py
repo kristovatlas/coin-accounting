@@ -24,8 +24,10 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
 - **Income** rows name no source yet.
 - **The audit trail** (`audit_trail`) is the tax year's events with the lot movements the engine
-  recorded for each, and the events whose choice went stale marked as taking FIFO (ADR 0044). It is
-  blocked as every report is.
+  recorded for each, and the events whose choice went stale marked as taking FIFO, with the choice
+  dropped (ADR 0044); those whose stored choice automatic mode didn't use (ADR 0021 §1); whether FIFO
+  was the account's standing order; and each stored event's txid (T-503). It is blocked as every
+  report is.
 
 An engine refusal, of the run or of a builder, is the fixed message `ledger.refused` gives (T-403).
 """
@@ -34,14 +36,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Final, Literal
 
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, refused, run_upto, standing_methods
+from coinacct.storage.events import Choice
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
-from coinacct.tax.engine import Acquisition, Disposal, LateIdentification, Transfer
+from coinacct.tax.engine import Acquisition, Disposal, LateIdentification, Pick, Transfer
 from coinacct.tax.reports import (
     AuditTrail,
     Blocked,
@@ -146,6 +149,12 @@ def _stale(run: Run) -> tuple[Stale, ...]:
     return tuple(Stale(i, account.get(str(i)) in fifo) for i in run.stale)
 
 
+def _dropped(choice: tuple[tuple[Choice, ...], datetime]) -> builders.Dropped:
+    """A stale event's stored choice, as the engine's picks, for the audit trail (ADR 0044)."""
+    picks, identified_at = choice
+    return tuple(Pick(c.lot, c.sats) for c in picks), identified_at
+
+
 def _checked_year(tax_year: object) -> int:
     if type(tax_year) is not int or not FIRST_YEAR <= tax_year <= LAST_YEAR:
         raise ImportRefused(YEAR_REFUSED)
@@ -180,7 +189,15 @@ class Reports:
         year = _checked_year(tax_year)
         return self._report(
             lambda run, blocking: builders.audit_trail(
-                run.inputs, run.result, year, blocking=blocking, stale=[str(i) for i in run.stale]
+                run.inputs,
+                run.result,
+                year,
+                blocking=blocking,
+                stale=[str(i) for i in run.stale],
+                dropped={str(i): _dropped(run.chosen[i]) for i in run.stale},
+                automatic=[str(i) for i in run.automatic],
+                standing=standing_methods(run.tax_accounts),
+                txids={str(i): txid for i, txid in run.txids.items()},
             )
         )
 

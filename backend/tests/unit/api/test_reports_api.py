@@ -281,7 +281,12 @@ def test_a_malformed_date_is_a_422(world: World, as_of: str) -> None:
 
 
 def test_a_missing_or_overlong_parameter_is_a_422(world: World) -> None:
-    for path in ("/api/reports/8949", "/api/reports/holdings", "/api/reports/summary?year=" + "2" * 9):
+    for path in (
+        "/api/reports/8949",
+        "/api/reports/holdings",
+        "/api/reports/audit-trail",
+        "/api/reports/summary?year=" + "2" * 9,
+    ):
         assert (world.get(path).status, world.get(path).json()) == (422, {"error": "invalid request"})
 
 
@@ -319,6 +324,7 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
         "basis": "40.00",
         "fmv": None,
         "donor_acquired": None,
+        "donor_always_long": False,
         "allocations": [],
         "gifts": [],
         "moves": [],
@@ -326,6 +332,11 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
         "method": None,
         "late": None,
         "stale": False,
+        "dropped_picks": None,
+        "dropped_at": None,
+        "ignored_by_automatic": False,
+        "standing_order": False,
+        "txid": None,
     }
     assert (moved["to"], moved["fee_sats"], moved["picks"], moved["missing_basis"]) == (x, 1, None, None)
     assert [
@@ -375,3 +386,107 @@ def test_the_audit_trail_shows_a_withdrawals_created_lot_adr0009(world: World) -
     assert [(p["lot"], p["into"], p["to"]) for p in moved["moves"]] == [
         (lot, f"{lot}@{withdrawal}", world.wallet)
     ]
+
+
+def test_the_audit_trail_shows_a_stale_entrys_dropped_choice_adr0044(world: World) -> None:
+    """#385: the deposit moved a's 1,000 sats, which the sale's choice named as b's moved part: stale,
+    so FIFO sold half of a's, and the entry shows the lots and sats chosen, and when."""
+    exchange = ac.add_entity(world.db, "Another exchange", "exchange")
+    x = ac.add_tax_account(world.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
+    a = world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    b = world.add("buy", world.wallet, "2024-02-02T12:00:00Z", 1_000, usd="20.00")
+    deposit = world.add("deposit", world.wallet, "2024-03-02T12:00:00Z", 1_000, to=x)
+    sale = world.add("sell", x, "2025-03-01T12:00:00Z", 500, usd="30.00")
+    world.identify(sale, (f"{b}@{deposit}", 500))
+    (sold,) = world.get("/api/reports/audit-trail?year=2025").json()["movements"]
+    assert (sold["event"], sold["stale"], sold["picks"], sold["ignored_by_automatic"]) == (
+        sale,
+        True,
+        None,
+        False,
+    )
+    assert (sold["dropped_picks"], sold["dropped_at"]) == ([{"lot": f"{b}@{deposit}", "sats": 500}], NOW)
+    assert [(p["lot"], p["sats"], p["basis"]) for p in sold["allocations"]] == [
+        (f"{a}@{deposit}", 500, "5.00")
+    ]
+
+
+def test_the_audit_trail_marks_a_choice_automatic_mode_didnt_use_adr0021(world: World) -> None:
+    """#385: the wallet is in automatic mode over no standing order, so its spend's stored choice of b
+    is set aside and FIFO spends a; the entry says so, and shows no dropped choice (it isn't stale)."""
+    a = world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    b = world.add("buy", world.wallet, "2024-02-02T12:00:00Z", 1_000, usd="20.00")
+    spend = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 500, usd="30.00")
+    world.identify(spend, (b, 500))
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    (spent,) = out["movements"]
+    assert (spent["event"], spent["method"], spent["ignored_by_automatic"], spent["stale"]) == (
+        spend,
+        "fifo",
+        True,
+        False,
+    )
+    assert (spent["picks"], spent["dropped_picks"], spent["standing_order"]) == (None, None, False)
+    assert [p["lot"] for p in spent["allocations"]] == [str(a)]
+    assert out["automatic"] == [spend]
+
+
+def test_the_audit_trail_tells_a_fifo_standing_order_from_the_fallback_t508(world: World) -> None:
+    """#385: the ordered wallet's spend took its FIFO standing order; the default wallet's, FIFO."""
+    ordered = ac.add_tax_account(world.db, "Ordered wallet", "self_custody", standing_method="fifo")
+    world.add("buy", ordered, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    world.add("buy", world.wallet, "2024-01-03T12:00:00Z", 1_000, usd="10.00")
+    by_order = world.add("spend", ordered, "2025-03-01T12:00:00Z", 500, usd="30.00")
+    by_default = world.add("spend", world.wallet, "2025-03-02T12:00:00Z", 500, usd="30.00")
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert [(m["event"], m["method"], m["standing_order"]) for m in out["movements"]] == [
+        (by_order, "fifo", True),
+        (by_default, "fifo", False),
+    ]
+
+
+def test_the_audit_trail_shows_an_inherited_donor_lot_241(world: World) -> None:
+    """#385: a gift whose donor inherited the coins is always long-term (IRC §1223(9))."""
+    gift = world.add(
+        "gift_in",
+        world.wallet,
+        "2025-02-01T12:00:00Z",
+        1_000,
+        usd="4.00",
+        fmv="10.00",
+        donor_acquired="2024-12-01",
+        donor_always_long=True,
+    )
+    plain = world.add(
+        "gift_in",
+        world.wallet,
+        "2025-02-02T12:00:00Z",
+        1_000,
+        usd="4.00",
+        fmv="8.00",
+        donor_acquired="2024-12-01",
+    )
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert [
+        (m["event"], m["kind"], m["basis"], m["fmv"], m["donor_acquired"], m["donor_always_long"])
+        for m in out["movements"]
+    ] == [
+        (gift, "gift_in", "4.00", "10.00", "2024-12-01", True),
+        (plain, "gift_in", "4.00", "8.00", "2024-12-01", False),
+    ]
+
+
+def test_the_audit_trail_shows_each_stored_events_txid_t503(world: World) -> None:
+    """#386: the stored txid of a buy and of a deposit, and none for an event stored without one."""
+    exchange = ac.add_entity(world.db, "Another exchange", "exchange")
+    x = ac.add_tax_account(world.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
+    bought = world.add("buy", world.wallet, "2025-01-02T12:00:00Z", 1_000, usd="10.00", txid="ab" * 32)
+    deposit = world.add("deposit", world.wallet, "2025-02-01T12:00:00Z", 1_000, to=x, txid="cd" * 32)
+    sale = world.add("sell", x, "2025-03-01T12:00:00Z", 500, usd="30.00")
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert [(m["event"], m["txid"]) for m in out["movements"]] == [
+        (bought, "ab" * 32),
+        (deposit, "cd" * 32),
+        (sale, None),
+    ]
+    assert not any("txid" in line for line in out["not_recorded"])
