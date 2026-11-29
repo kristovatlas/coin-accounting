@@ -41,6 +41,7 @@ from coinacct.chain import reorg, spenders, txs
 from coinacct.chain.spenders import BIP30_OVERWRITTEN, Spend, SpendState
 from coinacct.chain.txs import ChainRpc, NodeError
 from coinacct.domain.chain import Outpoint, Tx, TxOut
+from coinacct.doxx.cospend import CoSpend, CoSpendInput, suggest_cospend
 from coinacct.services.imports import ImportRefused, OfflineError, db_errors
 from coinacct.storage import accounts, chain_cache, tags
 from coinacct.storage.chain_cache import SpentBy, StaleTipError, reference_tip
@@ -91,6 +92,7 @@ class TxView:
     inputs: tuple[InputView, ...]
     outputs: tuple[OutputView, ...]
     mixing: bool | None = None  # the user's mixing flag (PLAN §3), None if nobody has set one
+    cospend: CoSpend | None = None  # co-spend suggestions (doxx.cospend; T-504)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,8 +189,11 @@ class Graph:
     def tx(self, txid: str, blockhash: str | None) -> TxView:
         """One transaction, with its inputs' and outputs' owners."""
         found = self._fetch(txid, blockhash)
-        owners, flag = self._read(lambda r: (_owners(r), tags.mixing(r, found.txid)))
-        return dataclasses.replace(_view(found, owners), mixing=flag)
+        owners, flag, queued = self._read(
+            lambda r: (_owners(r), tags.mixing(r, found.txid), chain_cache.queued_for_review(r, found.txid))
+        )
+        view = _view(found, owners)
+        return dataclasses.replace(view, mixing=flag, cospend=_cospend(view, flag, queued=queued))
 
     def spender(self, txid: str, blockhash: str | None, n: int) -> SpendView:
         """What spent output `n` of the transaction. A confirmed spend comes from the cache when it
@@ -263,6 +268,21 @@ class Graph:
             ):
                 return spend, spending, after
         raise OfflineError("the chain changed during the lookup; try again in a moment")
+
+
+def _cospend(view: TxView, mixing: bool | None, *, queued: bool) -> CoSpend:
+    """The common-input suggestions for a transaction: suggestions only, never applied (T-504)."""
+    inputs = [
+        CoSpendInput(
+            i.script_hex,
+            i.address,
+            None if i.owner is None else i.owner.entity_id,
+            None if i.owner is None else i.owner.tax_account_id,
+        )
+        for i in view.inputs
+    ]
+    confirmed = view.blockhash is not None and view.confirmations >= 1
+    return suggest_cospend(inputs, [o.sats for o in view.outputs], mixing, confirmed=confirmed, queued=queued)
 
 
 def _owners(conn: Connection) -> dict[str, Owner]:

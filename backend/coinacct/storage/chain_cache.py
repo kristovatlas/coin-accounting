@@ -509,6 +509,11 @@ def pending_review(conn: sqlite3.Connection) -> frozenset[str]:
     return frozenset(str(t) for (t,) in conn.execute("SELECT txid FROM review_queue"))
 
 
+def queued_for_review(conn: sqlite3.Connection, txid: str) -> bool:
+    """Whether a reorg removed this transaction and it still waits for review (T-207, T-506)."""
+    return conn.execute("SELECT 1 FROM review_queue WHERE txid = ?", (txid,)).fetchone() is not None
+
+
 def clear_review(conn: sqlite3.Connection, txids: Iterable[str]) -> None:
     """The events built on these txids have been flagged for review."""
     with transaction(conn):

@@ -1096,14 +1096,102 @@ def test_a_wallet_whose_recorded_method_is_specific_blocks_adr0041(
     §3, "Other methods"): a wallet whose standing method is `specific` isn't traced, and each of its
     spends blocks (`other_method`), rather than its coins silently overriding the user's method."""
     conn, ledger = db
-    chain.bought()
+    buy = chain.bought()
     spend = chain.spend()
     conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.wallet,))
     run = ledger.run()
-    assert run.unchecked == (Unchecked(spend, "other_method"),)
+    assert run.unchecked == (Unchecked(buy, "other_method"), Unchecked(spend, "other_method"))
     assert wallet_txs(run) == []
     (row,) = run.result.allocations  # by the wallet's own method, provisionally
     assert (row.disposal, row.sats) == (str(spend), 600)
+
+
+def test_a_specific_wallet_that_has_not_spent_still_blocks_and_is_not_traced_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A `specific` wallet is left out of coin tracing from the start, not only once a spend is found
+    (ADR 0041 §3): with only a linked buy, the buy blocks (`other_method`), and its coin isn't traced
+    (it gets no `bad_link` or `unconfirmed` check)."""
+    conn, ledger = db
+    buy = chain.bought()
+    conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.wallet,))
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(buy, "other_method"),)
+    assert wallet_txs(run) == []
+
+
+def test_a_self_transfer_into_a_specific_wallet_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A traced wallet's self-transfer into a `specific` wallet moves lots to a wallet coin tracing
+    doesn't follow (ADR 0041 §3): the transfer blocks (`other_method`), though the destination has no
+    spend of its own, and the source's spend is still traced."""
+    conn, ledger = db
+    chain.bought()
+    _paying(
+        chain, TxOut(600, OTHER_SCRIPT, "witness_v0_keyhash"), TxOut(390, WALLET_SCRIPT, "witness_v0_keyhash")
+    )
+    move = ev.add_event(
+        conn,
+        ev.Event("self_transfer", chain.wallet, SPENT, 610, to=chain.other, fee_sats=10, txid=h(2)),
+        at=AT,
+    )
+    conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.other,))
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(move, "other_method"),)
+    (wtx,) = wallet_txs(run)
+    assert wtx.txid == h(2)
+
+
+BURN = "6a02" + "77" * 2  # a value-bearing OP_RETURN script the user has tagged as a wallet's
+
+
+def test_a_burned_output_on_the_users_own_script_is_nobodys_and_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A provably unspendable output with value is no held coin even when its script is tagged as the
+    spending wallet's: its sats are burned, so it is nobody's, and the engine blocks it as an
+    unclassified output (ADR 0041 §3), rather than counting the burned sats as change."""
+    conn, ledger = db
+    ac.add_addresses(conn, [(BURN, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    chain.bought()
+    _paying(
+        chain,
+        TxOut(600, STRANGER, "witness_v0_keyhash"),
+        TxOut(5, BURN, "nulldata"),
+        TxOut(385, WALLET_SCRIPT, "witness_v0_keyhash"),
+    )
+    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 600, D("30.00"), txid=h(2)), at=AT)
+    run = ledger.run()
+    (wtx,) = wallet_txs(run)
+    assert [(o.vout, o.account, o.kind, o.event) for o in wtx.outputs] == [
+        (0, None, None, str(spend)),
+        (1, None, None, None),  # burned: nobody's, though the script is tagged as the wallet's
+        (2, str(chain.wallet), "self_custody", None),
+    ]
+    (block,) = run.blocking
+    assert isinstance(block, Untraced)
+    assert (block.event, block.reason) == (str(spend), "unclassified_output")
+
+
+def test_a_link_to_a_burned_output_on_the_users_own_script_is_refused_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A lot can't sit on a provably unspendable output, even one whose script is tagged as the wallet's
+    (ADR 0041 §3): the link is left out (`bad_link`)."""
+    conn, ledger = db
+    ac.add_addresses(conn, [(BURN, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    chain.tx(
+        h(1),
+        100,
+        BOUGHT,
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(1_000, BURN, "nulldata"), TxOut(3_900, STRANGER, "witness_v0_keyhash")),
+    )
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, BOUGHT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(1), 0, 1_000), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(buy, "bad_link"),)
 
 
 def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(
