@@ -37,36 +37,48 @@ Chosen option: 1, because a rejection answers the question the heuristic asks ("
 - **Option 3** throws away a correct candidate when only another one was wrong. In a shared spend, S may well be the other party's.
 - **Option 4** fails PLAN §3's "remembered", and would lose the user's answers with the browser profile.
 
-**Stored data** (amends PLAN §2):
-- **`suggestion_rejection`** (added to PLAN §2 in this PR): id, `kind` (`cospend` only, for now), the address's `script_hex`, the rejected `entity_id`, the `source_txid` it was rejected from, `rejected_at`, and `withdrawn_at` (null while it holds).
-- **At most one holding rejection** per (kind, script, entity), enforced by a partial unique index.
-- **Rejecting the user** (`entity_id` = the user) rejects all of the user's accounts for S. A per-account rejection isn't needed: the user then picks an account among the rest, or none.
+**Stored data** (added to PLAN §2 in this PR):
+- **`suggestion_rejection`:** id, `kind`, the address's `script_hex`, the rejected `entity_id`, the `source_txid` it was rejected from, `rejected_at`, and `withdrawn_at` (null while it holds). `kind` is `cospend` for now.
+- **`entity_id`** is `REFERENCES entity (id) ON DELETE RESTRICT`, like every entity key in m0005: an entity with rejections can't be deleted, never cascading into the user's answers.
+- **`script_hex`** has the same format CHECK as `address.script_hex`, and no foreign key, since a rejected address is by definition not in the user DB.
+- **At most one holding rejection** per (kind, script, entity), enforced by a partial unique index on the rows whose `withdrawn_at` is null.
+- **A rejection names an owner, never an account.** If S is the user's but the suggested account is wrong, the user accepts and picks another account, or none. Rejecting the user hides every user account for S.
+- **The source transaction** is a record of where the answer was given. A rejection stands if a reorg removes that transaction (T-506): it answers a question about S and E, not about the transaction.
 
-**Undoing:** a rejection is withdrawn, never deleted (`withdrawn_at` is set). This keeps the rule of ADR 0038 that a migration doesn't delete data the user entered, and lets the history show it.
+**Schema rules** (the migration adds them, each with a `_t408` test that it refuses):
+- a trigger refusing DELETE on `suggestion_rejection`
+- a trigger refusing an UPDATE of any column but `withdrawn_at`
+- `withdrawn_at` may only go from null to a value, once: a trigger refuses clearing or re-dating it
+- a CHECK that `withdrawn_at` is null or not before `rejected_at`; both times are set by the app, never taken from the request
+
+**Undoing:** a rejection is withdrawn, never deleted. Rejecting the same owner again later adds a new row. The history shows every rejection and withdrawal.
 
 **Change log:**
-- Each rejection and each withdrawal is logged as kind `suggestion_rejection`, origin `user`.
-- Adding the kind rebuilds the `change_log` table as m0011 did. The rebuild copies every row unchanged, checks that the copy is equal, and recreates the append-only triggers and the `origin` CHECK exactly (T-408, m0010).
-- The migration changes no other rule.
+- Each rejection and each withdrawal is logged as kind `suggestion_rejection`, origin `user`. Its subject names the rejection's kind, script and entity, so later suggestion sources use the same change-log kind with their own `suggestion_rejection.kind` value, and need no further rebuild.
+- Adding the kind rebuilds `change_log` as m0011 did. The rebuild recreates every CHECK, trigger and index of m0011's `change_log` unchanged, and adds only the new kind: the `at`, `subject`, `before` and `after` CHECKs, the rule that `heuristic` is allowed only on `tx_flag` (T-504), and the triggers `change_log_is_append_only_update`, `change_log_is_append_only_delete`, `change_log_no_replace`, `change_log_ids_are_positive` and `change_log_names_its_origin` (T-408). It copies every row and checks the copy is equal.
+- The origin CHECK also requires origin `user` on a `suggestion_rejection` row. That makes the DB refuse more, never less.
+- The migration's tests rerun the existing T-408 and T-504 schema tests against the upgraded DB, as m0011's `test_the_upgrade_keeps_every_change_log_row_and_its_rules_t408` does.
 
 **Effect on suggestions:**
-- `doxx/cospend.py` takes the holding rejections for the transaction's unrecorded scripts, and leaves the rejected owners out of each suggestion's choices.
-- A suggestion whose every candidate is rejected isn't offered.
-- The reply lists, per suggestion, which candidates the user rejected (at most one per candidate, so it stays linear in the transaction's size, T-205), so the panel can show them with an undo.
-- A rejection never blocks the user from tagging S by hand, and doesn't change anything the user has already tagged.
+- `services/` reads the holding rejections for the transaction's unrecorded scripts through `storage/`, and passes them to `doxx/cospend.py` as values (doxx stays a pure engine, architecture §2).
+- Rejected owners are left out of a suggestion's choices. A suggestion whose every candidate is rejected is still returned, **marked rejected**, so the panel can show it with an undo. That is how every holding rejection stays reachable.
+- **Bounded:** the reply lists the holding rejections once, as a flat list of (script, entity) pairs, not per suggestion. Its length is at most the number of rejections the user made for those scripts. Past a fixed cap (at most `chain/txs.MAX_PARENTS`, which already bounds a transaction's parents, T-205), the reply returns no suggestions and gives the reason, rather than returning part of them.
+- A rejection never blocks the user from tagging S by hand. **Tagging S as E by hand** withdraws a holding rejection of (S, E) in the same write, logged, so the DB never holds both answers at once. A rejection doesn't change anything the user has already tagged.
 
-**The guard** (`storage.tags.SuggestionGuard`): accepting a suggestion also refuses if the chosen owner was rejected for that address since the suggestion was read, inside the write's transaction.
+**The guard** (`storage.tags.SuggestionGuard`): accepting a suggestion also refuses if a holding rejection exists for (kind, S, chosen owner) at write time, checked inside the write's transaction. A pick of one of the user's accounts is checked against a rejection of the user.
+
+**THREAT_MODEL:** T-408's and T-504's mitigations name rejections as planned (ADR 0047) in this PR. Their statuses and evidence change with the implementing PR.
 
 ### Consequences
 
 - Good: PLAN §3's "rejections are remembered" holds, with one answer per question instead of one per transaction.
-- Good: the user's answers are durable, backed up with the volume, change-logged, and can be undone.
-- Bad: rebuilding `change_log` to add a kind is a migration of the table T-408's append-only rule protects. It is the same kind of rebuild m0011 did, with the same copy check, and the review panel and the tripwire look at it.
-- Bad: a rejection made from one transaction also hides the owner in a transaction where the evidence is stronger. The panel shows rejected candidates with an undo, so the user can withdraw it there.
-- Bad: other suggestion sources (PLAN §3's "a tx that pays the user from a tagged cluster produces a suggested event") will need their own `kind` value and may need other keys. This ADR covers co-spend suggestions only.
+- Good: the user's answers are durable, backed up with the volume, change-logged, and can be undone. Every holding rejection stays visible where it applies.
+- Bad: rebuilding `change_log` to add a kind is a migration of the table T-408's append-only rule protects. It is the same kind of rebuild m0011 did, with every rule named above and the same copy check, and the review panel and the tripwire look at it.
+- Bad: a rejection made from one transaction also hides the owner in a transaction where the evidence is stronger. The panel shows the rejected suggestion there with an undo, so the user can withdraw it.
+- Bad: other suggestion sources (PLAN §3's suggested events) will need their own `suggestion_rejection.kind` value and may need other keys. That changes the table's CHECK, not the change log. This ADR covers co-spend suggestions only.
 
 ## References
 
 - PLAN §2 (the data model), §3 ("rejections are remembered"); ADR 0010 (heuristics only suggest); ADR 0038 (which migrations need an ADR)
-- THREAT_MODEL T-205 (bounded replies), T-408 (the append-only change log), T-504 (heuristic misattribution)
-- PR #407 (co-spend suggestions), PR #408 (their panel); migration m0011 (the change-log rebuild pattern)
+- THREAT_MODEL T-205 (bounded replies), T-408 (the append-only change log), T-504 (heuristic misattribution), T-506 (reorgs)
+- PR #407 (co-spend suggestions), PR #408 (their panel); migrations m0005 (entity keys) and m0011 (the change-log rebuild pattern)
