@@ -352,7 +352,7 @@ def test_the_upgrade_from_schema_12_keeps_every_row_adr0038(tmp_path: Path) -> N
     conn = open_db(data)
     try:
         assert [conn.execute(f"SELECT * FROM {t} ORDER BY 1").fetchall() for t in tables] == before  # noqa: S608
-        assert conn.execute("PRAGMA user_version").fetchone() == (len(STEPS),) == (13,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (len(STEPS),)  # the latest step
         refresh(conn, p("2025-01-01", "93000.12"))
         pr.store_import(
             conn, [p("2025-01-02", "1.00", method="import", source="csv-import")], file_hash=HASH, at=AT
