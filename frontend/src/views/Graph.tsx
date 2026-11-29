@@ -106,15 +106,18 @@ function History({ changes }: { changes: Change[] }) {
 const WITHHELD: Record<string, string> = {
   mixing_flag: "You marked this as a mixing transaction, so its other inputs aren't suggested.",
   unconfirmed: "This transaction isn't confirmed yet (it may be replaced), so its inputs aren't suggested.",
+  queued_for_review:
+    "A reorg removed this transaction once, and what was built on it waits for review, so its inputs" +
+    " aren't suggested.",
   looks_like_coinjoin:
     "This looks like a CoinJoin (several outputs of one value), so its other inputs aren't suggested. If" +
-    " it isn't a mix, mark it as not one above.",
+    " it isn't a mix, leave \"A mixing transaction\" unchecked and click Save above.",
 };
 
 type Choice = { entity: number; account: number | null };
 const choiceKey = (c: Choice) => `${c.entity}:${c.account ?? ""}`;
 
-// Each owner the address may belong to: for the user, one choice per account it was co-spent with.
+// Each owner a suggestion may belong to: for the user, one choice per account it was co-spent with.
 function choices(candidates: CoSpendCandidate[]): Choice[] {
   return candidates.flatMap((c) =>
     c.tax_account_ids.length > 0
@@ -125,7 +128,8 @@ function choices(candidates: CoSpendCandidate[]): Choice[] {
 
 // Co-spend suggestions (PLAN §3, T-504): addresses spent here together with recorded ones, perhaps the
 // same owner's. Read fresh from the server each time (and after the mixing flag changes): only what it
-// suggests now can be accepted, and nothing is applied until the user accepts one.
+// suggests now can be accepted. Nothing is applied until the user accepts one, and with more than one
+// possible owner none is preselected, so accepting is always a choice.
 function CoSpendPanel(props: {
   node: TxNode;
   session: string;
@@ -139,6 +143,7 @@ function CoSpendPanel(props: {
   const [chosen, setChosen] = useState<Record<string, string>>({});
   const [labels, setLabels] = useState<Record<string, string>>({});
   const [result, setResult] = useState<string | null>(null);
+  const [pending, setPending] = useState(false); // one accept at a time
   const [reloads, setReloads] = useState(0);
   const loads = useRef(0); // only the latest load's answer is shown
 
@@ -163,15 +168,19 @@ function CoSpendPanel(props: {
     id === ME ? "You" : (accounts?.entities.find((e) => e.id === id)?.name ?? `owner ${id}`);
   const choiceName = (c: Choice) =>
     c.account === null ? entityName(c.entity) : `${entityName(c.entity)}, in ${accountName(c.account)}`;
+  const options = choices(cospend?.candidates ?? []);
+  // The one choice, or the user's pick: never a default among several.
+  const picked = (script: string): Choice | undefined =>
+    options.length === 1 ? options[0] : options.find((c) => choiceKey(c) === chosen[script]);
 
   async function accept(sug: CoSpendSuggestion) {
+    const choice = picked(sug.script);
+    if (choice === undefined || pending) return;
     setResult(null);
-    const options = choices(sug.candidates);
-    const choice = options.find((c) => choiceKey(c) === chosen[sug.script]) ?? options[0];
-    if (choice === undefined) return;
+    setPending(true);
     const label = labels[sug.script] ?? "";
     try {
-      await acceptCospend(session, {
+      const saved = await acceptCospend(session, {
         txid: node.txid,
         blockhash: node.blockhash,
         script: sug.script,
@@ -182,13 +191,17 @@ function CoSpendPanel(props: {
       onTagged(sug.script, { entity_id: choice.entity, tax_account_id: choice.account, label, client_ids: [] }, sug.address);
       const whose =
         choice.account === null ? `${entityName(choice.entity)}'s` : `yours, in ${accountName(choice.account)}`;
-      setResult(`Recorded ${sug.address ?? "the address"} as ${whose}.`);
+      const scan = saved.new ? " The app is scanning this address's history." : "";
+      setResult(`Recorded ${sug.address ?? "the address"} as ${whose}.${scan}`);
     } catch (e) {
       setResult(message(e));
+    } finally {
+      setPending(false);
     }
     setReloads((n) => n + 1);
   }
 
+  const withheld = cospend?.withheld ?? null;
   return (
     <section id="graph-cospend" className="graph-cospend">
       <h4>Co-spend suggestions</h4>
@@ -199,16 +212,18 @@ function CoSpendPanel(props: {
       </p>
       {error !== null && <p id="graph-cospend-error">{error}</p>}
       {cospend === null && error === null && <p>Loading…</p>}
-      {cospend?.withheld != null && (
-        <p id="graph-cospend-withheld">{WITHHELD[cospend.withheld] ?? cospend.withheld}</p>
+      {withheld !== null && (
+        <p id="graph-cospend-withheld">{Object.hasOwn(WITHHELD, withheld) ? WITHHELD[withheld] : withheld}</p>
       )}
-      {cospend !== null && cospend.withheld === null && cospend.suggestions.length === 0 && (
-        <p id="graph-cospend-none">No suggestions: nothing recorded is spent here, or every other input is.</p>
-      )}
-      {cospend !== null && (cospend.suggestions[0]?.candidates.length ?? 0) > 1 && (
+      {cospend !== null && cospend.candidates.length > 1 && (
         <p id="graph-cospend-shared" className="graph-cospend-shared">
           Recorded inputs of more than one owner are spent here, so this is likely a shared spend (a PayJoin or a
           collaborative payment), where the guess that co-spent coins share an owner is often wrong.
+        </p>
+      )}
+      {cospend !== null && withheld === null && cospend.suggestions.length === 0 && (
+        <p id="graph-cospend-none">
+          No suggestions: no input address the app doesn't hold yet is spent here alongside a recorded one.
         </p>
       )}
       {cospend !== null && cospend.suggestions.length > 0 && (
@@ -216,30 +231,42 @@ function CoSpendPanel(props: {
           {cospend.suggestions.map((sug) => (
             <li key={sug.script} className="graph-cospend-item">
               <span className="address">{sug.address ?? sug.script}</span>{" "}
-              <label>
-                Perhaps{" "}
-                <select
-                  className="graph-cospend-owner"
-                  value={chosen[sug.script] ?? choiceKey(choices(sug.candidates)[0] ?? { entity: 0, account: null })}
-                  onChange={(e) => setChosen((c) => ({ ...c, [sug.script]: e.target.value }))}
-                >
-                  {choices(sug.candidates).map((c) => (
-                    <option key={choiceKey(c)} value={choiceKey(c)}>
-                      {choiceName(c)}
-                    </option>
-                  ))}
-                </select>
-              </label>{" "}
+              {options.length === 1 ? (
+                <span className="graph-cospend-owner">Perhaps {choiceName(options[0] as Choice)}</span>
+              ) : (
+                <label>
+                  Perhaps{" "}
+                  <select
+                    className="graph-cospend-owner"
+                    value={chosen[sug.script] ?? ""}
+                    onChange={(e) => setChosen((c) => ({ ...c, [sug.script]: e.target.value }))}
+                  >
+                    <option value="">Choose an owner…</option>
+                    {options.map((c) => (
+                      <option key={choiceKey(c)} value={choiceKey(c)}>
+                        {choiceName(c)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}{" "}
               <label>
                 Label{" "}
                 <input
                   className="graph-cospend-label"
                   maxLength={200}
+                  autoComplete="off"
+                  spellCheck={false}
                   value={labels[sug.script] ?? ""}
                   onChange={(e) => setLabels((l) => ({ ...l, [sug.script]: e.target.value }))}
                 />
               </label>{" "}
-              <button type="button" className="graph-cospend-accept" onClick={() => void accept(sug)}>
+              <button
+                type="button"
+                className="graph-cospend-accept"
+                disabled={pending || picked(sug.script) === undefined}
+                onClick={() => void accept(sug)}
+              >
                 Accept
               </button>
             </li>
@@ -504,8 +531,7 @@ export function Graph({ session }: { session: string }) {
   const [accounts, setAccounts] = useState<Accounts | null>(null);
 
   // Owners, wallets and wallet apps can be added in the import view at any time: reload them whenever
-  // an output's panel opens, so the tag form offers what exists now.
-  const selectedOutput = selected !== null && selected.startsWith("out:") ? selected : null;
+  // a panel opens, so the tag form and the co-spend suggestions name what exists now.
   useEffect(() => {
     let cancelled = false;
     getAccounts(session).then(
@@ -515,7 +541,7 @@ export function Graph({ session }: { session: string }) {
     return () => {
       cancelled = true;
     };
-  }, [session, selectedOutput]);
+  }, [session, selected]);
 
   // One Cytoscape instance for the view's life; its elements follow `graph` below.
   useEffect(() => {

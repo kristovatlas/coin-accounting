@@ -244,9 +244,10 @@ export type GraphTx = {
 // Co-spend suggestions (doxx/cospend.py, PLAN §3, T-504): an unrecorded address spent alongside a recorded
 // one, perhaps that owner's. Only suggestions: none is applied until the user accepts it.
 export type CoSpendCandidate = { entity_id: number; tax_account_ids: number[] }; // accounts: the user's only
-export type CoSpendSuggestion = { script: string; address: string | null; candidates: CoSpendCandidate[] };
+export type CoSpendSuggestion = { script: string; address: string | null };
 export type CoSpend = {
-  withheld: "mixing_flag" | "unconfirmed" | "looks_like_coinjoin" | null; // why none are suggested
+  withheld: "mixing_flag" | "unconfirmed" | "queued_for_review" | "looks_like_coinjoin" | null; // why none are suggested
+  candidates: CoSpendCandidate[]; // the recorded inputs' owners: whose each suggestion may be
   suggestions: CoSpendSuggestion[];
 };
 export type Spender = {
