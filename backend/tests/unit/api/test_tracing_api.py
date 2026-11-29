@@ -1,0 +1,264 @@
+"""The coin-tracing routes (ADR 0041 §1, §4; M6): tracking starts and lot links, through
+`services.tracing.Tracing`. Synthetic data only."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from coinacct.api.app import create_app
+from coinacct.api.session import Sessions
+from coinacct.services.events import Events
+from coinacct.services.startup import NodeStatus
+from coinacct.services.tracing import Tracing
+from coinacct.storage import accounts as ac
+from coinacct.storage.chain_state import record_chain
+from coinacct.storage.datadir import open_data_dir
+from coinacct.storage.db import open_db, open_reader, transaction
+
+from .asgi import PORT, Reply, call
+
+TOKEN = "launch-token-for-tests"
+NOW = "2026-10-14T12:00:00+00:00"
+START = "2025-01-01T00:00:00Z"
+TXID = "ab" * 32
+OTHER = "cd" * 32
+
+
+class World:
+    def __init__(self, tmp_path: Path, timeout: float = 5.0) -> None:
+        d = tmp_path / "data"
+        d.mkdir(mode=0o700)
+        data = open_data_dir(str(d))
+        self.db = open_db(data, timeout=timeout)
+        record_chain(self.db, "regtest")
+        self.wallet = ac.add_tax_account(self.db, "Wallet", "self_custody")
+        exchange = ac.add_entity(self.db, "Some exchange", "exchange")
+        self.exchange = ac.add_tax_account(self.db, "Exchange", "custodial", entity_id=exchange)
+        self.app = create_app(
+            port=PORT,
+            sessions=Sessions(TOKEN),
+            status=lambda: NodeStatus(online=False, chain="regtest", reasons=()),
+            on_quit=lambda: None,
+            events=Events(self.db, lambda: open_reader(data), now=lambda: NOW),
+            tracing=Tracing(self.db, lambda: open_reader(data), now=lambda: NOW),
+        )
+        session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
+        self.auth = {"Authorization": f"Bearer {session}"}
+
+    def post(self, path: str, body: dict[str, Any]) -> Reply:
+        return call(self.app, "POST", path, headers=self.auth, json_body=body)
+
+    def get(self, path: str) -> Reply:
+        return call(self.app, "GET", path, headers=self.auth)
+
+    def bought(self) -> int:
+        body = {
+            "kind": "buy",
+            "account": self.wallet,
+            "at": "2025-03-01T12:00:00Z",
+            "sats": 1000,
+            "usd": "10.00",
+        }
+        event_id: int = self.post("/api/events", body).json()["id"]
+        return event_id
+
+    def logged(self, kind: str) -> list[tuple[str, str, str]]:
+        return self.db.execute(
+            "SELECT at, subject, origin FROM change_log WHERE kind = ? ORDER BY id", (kind,)
+        ).fetchall()
+
+    def log_size(self) -> int:
+        count: int = self.db.execute("SELECT count(*) FROM change_log").fetchone()[0]
+        return count
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[World]:
+    w = World(tmp_path)
+    yield w
+    w.db.close()
+
+
+def test_a_tracking_start_is_set_replaced_listed_and_cleared_t408(world: World) -> None:
+    assert world.get("/api/tracking-starts").json() == {"tracking_starts": []}
+    reply = world.post("/api/tracking-starts", {"account": world.wallet, "start": START})
+    assert (reply.status, reply.json()) == (200, {"account": world.wallet})
+    later = "2025-06-01T02:00:00+02:00"
+    assert world.post("/api/tracking-starts", {"account": world.wallet, "start": later}).status == 200
+    assert world.get("/api/tracking-starts").json() == {
+        "tracking_starts": [
+            {"account": world.wallet, "start": "2025-06-01T00:00:00+00:00", "entered_at": NOW}  # in UTC
+        ]
+    }
+    assert world.post("/api/tracking-starts/clear", {"account": world.wallet}).status == 200
+    assert world.get("/api/tracking-starts").json() == {"tracking_starts": []}
+    assert world.logged("tracking_start") == [(NOW, str(world.wallet), "user")] * 3
+
+
+def test_a_link_is_added_listed_and_removed_as_the_users_t408(world: World) -> None:
+    event = world.bought()
+    reply = world.post("/api/events/links", {"id": event, "txid": TXID, "vout": 2**32 - 1, "sats": 600})
+    assert (reply.status, reply.json()) == (201, {"id": event})
+    assert world.get(f"/api/events/links?event_id={event}").json() == {
+        "id": event,
+        "links": [{"txid": TXID, "vout": 2**32 - 1, "sats": 600, "source": "user", "linked_at": NOW}],
+    }
+    removed = world.post("/api/events/links/remove", {"id": event, "txid": TXID, "vout": 2**32 - 1})
+    assert (removed.status, removed.json()) == (200, {"id": event})
+    assert world.get(f"/api/events/links?event_id={event}").json() == {"id": event, "links": []}
+    subject = f"{event}:{TXID}:{2**32 - 1}"
+    assert world.logged("lot_link") == [(NOW, subject, "user")] * 2
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/tracking-starts"),
+        ("POST", "/api/tracking-starts"),
+        ("POST", "/api/tracking-starts/clear"),
+        ("GET", "/api/events/links?event_id=1"),
+        ("POST", "/api/events/links"),
+        ("POST", "/api/events/links/remove"),
+    ],
+)
+def test_every_route_needs_a_session_t104(world: World, method: str, path: str) -> None:
+    assert call(world.app, method, path, json_body={}).status == 401
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"start": "2025-01-01T00:00:00"},  # no time zone
+        {"start": "2025-01-01"},  # a date isn't a moment
+        {"start": 1735689600},  # no Unix time
+        {"start": "1735689600"},
+        {"start": "0001-01-01T00:00:00+05:00"},  # at the calendar's edge
+        {"start": "2009-01-02T00:00:00Z"},  # before the genesis block
+        {"start": "2026-10-14T12:00:01Z"},  # later than now
+        {"account": True},  # strict: no bool for an id
+        {"account": "1"},
+        {"account": 0},
+        {"extra": 1},
+    ],
+)
+def test_an_invalid_tracking_start_is_refused_without_echoing_it(world: World, body: dict[str, Any]) -> None:
+    reply = world.post("/api/tracking-starts", {"account": world.wallet, "start": START, **body})
+    assert reply.status == 422
+    assert all(str(v).encode() not in reply.body for v in body.values() if v not in (True, 0, 1))
+    assert world.get("/api/tracking-starts").json() == {"tracking_starts": []}
+    assert world.log_size() == 0
+
+
+def test_only_a_known_self_custody_account_has_a_tracking_start(world: World) -> None:
+    for account in (world.exchange, 9999):
+        reply = world.post("/api/tracking-starts", {"account": account, "start": START})
+        assert reply.status == 422 and b"9999" not in reply.body
+    assert world.post("/api/tracking-starts/clear", {"account": True}).status == 422
+    assert world.log_size() == 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"txid": TXID.upper()},  # lowercase hex only
+        {"txid": TXID[:-2]},
+        {"txid": OTHER + "00"},
+        {"vout": -1},
+        {"vout": 2**32},
+        {"vout": True},  # strict: no bool for an int
+        {"vout": "0"},
+        {"sats": 0},
+        {"sats": True},
+        {"sats": "600"},
+        {"sats": 401_000_000_000_000_000},  # past the supply
+        {"id": True},
+        {"source": "record"},  # a link added here is the user's
+    ],
+)
+def test_an_invalid_link_is_refused_without_echoing_it(world: World, body: dict[str, Any]) -> None:
+    event = world.bought()
+    before = world.log_size()
+    reply = world.post("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 600, **body})
+    assert reply.status == 422
+    assert TXID.encode() not in reply.body.lower() and OTHER.encode() not in reply.body
+    assert world.get(f"/api/events/links?event_id={event}").json()["links"] == []
+    assert world.log_size() == before
+
+
+def test_a_link_storage_refuses_gets_its_fixed_message(world: World) -> None:
+    event = world.bought()
+    world.post("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 600})
+    before = world.log_size()
+    for path, body in (
+        ("/api/events/links", {"id": event, "txid": OTHER, "vout": 0, "sats": 1}),  # another transaction
+        ("/api/events/links", {"id": event, "txid": TXID, "vout": 1, "sats": 401}),  # more than arrived
+        ("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 1}),  # linked already
+        ("/api/events/links/remove", {"id": event, "txid": TXID, "vout": 7}),  # not linked
+    ):
+        reply = world.post(path, body)
+        assert reply.status == 422
+        assert TXID.encode() not in reply.body and OTHER.encode() not in reply.body
+    sale = {"kind": "sell", "account": world.exchange, "at": "2025-03-01T12:00:00Z", "sats": 1, "usd": "1.00"}
+    sold = world.post("/api/events", sale).json()["id"]
+    reply = world.post("/api/events/links", {"id": sold, "txid": TXID, "vout": 0, "sats": 1})
+    assert reply.status == 422 and b"arrival into a self-custody account" in reply.body
+    assert world.log_size() == before + 1  # only the sale
+
+
+def test_an_unknown_event_is_not_found(world: World) -> None:
+    assert world.get("/api/events/links?event_id=12345").status == 404
+    assert world.post("/api/events/links", {"id": 12345, "txid": TXID, "vout": 0, "sats": 1}).status == 404
+    assert world.post("/api/events/links/remove", {"id": 12345, "txid": TXID, "vout": 0}).status == 404
+
+
+@pytest.mark.parametrize("query", ["", "?event_id=0", "?event_id=true", "?event_id=x", f"?event_id={2**63}"])
+def test_the_links_event_id_is_a_row_id(world: World, query: str) -> None:
+    assert world.get(f"/api/events/links{query}").status == 422
+
+
+def test_a_damaged_stored_record_is_a_422_with_the_remedy_t408(world: World) -> None:
+    event = world.bought()
+    world.post("/api/tracking-starts", {"account": world.wallet, "start": START})
+    world.post("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 600})
+    world.db.execute("DROP TRIGGER tracking_start_is_replaced_never_edited")  # damage past the schema
+    world.db.execute("UPDATE tracking_start SET start = '2025-13-01T00:00:00+00:00'")
+    world.db.execute("UPDATE event SET usd = '1.001'")
+    remedy = {"error": "a stored tracking record is damaged (T-408): restore the user DB from a backup"}
+    reply = world.get("/api/tracking-starts")
+    assert (reply.status, reply.json()) == (422, remedy)
+    reply = world.get(f"/api/events/links?event_id={event}")
+    assert reply.status == 422
+    assert reply.json() == {"error": "a stored event is damaged (T-408): restore the user DB from a backup"}
+
+
+def test_a_busy_db_is_a_503(tmp_path: Path) -> None:
+    w = World(tmp_path, timeout=0.1)
+    event = w.bought()
+    inside, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with transaction(w.db):
+            inside.set()
+            release.wait(5)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    try:
+        assert inside.wait(5)
+        for path, body in (
+            ("/api/tracking-starts", {"account": w.wallet, "start": START}),
+            ("/api/tracking-starts/clear", {"account": w.wallet}),
+            ("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 1}),
+            ("/api/events/links/remove", {"id": event, "txid": TXID, "vout": 0}),
+        ):
+            reply = w.post(path, body)
+            assert reply.status == 503 and "busy" in reply.json()["error"]
+    finally:
+        release.set()
+        t.join(5)
+        w.db.close()
