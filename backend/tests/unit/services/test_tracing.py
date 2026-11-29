@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -133,6 +134,8 @@ def test_refusals_carry_storages_fixed_message_never_the_value(
     attempts: tuple[Callable[[], object], ...] = (
         lambda: service.set_tracking_start(exchange, START),  # not a wallet
         lambda: service.set_tracking_start(9999, START),  # no such account
+        lambda: service.clear_tracking_start(exchange),  # cleared as set: not a wallet
+        lambda: service.clear_tracking_start(9999),  # no such account
         lambda: service.set_tracking_start(wallet, datetime(2027, 1, 1, tzinfo=UTC)),  # after now
         lambda: service.add_link(event, OTHER, 0, 1),  # another transaction's output
         lambda: service.add_link(event, TXID, 1, 401),  # more sats than arrived
@@ -184,3 +187,100 @@ def test_a_busy_db_is_busy(service: Tracing, monkeypatch: pytest.MonkeyPatch, wr
     }[writer]
     with pytest.raises(Busy):
         call()
+
+
+def test_the_clock_is_read_under_the_writers_lock_t508(
+    conn: sqlite3.Connection, readers: Readers, wallet: int
+) -> None:
+    """Read before the lock, two writes' times could be out of order, and a replacement refused as
+    entered before the one it replaces."""
+    inside: list[bool] = []
+
+    def now() -> str:
+        inside.append(conn.in_transaction)
+        return AT
+
+    service = Tracing(conn, readers, now=now)
+    event = bought(conn, wallet)
+    service.set_tracking_start(wallet, START)
+    service.clear_tracking_start(wallet)
+    service.add_link(event, TXID, 0, 1)
+    service.remove_link(event, TXID, 0)
+    assert inside == [True] * 4
+
+
+class FailingReader:
+    """A reader whose statements starting with `prefix` raise SQLite's error `code`."""
+
+    def __init__(self, reader: sqlite3.Connection, prefix: str, code: str) -> None:
+        self.reader, self.prefix, self.code = reader, prefix, code
+
+    def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+        if sql.startswith(self.prefix):
+            e = sqlite3.OperationalError(f"disk I/O error in /secret/user.db near {TXID}")
+            e.sqlite_errorname = self.code
+            raise e
+        return self.reader.execute(sql, params)
+
+    def close(self) -> None:
+        self.reader.close()
+
+
+@pytest.mark.parametrize("prefix", ["BEGIN", "SELECT", "COMMIT"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("SQLITE_BUSY", Busy, "busy"),
+        ("SQLITE_IOERR_READ", ImportRefused, "the user DB can't be used right now; see the log"),
+        ("SQLITE_CORRUPT", ImportRefused, r"damaged \(T-408\): restore the user DB from a backup"),
+    ],
+)
+@pytest.mark.parametrize("read", ["tracking_starts", "links"])
+def test_a_sqlite_error_in_a_read_is_busy_or_a_fixed_refusal_and_closes_the_reader(
+    conn: sqlite3.Connection,
+    readers: Readers,
+    read: str,
+    prefix: str,
+    case: tuple[str, type[Exception], str],
+) -> None:
+    code, error, message = case
+    event = bought(conn, ac.add_tax_account(conn, "Wallet", "self_custody"))
+    Tracing(conn, readers, now=lambda: AT).add_link(event, TXID, 0, 1)
+    service = Tracing(conn, lambda: cast(sqlite3.Connection, FailingReader(readers(), prefix, code)))
+    call: Callable[[], object] = {
+        "tracking_starts": service.tracking_starts,
+        "links": lambda: service.links(event),
+    }[read]
+    with pytest.raises(error, match=message) as raised:
+        call()
+    assert "/secret" not in str(raised.value) and TXID not in str(raised.value)
+    assert readers.all_closed()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("SQLITE_BUSY", Busy, "busy"),
+        ("SQLITE_IOERR_WRITE", ImportRefused, "the user DB can't be used right now; see the log"),
+    ],
+)
+def test_a_sqlite_error_in_a_writes_commit_is_busy_or_a_fixed_refusal(
+    conn: sqlite3.Connection, readers: Readers, wallet: int, case: tuple[str, type[Exception], str]
+) -> None:
+    code, error, message = case
+
+    class FailingCommit:
+        in_transaction = property(lambda self: conn.in_transaction)
+
+        def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+            if sql == "COMMIT":
+                e = sqlite3.OperationalError("disk I/O error in /secret/user.db")
+                e.sqlite_errorname = code
+                raise e
+            return conn.execute(sql, params)
+
+    service = Tracing(cast(sqlite3.Connection, FailingCommit()), readers, now=lambda: AT)
+    with pytest.raises(error, match=message) as raised:
+        service.set_tracking_start(wallet, START)
+    assert "/secret" not in str(raised.value)
+    assert not conn.in_transaction and log(conn) == []

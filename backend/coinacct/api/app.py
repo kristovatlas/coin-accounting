@@ -29,8 +29,9 @@ Routes:
   `GET /api/tracking-starts` (every self-custody account's), `POST /api/tracking-starts` (set or
   replace one) and `/api/tracking-starts/clear`; `GET /api/events/links?event_id=N` (an event's links
   to wallet outputs), `POST /api/events/links` (add one, the user's) and `/api/events/links/remove`. A
-  txid is only ever in a body (T-105). An unknown event is 404, a refusal 422 with a fixed message
-  that never repeats the input (T-403), a busy DB 503.
+  txid is only ever in a body (T-105). An unknown event is 404; an unknown or not self-custody account,
+  set or cleared, is a 422 refusal, as is any other, with a fixed message that never repeats the input
+  (T-403); a busy DB 503. A SQLite error is never a 500: busy is 503, anything else a fixed 422.
 - Ledger (bearer; PLAN §7, ADR 0021 §1, T-507, T-508), through `services.ledger.Ledger`:
   `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and
   each move's, the lots held, the late choices with the standing method's figures, what blocks a

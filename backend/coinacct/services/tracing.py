@@ -2,12 +2,14 @@
 THREAT_MODEL T-403, T-408).
 
 Every change goes through `storage.tracing`, which writes it with its change-log row in one transaction,
-at the app's clock (`change_log.now()`). A link added here is the user's own (`source` `user`). Reads
+at the app's clock (`change_log.now()`), read once the writer's lock is held, so two writes' times are
+in the order they were written (T-508). A link added here is the user's own (`source` `user`). Reads
 open a reader and hold one read transaction, so a read of several statements sees one snapshot
 (architecture §3). An unknown event is `NotFound`; a refusal is `ImportRefused` with the storage layer's
 fixed message, which names the field and never the value (T-403), and a damaged stored row keeps its
 T-408 message with the remedy; a busy DB is `Busy`. These are the event service's error types, which the
-API maps to 404, 422 and 503.
+API maps to 404, 422 and 503. SQLite's own errors reach here only as storage's fixed messages
+(`storage.tracing.writing` and `snapshot`).
 
 Not here: the checks that need the chain cache (that a linked output exists, is the wallet's and holds
 its links) and handing the wallets to the engine (#293).
@@ -47,34 +49,35 @@ class Tracing:
 
     def set_tracking_start(self, account: int, start: datetime) -> None:
         """Set or replace account `account`'s tracking start; it can't be later than now."""
-        with _refused():
+        with _refused(), tracing.writing(self._writer):  # the clock is read under the writer's lock (T-508)
             tracing.set_tracking_start(self._writer, account, start, at=self._now())
 
     def clear_tracking_start(self, account: int) -> None:
-        with _refused():
+        """Clear account `account`'s tracking start; an unknown or not self-custody account is refused."""
+        with _refused(), tracing.writing(self._writer):
             tracing.clear_tracking_start(self._writer, account, at=self._now())
 
     def links(self, event_id: int) -> tuple[Linked, ...]:
         """Event `event_id`'s links, from one snapshot; an unknown event is `NotFound`."""
         with _refused(), self._snapshot() as reader:
             read_event(reader, event_id)  # an unknown event: 404, though it would have no links
+            # storage reads the event again, to check the links against it: expected, in one snapshot
             return tracing.links(reader, event_id)
 
     def add_link(self, event_id: int, txid: str, vout: int, sats: int) -> None:
-        with _refused():
+        with _refused(), tracing.writing(self._writer):
             tracing.add_link(self._writer, event_id, Link(txid, vout, sats, "user"), at=self._now())
 
     def remove_link(self, event_id: int, txid: str, vout: int) -> None:
-        with _refused():
+        with _refused(), tracing.writing(self._writer):
             tracing.remove_link(self._writer, event_id, txid, vout, at=self._now())
 
     @contextmanager
     def _snapshot(self) -> Iterator[Connection]:
         reader = self._open_reader()
         try:
-            reader.execute("BEGIN")  # one snapshot for every statement of the read (architecture §3)
-            yield reader
-            reader.execute("COMMIT")
+            with tracing.snapshot(reader):  # one snapshot for every statement of the read (architecture §3)
+                yield reader
         finally:
             reader.close()
 

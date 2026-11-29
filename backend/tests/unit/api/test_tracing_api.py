@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -17,7 +18,7 @@ from coinacct.services.startup import NodeStatus
 from coinacct.services.tracing import Tracing
 from coinacct.storage import accounts as ac
 from coinacct.storage.chain_state import record_chain
-from coinacct.storage.datadir import open_data_dir
+from coinacct.storage.datadir import DataDir, open_data_dir
 from coinacct.storage.db import open_db, open_reader, transaction
 
 from .asgi import PORT, Reply, call
@@ -29,8 +30,29 @@ TXID = "ab" * 32
 OTHER = "cd" * 32
 
 
+class Failing:
+    """A connection whose statements starting with `prefix` raise SQLite's error `code`."""
+
+    def __init__(self, conn: sqlite3.Connection, prefix: str, code: str) -> None:
+        self.conn, self.prefix, self.code = conn, prefix, code
+
+    @property
+    def in_transaction(self) -> bool:
+        return self.conn.in_transaction
+
+    def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+        if sql.startswith(self.prefix):
+            e = sqlite3.OperationalError(f"disk I/O error in /secret/user.db near {TXID}")
+            e.sqlite_errorname = self.code
+            raise e
+        return self.conn.execute(sql, params)
+
+    def close(self) -> None:
+        self.conn.close()
+
+
 class World:
-    def __init__(self, tmp_path: Path, timeout: float = 5.0) -> None:
+    def __init__(self, tmp_path: Path, timeout: float = 5.0, failing: tuple[str, str] | None = None) -> None:
         d = tmp_path / "data"
         d.mkdir(mode=0o700)
         data = open_data_dir(str(d))
@@ -45,10 +67,19 @@ class World:
             status=lambda: NodeStatus(online=False, chain="regtest", reasons=()),
             on_quit=lambda: None,
             events=Events(self.db, lambda: open_reader(data), now=lambda: NOW),
-            tracing=Tracing(self.db, lambda: open_reader(data), now=lambda: NOW),
+            tracing=self._tracing(data, failing),
         )
         session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
         self.auth = {"Authorization": f"Bearer {session}"}
+
+    def _tracing(self, data: DataDir, failing: tuple[str, str] | None) -> Tracing:
+        if failing is None:
+            return Tracing(self.db, lambda: open_reader(data), now=lambda: NOW)
+        prefix, code = failing  # the writer and every reader fail so
+        writer = cast(sqlite3.Connection, Failing(self.db, prefix, code))
+        return Tracing(
+            writer, lambda: cast(sqlite3.Connection, Failing(open_reader(data), prefix, code)), lambda: NOW
+        )
 
     def post(self, path: str, body: dict[str, Any]) -> Reply:
         return call(self.app, "POST", path, headers=self.auth, json_body=body)
@@ -162,6 +193,29 @@ def test_only_a_known_self_custody_account_has_a_tracking_start(world: World) ->
     assert world.log_size() == 0
 
 
+def test_clearing_refuses_an_unknown_or_custodial_account_as_setting_does(world: World) -> None:
+    for account, message in (
+        (world.exchange, "only a self-custody account has a tracking start"),
+        (9999, "no such account"),
+    ):
+        reply = world.post("/api/tracking-starts/clear", {"account": account})
+        assert (reply.status, reply.json()) == (422, {"error": message})
+    assert world.log_size() == 0
+
+
+def test_without_the_service_there_are_no_tracing_routes() -> None:
+    app = create_app(
+        port=PORT,
+        sessions=Sessions(TOKEN),
+        status=lambda: NodeStatus(online=False, chain="regtest", reasons=()),
+        on_quit=lambda: None,
+    )
+    session = call(app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
+    assert (
+        call(app, "GET", "/api/tracking-starts", headers={"Authorization": f"Bearer {session}"}).status == 404
+    )
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -261,4 +315,36 @@ def test_a_busy_db_is_a_503(tmp_path: Path) -> None:
     finally:
         release.set()
         t.join(5)
+        w.db.close()
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "error"),
+    [
+        ("SQLITE_BUSY", 503, "the user DB is busy; try again in a moment"),
+        ("SQLITE_IOERR_READ", 422, "the user DB can't be used right now; see the log"),
+        (
+            "SQLITE_CORRUPT",
+            422,
+            "a stored tracking record is damaged (T-408): restore the user DB from a backup",
+        ),
+    ],
+)
+@pytest.mark.parametrize("prefix", ["BEGIN", "SELECT", "COMMIT"])
+def test_a_sqlite_error_is_a_503_or_a_fixed_422_never_a_500(
+    tmp_path: Path, prefix: str, code: str, status: int, error: str
+) -> None:
+    w = World(tmp_path, failing=(prefix, code))
+    try:
+        event = w.bought()
+        for reply in (
+            w.get("/api/tracking-starts"),
+            w.get(f"/api/events/links?event_id={event}"),
+            w.post("/api/tracking-starts", {"account": w.wallet, "start": START}),
+            w.post("/api/tracking-starts/clear", {"account": w.wallet}),
+            w.post("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 1}),
+        ):
+            assert (reply.status, reply.json()) == (status, {"error": error})
+        assert w.log_size() == 1  # only the buy
+    finally:
         w.db.close()
