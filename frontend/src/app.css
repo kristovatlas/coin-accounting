@@ -58,3 +58,19 @@
 .planner-no-link {
   font-style: italic;
 }
+
+/* Co-spend suggestions in the graph's transaction panel (T-504): set apart as suggestions. */
+.graph-cospend {
+  border-top: 1px solid #ccc;
+  margin-top: 1rem;
+  padding-top: 0.5rem;
+}
+.graph-cospend-note {
+  font-style: italic;
+}
+.graph-cospend-item {
+  margin-bottom: 0.5rem;
+}
+.graph-cospend-shared {
+  font-weight: bold;
+}
