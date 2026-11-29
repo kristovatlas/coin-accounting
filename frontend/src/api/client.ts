@@ -360,6 +360,8 @@ export type Envelope = {
   input_hash: string;
   input_hash_format: number;
   unsupported: string[];
+  /** The stated tax positions (PLAN §8), ADR 0040's among them: on a blocked report too (PLAN M7). */
+  positions: string[];
 };
 export type Blocking =
   | { kind: "missing_lots"; event: number; sats: number; proceeds: string }
@@ -381,8 +383,9 @@ export type Part = {
   carried_from?: string[];
 };
 export type Late = { event: number; identified_at: string; replayed: boolean; standing: Part[] };
-/** A built report's shared fields (ADR 0040: the positions, late warnings and a stopped replay). */
-export type Built = { positions: string[]; late: Late[]; replay_stopped: number | null };
+/** A built report's shared fields (ADR 0040: the late warnings and a stopped replay); a blocked run has
+ * no figures, so it has neither. */
+export type Built = { late: Late[]; replay_stopped: number | null };
 export type Blocked = { blocked: Blocking[] };
 export type Term = { rows: number; proceeds: string; basis: string; gain: string };
 export type Form8949 = {
@@ -442,7 +445,7 @@ export type Movement = {
   allocations: Part[];
   gifts: Part[];
   moves: Part[];
-  created: { lot: string; sats: number; basis: string; unknown_basis: boolean }[];
+  created: { lot: string; acquired: string; sats: number; basis: string; unknown_basis: boolean }[];
   method: string | null;
   late: Late | null;
   stale: boolean;

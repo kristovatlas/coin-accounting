@@ -63,6 +63,7 @@ from coinacct.tax import engine
 from coinacct.tax import reports as builders
 from coinacct.tax.engine import Acquisition, Disposal, LateIdentification, Pick, Transfer
 from coinacct.tax.reports import (
+    POSITIONS,
     AuditTrail,
     Blocked,
     Form8949,
@@ -82,6 +83,7 @@ __all__ = [
     "FIRST_YEAR",
     "HASH_REFUSED",
     "LAST_YEAR",
+    "POSITIONS",
     "UNSUPPORTED",
     "YEAR_REFUSED",
     "AccountSettings",

@@ -1,10 +1,12 @@
 // The tax year's reports (PLAN §8, M7): Form 8949, income, the year summary, the lots held at year end
-// and the audit trail, each as the API builds it from one ledger run. Every report shows, before its
+// and the audit trail. Each route builds its report from its own ledger run, so the view compares the
+// five input hashes and warns when an edit landed between them. Every report shows, before its
 // figures, each stale choice's warning and the method used instead (ADR 0044, T-508), the late
-// warnings with ADR 0040's position and a stopped replay, and its envelope: the app version, rule set,
-// settings, input hash and its format, and the unsupported list (T-503, T-507). A blocked report
-// shows what blocks it instead of figures. React renders every value as text (T-104); USD amounts are
-// the API's exact-cent text, shown as given, and sats go through `btc`'s integer arithmetic.
+// warnings and a stopped replay, ADR 0040's position (a blocked report's too), and its envelope: the
+// app version, rule set, settings, input hash and its format, and the unsupported list (T-503, T-507).
+// A blocked report shows what blocks it instead of figures. React renders every value as text (T-104);
+// USD amounts are the API's exact-cent text, shown as given, and sats go through `btc`'s integer
+// arithmetic.
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -54,7 +56,16 @@ const METHODS: Record<string, string> = {
 };
 const method = (m: string | null) => (m === null ? "" : (METHODS[m] ?? m));
 const picks = (p: Pick[]) => p.map((x) => `${x.lot} (${btc(x.sats)} BTC)`).join(", ");
-const parts = (p: Part[]) => p.map((x) => `${x.lot}: ${btc(x.sats)} BTC, basis ${x.basis}`).join("; ");
+const term = (long: boolean) => (long ? "long-term" : "short-term");
+/** A part's own figures: its acquisition date, sats and basis, and its proceeds and term when sent. */
+const figures = (x: Part) =>
+  `${btc(x.sats)} BTC acquired ${x.acquired}, basis ${x.basis}` +
+  (x.proceeds !== undefined ? `, proceeds ${x.proceeds}` : "") +
+  (x.long_term !== undefined ? `, ${term(x.long_term)}` : "");
+const parts = (p: Part[]) => p.map((x) => `${x.lot}: ${figures(x)}`).join("; ");
+// A late warning's alternative: by its figures only, since a replay's lot ids can collide with real
+// ones (ADR 0040, "Lot ids").
+const alternatives = (p: Part[]) => p.map(figures).join("; ");
 
 function blocking(b: Blocking): string {
   switch (b.kind) {
@@ -73,13 +84,13 @@ function lateText(l: Late): string {
   const basis = l.replayed
     ? "the standing method, in a replay that disregards every late choice (ADR 0040)"
     : "your own earlier lots, because the replay had stopped";
-  const standing = l.standing.length === 0 ? "no lots" : parts(l.standing);
+  const standing = l.standing.length === 0 ? "no lots" : alternatives(l.standing);
   return `Event ${l.event}: your choice of lots was made late (${l.identified_at}), and it differs from what the account's standing order or FIFO would take. It is kept; under ${basis}, the lots would be ${standing}.`;
 }
 
 /** The warnings and the envelope every report shows, blocked or not, before anything else. */
 function Notices({ r }: { r: Envelope & Partial<Built> }) {
-  const adr0040 = (r.positions ?? []).find((p) => p.startsWith("ADR 0040"));
+  const adr0040 = r.positions.find((p) => p.startsWith("ADR 0040"));
   return (
     <>
       {r.stale.length > 0 && (
@@ -89,7 +100,7 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
             {r.stale.map((s) => (
               <li key={s.event}>
                 Event {s.event}: {s.warning}. Method used: {method(s.method)}
-                {s.standing_order ? " (the account's standing order)" : " (the fallback: the account has no FIFO standing order)"}.
+                {s.standing_order ? " (the account's standing order)" : " (the fallback: the account has no standing order, or one other than FIFO)"}.
               </li>
             ))}
           </ul>
@@ -114,8 +125,8 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
       {adr0040 !== undefined && <p className="report-position-late">{adr0040}</p>}
       {r.replay_stopped !== undefined && r.replay_stopped !== null && (
         <p className="report-warning report-replay-stopped">
-          The late-choice replay stopped at event {r.replay_stopped}: from there, late choices are judged
-          against your own lots, not the standing method's, so one may go unwarned (ADR 0040).
+          The late-choice replay stopped at event {r.replay_stopped}: late choices after this event are
+          judged against your own lots, not the standing method's, so one may go unwarned (ADR 0040).
         </p>
       )}
       <dl className="report-envelope">
@@ -145,16 +156,14 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
           </ul>
         </dd>
       </dl>
-      {r.positions !== undefined && (
-        <details className="report-positions">
-          <summary>Tax positions this report takes</summary>
-          <ul>
-            {r.positions.map((p) => (
-              <li key={p}>{p}</li>
-            ))}
-          </ul>
-        </details>
-      )}
+      <details className="report-positions">
+        <summary>Tax positions this report takes</summary>
+        <ul>
+          {r.positions.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      </details>
     </>
   );
 }
@@ -257,6 +266,15 @@ function Form8949View({ r }: { r: Form8949 }) {
   );
 }
 
+/** The audit trail's stale sentence, from whichever of its parts the API sent. */
+function staleText(m: Movement): string {
+  let text = `Stale: your choice of lots couldn't be applied, so ${method(m.method)} was used.`;
+  const dropped = m.dropped_picks !== null && m.dropped_picks.length > 0 ? picks(m.dropped_picks) : null;
+  if (dropped !== null) text += ` The dropped choice: ${dropped}${m.dropped_at !== null ? `, made ${m.dropped_at}` : ""}.`;
+  else if (m.dropped_at !== null) text += ` The dropped choice was made ${m.dropped_at}.`;
+  return text;
+}
+
 function MovementEntry({ m }: { m: Movement }) {
   const lines: [string, string][] = [];
   if (m.proceeds !== undefined) lines.push(["Proceeds", m.proceeds]);
@@ -266,10 +284,11 @@ function MovementEntry({ m }: { m: Movement }) {
   if (m.method !== null)
     lines.push(["Lots chosen by", `${method(m.method)}${m.method === "fifo" ? (m.standing_order ? " (the account's standing order)" : " (the fallback)") : ""}`]);
   if (m.picks) lines.push(["Your choice", `${picks(m.picks)}${m.identified_at ? `, made ${m.identified_at}` : ""}`]);
-  if (m.allocations.length > 0) lines.push(["Lots sold", m.allocations.map((a) => `${a.lot}: ${btc(a.sats)} BTC, basis ${a.basis}, proceeds ${a.proceeds ?? ""}${a.carried_fee ? `, carries a ${a.carried_fee}-sat fee from ${(a.carried_from ?? []).join(", ")}` : ""}`).join("; ")]);
+  const fee = (p: Part) => (p.carried_fee ? `, carries a ${p.carried_fee}-sat fee from ${(p.carried_from ?? []).join(", ")}` : "");
+  if (m.allocations.length > 0) lines.push(["Lots sold", m.allocations.map((a) => `${a.lot}: ${figures(a)}${fee(a)}`).join("; ")]);
   if (m.gifts.length > 0) lines.push(["Lots given", parts(m.gifts)]);
-  if (m.moves.length > 0) lines.push(["Lots moved", m.moves.map((p) => `${p.lot} → ${p.into ?? ""}: ${btc(p.sats)} BTC, basis ${p.basis}${p.carried_fee ? `, carries a ${p.carried_fee}-sat fee from ${(p.carried_from ?? []).join(", ")}` : ""}`).join("; ")]);
-  if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
+  if (m.moves.length > 0) lines.push(["Lots moved", m.moves.map((p) => `${p.lot} → ${p.into ?? ""}: ${figures(p)}${fee(p)}`).join("; ")]);
+  if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
   return (
     <li className="audit-entry" data-event={m.event}>
       <p>
@@ -279,11 +298,7 @@ function MovementEntry({ m }: { m: Movement }) {
         on {m.on}, account #{m.account}, {btc(m.sats)} BTC
       </p>
       {m.stale && (
-        <p className="report-warning audit-stale">
-          Stale: your choice of lots couldn't be applied, so {method(m.method)} was used.
-          {m.dropped_picks ? ` The dropped choice: ${picks(m.dropped_picks)}` : ""}
-          {m.dropped_at ? `, made ${m.dropped_at}.` : ""}
-        </p>
+        <p className="report-warning audit-stale">{staleText(m)}</p>
       )}
       {m.late !== null && <p className="report-warning audit-late">{lateText(m.late)}</p>}
       {m.ignored_by_automatic && (
@@ -362,6 +377,12 @@ export function Reports({ session }: { session: string }) {
       {busy && loaded === null && <p>Loading…</p>}
       {loaded !== null && (
         <>
+          {new Set([loaded.f8949, loaded.income, loaded.summary, loaded.holdings, loaded.trail].map((r) => r.input_hash)).size > 1 && (
+            <p id="reports-mixed" className="report-warning">
+              These reports were built from different data (an edit landed while they loaded). Refresh before relying
+              on them.
+            </p>
+          )}
           <ReportSection id="report-8949" title={`Form 8949, ${loaded.year}`} report={loaded.f8949}>
             {(r) => <Form8949View r={r} />}
           </ReportSection>
@@ -443,8 +464,15 @@ export function Reports({ session }: { session: string }) {
                       <td>{h.acquired}</td>
                       <td>{btc(h.sats)}</td>
                       <td>{h.basis}</td>
-                      <td>{h.loss_basis === null ? "" : `${h.loss_basis} (from ${h.loss_from ?? ""})`}</td>
-                      <td>{h.long_term ? "long" : "short"}</td>
+                      <td>
+                        {h.loss_basis === null
+                          ? ""
+                          : `${h.loss_basis} (from ${h.loss_from ?? ""}${h.loss_long_term === null ? "" : `, ${term(h.loss_long_term)}`})`}
+                      </td>
+                      <td>
+                        {term(h.long_term)}
+                        {h.loss_basis === null ? "" : " (gain basis)"}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
