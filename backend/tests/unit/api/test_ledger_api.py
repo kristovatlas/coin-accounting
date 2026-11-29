@@ -19,6 +19,7 @@ from coinacct.storage import accounts as ac
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import DbBusy, open_db, open_reader
+from coinacct.tax import engine
 
 from .asgi import PORT, Reply, call
 
@@ -100,6 +101,10 @@ def test_automatic_mode_shows_the_lots_it_used_adr0021(world: World) -> None:
             "rule": "cost",
             "lot_basis": None,
             "lot_loss_basis": None,
+            "inherited": False,
+            "bought": True,  # a buy in the spending account itself
+            "carried_fee": 0,
+            "carried_from": [],
         }
     ]
     assert out["holdings"] == [
@@ -158,6 +163,20 @@ def test_moves_gifts_and_what_blocks_a_report(world: World) -> None:
     assert out["blocking"] == [{"kind": "missing_lots", "event": short, "sats": 400, "proceeds": "20.00"}]
 
 
+def test_a_sales_rows_say_whether_each_lot_was_inherited_or_bought_there(world: World) -> None:
+    """The reports read both flags (Form 8949's INHERITED date, and the covered box, ADR 0011), so the
+    ledger sends them: an inherited lot, then a lot bought in the selling account itself."""
+    inherited = world.add("inherit", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    bought = world.add("buy", world.exchange, "2025-02-02T12:00:00Z", 1_000, usd="20.00")
+    sale = world.add("sell", world.exchange, "2025-06-02T12:00:00Z", 2_000, usd="90.00")
+    rows = world.ledger().json()["allocations"]
+    assert [(r["event"], r["lot"], r["inherited"], r["bought"]) for r in rows] == [
+        (sale, str(inherited), True, False),
+        (sale, str(bought), False, True),
+    ]
+    assert {(r["carried_fee"], tuple(r["carried_from"])) for r in rows} == {(0, ())}
+
+
 def test_an_automatic_accounts_stored_choice_is_listed_unused(world: World) -> None:
     a = world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
     b = world.add("buy", world.wallet, "2024-02-02T12:00:00Z", 1_000, usd="20.00")
@@ -181,15 +200,35 @@ def test_money_is_written_without_an_exponent(amount: str, text: str) -> None:
     assert _usd(Decimal(amount)) == text
 
 
-def test_an_engine_refusal_is_a_422_naming_only_the_event_t403(world: World) -> None:
+def test_an_engine_refusal_is_a_422_naming_only_the_event_t403(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's own text can repeat stored lot ids and account names; the reply names only the
+    event. The engine is made to refuse: stored events that would make it refuse are refused by
+    storage first, and self-transfers now block instead (ADR 0041)."""
     world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
-    cold = ac.add_tax_account(world.db, "Cold wallet", "self_custody")
-    move = world.add("self_transfer", world.wallet, "2024-03-02T12:00:00Z", 1_000, to=cold)  # not traced yet
+
+    def refuse(*args: object, **kwargs: object) -> engine.Result:
+        raise engine.EngineError("event '7': lot 'Cold wallet secret label' can't be used")
+
+    monkeypatch.setattr(engine, "run", refuse)
     reply = world.ledger()
     assert reply.status == 422
     assert reply.json() == {
-        "error": f"the lot engine can't use event {move} as stored: check it, its accounts and its lots"
+        "error": "the lot engine can't use event 7 as stored: check it, its accounts and its lots"
     }
+
+
+def test_a_self_transfer_blocks_as_untraced_naming_only_the_event_adr0041(world: World) -> None:
+    """The ledger doesn't pass coin-traced wallets yet (#293), so the engine blocks a self-transfer,
+    figuring it by FIFO meanwhile. The reply gives the event and the reason, not the engine's detail."""
+    world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    cold = ac.add_tax_account(world.db, "Cold wallet", "self_custody")
+    move = world.add("self_transfer", world.wallet, "2024-03-02T12:00:00Z", 1_000, to=cold)
+    reply = world.ledger()
+    assert reply.status == 200
+    assert reply.json()["blocking"] == [{"kind": "untraced", "event": move, "reason": "mixed_transfer"}]
+    assert "coin-traced" not in reply.body.decode()  # nothing of the engine's detail text
 
 
 def test_a_gift_without_its_donors_basis_blocks_a_report(world: World) -> None:

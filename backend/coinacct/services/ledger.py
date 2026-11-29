@@ -56,6 +56,7 @@ from coinacct.tax.engine import (
     Result,
     Transfer,
     UnknownBasis,
+    Untraced,
 )
 
 # the engine's result types are re-exported for the API, which imports only services (architecture §2)
@@ -67,6 +68,7 @@ __all__ = [
     "Moved",
     "Run",
     "UnknownBasis",
+    "Untraced",
     "automatic_accounts",
     "engine_events",
     "ignored_choices",
