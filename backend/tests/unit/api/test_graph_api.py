@@ -187,21 +187,24 @@ def test_a_transaction_comes_with_its_co_spend_suggestions_t504(
     assert body["cospend"]["withheld"] is None
     (s,) = body["cospend"]["suggestions"]
     assert s["script"] == STRANGER and s["address"] == STRANGER_TEXT
-    assert s["candidates"] == [{"entity_id": ME, "tax_account_ids": [wallet_of(conn)]}]
+    assert set(s) == {"script", "address"}  # the candidates come once, for the whole transaction
+    assert body["cospend"]["candidates"] == [{"entity_id": ME, "tax_account_ids": [wallet_of(conn)]}]
     chain.txs[(h(2), h(490))] = tx(2)  # the user receives here, spends nothing: nothing co-spent
     assert world.post("/api/graph/tx", {"txid": h(2), "blockhash": h(490)}).json()["cospend"] == {
         "withheld": None,
+        "candidates": [],
         "suggestions": [],
     }
 
 
 def test_a_transaction_that_looks_like_a_coinjoin_says_why_it_suggests_nothing_t504(
-    world: World, chain: FakeChain
+    world: World, chain: FakeChain, conn: sqlite3.Connection
 ) -> None:
     equal = tuple(TxOut(33_000, "0014" + f"{k:02x}" * 20, "witness_v0_keyhash") for k in range(3))
     chain.txs[(h(1), h(490))] = cospent(1, outputs=equal)
     assert world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()["cospend"] == {
         "withheld": "looks_like_coinjoin",
+        "candidates": [{"entity_id": ME, "tax_account_ids": [wallet_of(conn)]}],
         "suggestions": [],
     }
 
@@ -278,11 +281,12 @@ def test_a_suggestion_overtaken_by_an_edit_is_refused_by_the_api_with_a_fixed_me
 
 
 def test_an_unconfirmed_transaction_suggests_nothing_through_the_api_t506(
-    world: World, chain: FakeChain
+    world: World, chain: FakeChain, conn: sqlite3.Connection
 ) -> None:
     pending = dataclasses.replace(cospent(1), blockhash=None, confirmations=0, block_time=None)
     chain.txs[(h(1), None)] = pending
     assert world.post("/api/graph/tx", {"txid": h(1)}).json()["cospend"] == {
         "withheld": "unconfirmed",
+        "candidates": [{"entity_id": ME, "tax_account_ids": [wallet_of(conn)]}],
         "suggestions": [],
     }

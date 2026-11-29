@@ -27,6 +27,7 @@ SCRIPT = "0014" + "cc" * 20
 REGTEST_ADDRESS = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
 REGTEST_SCRIPT = "0014751e76e8199196d454941c45d1b3a323f1433bd6"
 TXID = "ab" * 32
+BLOCK = "ee" * 32
 AT = "2026-10-08T12:00:00+00:00"
 
 
@@ -199,6 +200,12 @@ class OneTx:
         self, conn: sqlite3.Connection, stranger_text: str | None, *, confirmed: bool = True
     ) -> None:
         self.conn, self.text, self.confirmed = conn, stranger_text, confirmed
+        if confirmed:  # as the real graph does: a confirmed transaction it read is cached in its block
+            conn.execute(
+                "INSERT INTO tx_cache (txid, blockhash, height, data) VALUES (?, ?, 1, '[]')"
+                " ON CONFLICT DO NOTHING",
+                (TXID, BLOCK),
+            )
 
     def tx(self, txid: str, blockhash: str | None) -> TxView:
         owners = {
@@ -207,7 +214,7 @@ class OneTx:
         flag = tags_storage.mixing(self.conn, txid)
         view = TxView(
             txid,
-            "ee" * 32 if self.confirmed else None,
+            BLOCK if self.confirmed else None,
             3 if self.confirmed else 0,
             1_700_000_000,
             (
@@ -234,7 +241,7 @@ def _accept(
     return tagging.accept_cospend(
         graph,  # type: ignore[arg-type]
         TXID,
-        "ee" * 32,
+        BLOCK,
         script,
         entity_id=entity,
         tax_account_id=account,
@@ -350,6 +357,59 @@ def test_a_suggestion_is_refused_if_the_co_spent_input_was_retagged_since_t504(
     )
     with pytest.raises(ImportRefused, match="rested on changed"):
         _accept(tagging, Racing(conn, retag), entity=ME, account=wallet)
+    assert [a.script_hex for a in ac.addresses(conn)] == [SCRIPT]
+
+
+def test_a_suggestion_is_refused_if_the_co_spent_third_partys_input_was_retagged_since_t504(
+    tagging: Tagging, conn: sqlite3.Connection
+) -> None:
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    other = ac.add_entity(conn, "Another exchange", "exchange")
+    ac.add_addresses(
+        conn, [(SCRIPT, None)], entity_id=exchange, tax_account_id=None, source="manual", label=""
+    )
+    retag = lambda: tagging.tag_address(  # noqa: E731 - the edit from another tab
+        SCRIPT, text=None, entity_id=other, tax_account_id=None, label="", client_ids=[]
+    )
+    with pytest.raises(ImportRefused, match="rested on changed"):
+        _accept(tagging, Racing(conn, retag), entity=exchange, account=None)
+    assert [a.script_hex for a in ac.addresses(conn)] == [SCRIPT]
+
+
+def test_a_suggestion_from_a_transaction_a_reorg_removed_since_is_refused_t506(
+    tagging: Tagging, conn: sqlite3.Connection
+) -> None:
+    # what `chain_cache.invalidate_above` does to an orphaned transaction: queued, and uncached
+    wallet = _mine(conn)
+
+    def reorg() -> None:
+        conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (TXID,))
+        conn.execute("DELETE FROM tx_cache WHERE txid = ?", (TXID,))
+
+    with pytest.raises(ImportRefused, match="no longer known"):
+        _accept(tagging, Racing(conn, reorg), entity=ME, account=wallet)
+    assert [a.script_hex for a in ac.addresses(conn)] == [SCRIPT]
+
+
+def test_a_suggestion_from_a_transaction_queued_for_review_is_refused_t506(
+    tagging: Tagging, conn: sqlite3.Connection
+) -> None:
+    # queued but still cached in that block: refused until the review is done
+    wallet = _mine(conn)
+    graph = Racing(conn, lambda: conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (TXID,)))
+    with pytest.raises(ImportRefused, match="no longer known"):
+        _accept(tagging, graph, entity=ME, account=wallet)
+    assert [a.script_hex for a in ac.addresses(conn)] == [SCRIPT]
+
+
+def test_a_suggestion_from_a_transaction_the_graph_didnt_cache_is_refused(
+    tagging: Tagging, conn: sqlite3.Connection
+) -> None:
+    # the tip moved while the graph read it, so it wasn't cached: read it again
+    wallet = _mine(conn)
+    graph = Racing(conn, lambda: conn.execute("DELETE FROM tx_cache WHERE txid = ?", (TXID,)))
+    with pytest.raises(ImportRefused, match="no longer known"):
+        _accept(tagging, graph, entity=ME, account=wallet)
     assert [a.script_hex for a in ac.addresses(conn)] == [SCRIPT]
 
 

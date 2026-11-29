@@ -91,11 +91,12 @@ class Tagging:
         tag logged as an accepted `suggestion` is always one the heuristic made. Returns True, as the
         address is new."""
         view = graph.tx(txid, blockhash)
-        suggested = () if view.cospend is None else view.cospend.suggestions
-        found = next((s for s in suggested if s.script_hex == script_hex), None)
+        if view.blockhash is None or view.cospend is None:
+            raise ImportRefused("that address isn't suggested for this transaction")
+        found = next((s for s in view.cospend.suggestions if s.script_hex == script_hex), None)
         if found is None:
             raise ImportRefused("that address isn't suggested for this transaction")
-        candidate = next((c for c in found.candidates if c.entity_id == entity_id), None)
+        candidate = next((c for c in view.cospend.candidates if c.entity_id == entity_id), None)
         if candidate is None:
             raise ImportRefused("that owner isn't one this address was co-spent with")
         if candidate.tax_account_ids and tax_account_id not in candidate.tax_account_ids:
@@ -110,7 +111,7 @@ class Tagging:
             and i.owner.entity_id == entity_id
             and (tax_account_id is None or i.owner.tax_account_id == tax_account_id)
         )
-        guard = tags.SuggestionGuard(view.txid, view.mixing, anchors)
+        guard = tags.SuggestionGuard(view.txid, view.blockhash, view.mixing, anchors)
         with db_errors():
             text = None if found.address is None else self._address_text(script_hex, found.address)
             new = tags.tag_address(

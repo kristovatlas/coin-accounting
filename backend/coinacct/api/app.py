@@ -470,19 +470,12 @@ def _cospend_json(c: Any) -> dict[str, Any] | None:
     """Co-spend suggestions: only suggestions, which the user accepts or ignores (T-504)."""
     if c is None:
         return None
-    return {
+    return {  # the candidates once per transaction, so the reply stays linear in its size (T-205)
         "withheld": c.withheld,
-        "suggestions": [
-            {
-                "script": s.script_hex,
-                "address": s.address,
-                "candidates": [
-                    {"entity_id": k.entity_id, "tax_account_ids": list(k.tax_account_ids)}
-                    for k in s.candidates
-                ],
-            }
-            for s in c.suggestions
+        "candidates": [
+            {"entity_id": k.entity_id, "tax_account_ids": list(k.tax_account_ids)} for k in c.candidates
         ],
+        "suggestions": [{"script": s.script_hex, "address": s.address} for s in c.suggestions],
     }
 
 

@@ -61,11 +61,16 @@ class Candidate:
 class Suggestion:
     script_hex: str
     address: str | None
-    candidates: tuple[Candidate, ...]  # whose it may be, by entity id
 
 
 @dataclass(frozen=True, slots=True)
 class CoSpend:
+    """Every suggestion of a transaction may belong to any of its `candidates`, the owners of its
+    recorded inputs: one set per transaction, not repeated per suggestion, so the reply stays linear in
+    the transaction's size. They're given even when nothing is suggested, so that more than one (a
+    likely shared spend) can be shown either way."""
+
+    candidates: tuple[Candidate, ...]  # the recorded inputs' owners, by entity id
     suggestions: tuple[Suggestion, ...]
     withheld: Withheld | None  # why none are suggested, for a transaction with a recorded input
 
@@ -93,15 +98,15 @@ def suggest_cospend(
     """The suggestions for one transaction (see the module docstring)."""
     owners = candidates(inputs)
     if not owners:
-        return CoSpend((), None)  # nothing recorded is spent here: no owner to suggest
+        return CoSpend((), (), None)  # nothing recorded is spent here: no owner to suggest
     if mixing is True:
-        return CoSpend((), "mixing_flag")
+        return CoSpend(owners, (), "mixing_flag")
     if not confirmed:
-        return CoSpend((), "unconfirmed")
+        return CoSpend(owners, (), "unconfirmed")
     if mixing is None and looks_like_coinjoin(output_sats):
-        return CoSpend((), "looks_like_coinjoin")
+        return CoSpend(owners, (), "looks_like_coinjoin")
     seen: dict[str, Suggestion] = {}
     for i in inputs:
         if i.script_hex and i.entity_id is None and i.script_hex not in seen:  # "": nothing to store
-            seen[i.script_hex] = Suggestion(i.script_hex, i.address, owners)
-    return CoSpend(tuple(seen.values()), None)
+            seen[i.script_hex] = Suggestion(i.script_hex, i.address)
+    return CoSpend(owners, tuple(seen.values()), None)
