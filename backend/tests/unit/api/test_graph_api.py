@@ -290,3 +290,13 @@ def test_an_unconfirmed_transaction_suggests_nothing_through_the_api_t506(
         "candidates": [{"entity_id": ME, "tax_account_ids": [wallet_of(conn)]}],
         "suggestions": [],
     }
+
+
+def test_a_transaction_waiting_for_review_after_a_reorg_suggests_nothing_through_the_api_t506(
+    world: World, chain: FakeChain, conn: sqlite3.Connection
+) -> None:
+    # mined again since the reorg, but its review comes first: the route offers nothing to accept
+    chain.txs[(h(1), h(490))] = cospent(1)
+    conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (h(1),))
+    body = world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()
+    assert body["cospend"]["withheld"] == "queued_for_review" and body["cospend"]["suggestions"] == []

@@ -92,6 +92,13 @@ def test_an_unconfirmed_transaction_suggests_nothing_t506() -> None:
     assert suggest_cospend([MINE, STRANGER], PLAIN, False, confirmed=False) == withheld
 
 
+def test_a_transaction_a_reorg_removed_and_that_waits_for_review_suggests_nothing_t506() -> None:
+    # even mined again since: what was built on it is checked first
+    assert suggest_cospend([MINE, STRANGER], PLAIN, False, confirmed=True, queued=True) == CoSpend(
+        (Candidate(ME, (7,)),), (), "queued_for_review"
+    )
+
+
 def test_an_unflagged_transaction_that_looks_like_a_coinjoin_suggests_nothing_t504() -> None:
     outputs = [100_000] * COINJOIN_EQUAL_OUTPUTS + [3_210]
     assert suggest_cospend([MINE, STRANGER], outputs, None, confirmed=True) == CoSpend(
@@ -132,11 +139,12 @@ inputs = st.builds(
     st.lists(st.integers(0, 4), max_size=8),
     st.sampled_from([None, True, False]),
     st.booleans(),
+    st.booleans(),
 )
 def test_suggestions_follow_the_rules_for_any_transaction_t504(
-    ins: list[CoSpendInput], outs: list[int], mixing: bool | None, confirmed: bool
+    ins: list[CoSpendInput], outs: list[int], mixing: bool | None, confirmed: bool, queued: bool
 ) -> None:
-    found = suggest_cospend(ins, outs, mixing, confirmed=confirmed)
+    found = suggest_cospend(ins, outs, mixing, confirmed=confirmed, queued=queued)
     unrecorded = {i.script_hex for i in ins if i.entity_id is None and i.script_hex}
     owners = {i.entity_id for i in ins if i.entity_id is not None}
     assert {s.script_hex for s in found.suggestions} <= unrecorded
@@ -154,6 +162,8 @@ def test_suggestions_follow_the_rules_for_any_transaction_t504(
         if mixing is True
         else "unconfirmed"
         if not confirmed
+        else "queued_for_review"
+        if queued
         else "looks_like_coinjoin"
         if mixing is None and looks_like_coinjoin(outs)
         else None

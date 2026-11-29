@@ -39,16 +39,17 @@ class TagConflict(AccountsError):
 @dataclass(frozen=True, slots=True)
 class SuggestionGuard:
     """What a co-spend suggestion rested on (`doxx.cospend`, T-504), checked again inside the write's
-    own transaction: the transaction still cached in its block and not queued for review, which a
-    reorg does (T-207, T-506), so a suggestion from an orphaned transaction is refused; its mixing
-    flag; and the owner and account of each co-spent input that named the chosen owner, all as they
-    were when the suggestion was computed. A transaction the graph read but couldn't cache (the tip
-    moved meanwhile) is refused too: reading it again caches it."""
+    own transaction: the transaction not queued for review and still cached in its block, which a
+    reorg undoes (T-207, T-506), so a suggestion from an orphaned transaction is refused; its mixing
+    flag; and the owner and account of every other input (none for one not recorded), as they were
+    when the suggestion was computed, so a retag of any of them meanwhile refuses it. A transaction
+    the graph read but couldn't cache (the tip moved meanwhile) is refused too: reading it again
+    caches it."""
 
     txid: str
     blockhash: str
     mixing: bool | None
-    anchors: tuple[tuple[str, int, int | None], ...]  # (script, entity id, tax account id)
+    anchors: tuple[tuple[str, int | None, int | None], ...]  # (script, entity id, account): None, unrecorded
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,10 +143,10 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
 
 def _check(conn: sqlite3.Connection, guard: SuggestionGuard) -> None:
     """Refuse unless the guard still holds, read inside the caller's transaction."""
+    if conn.execute("SELECT 1 FROM review_queue WHERE txid = ?", (guard.txid,)).fetchone() is not None:
+        raise TagConflict("that transaction waits for review after a reorg: nothing from it is suggested")
     cached = conn.execute(
-        "SELECT 1 FROM tx_cache WHERE txid = ? AND blockhash = ?"
-        " AND NOT EXISTS (SELECT 1 FROM review_queue WHERE txid = ?)",
-        (guard.txid, guard.blockhash, guard.txid),
+        "SELECT 1 FROM tx_cache WHERE txid = ? AND blockhash = ?", (guard.txid, guard.blockhash)
     ).fetchone()
     if cached is None:
         raise TagConflict("that transaction's block is no longer known: reload the transaction")
@@ -153,7 +154,8 @@ def _check(conn: sqlite3.Connection, guard: SuggestionGuard) -> None:
         raise TagConflict("what that suggestion rested on changed since: reload the transaction")
     for script, entity, account in guard.anchors:
         now = address_state(conn, script)
-        if now is None or (now["entity_id"], now["tax_account_id"]) != (entity, account):
+        owner = (None, None) if now is None else (now["entity_id"], now["tax_account_id"])
+        if owner != (entity, account):
             raise TagConflict("what that suggestion rested on changed since: reload the transaction")
 
 

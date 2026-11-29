@@ -18,6 +18,8 @@ inputs belong to many people, or one not yet confirmed, which may be replaced or
 (T-506's rule that unconfirmed data doesn't reach records):
 - the user flagged it as mixing (`mixing` True);
 - it is unconfirmed;
+- a reorg removed it once and it waits for review (`queued`, T-207, T-506), even if it was mined
+  again since: what was built on it is checked first;
 - nobody has set the flag (`mixing` None) and it looks like a CoinJoin: at least
   `COINJOIN_EQUAL_OUTPUTS` outputs of one value. A user's explicit "not mixing" (`mixing` False)
   overrides that guess.
@@ -40,7 +42,7 @@ from typing import Final, Literal
 
 COINJOIN_EQUAL_OUTPUTS: Final = 3  # this many outputs of one value: a likely CoinJoin (T-504)
 
-type Withheld = Literal["mixing_flag", "unconfirmed", "looks_like_coinjoin"]
+type Withheld = Literal["mixing_flag", "unconfirmed", "queued_for_review", "looks_like_coinjoin"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +95,12 @@ def candidates(inputs: Sequence[CoSpendInput]) -> tuple[Candidate, ...]:
 
 
 def suggest_cospend(
-    inputs: Sequence[CoSpendInput], output_sats: Sequence[int], mixing: bool | None, *, confirmed: bool
+    inputs: Sequence[CoSpendInput],
+    output_sats: Sequence[int],
+    mixing: bool | None,
+    *,
+    confirmed: bool,
+    queued: bool = False,
 ) -> CoSpend:
     """The suggestions for one transaction (see the module docstring)."""
     owners = candidates(inputs)
@@ -103,6 +110,8 @@ def suggest_cospend(
         return CoSpend(owners, (), "mixing_flag")
     if not confirmed:
         return CoSpend(owners, (), "unconfirmed")
+    if queued:
+        return CoSpend(owners, (), "queued_for_review")
     if mixing is None and looks_like_coinjoin(output_sats):
         return CoSpend(owners, (), "looks_like_coinjoin")
     seen: dict[str, Suggestion] = {}

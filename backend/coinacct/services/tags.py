@@ -103,13 +103,16 @@ class Tagging:
             raise ImportRefused("that account isn't one this address was co-spent with")
         if not candidate.tax_account_ids and tax_account_id is not None:
             raise ImportRefused("only your own address goes into a tax account")
+        # Every input's owner as the suggestion saw it (none for an unrecorded one): a retag of any of
+        # them meanwhile, even to another owner, changes what the user chose from.
         anchors = tuple(
-            (i.script_hex, i.owner.entity_id, i.owner.tax_account_id)
+            (
+                i.script_hex,
+                None if i.owner is None else i.owner.entity_id,
+                None if i.owner is None else i.owner.tax_account_id,
+            )
             for i in view.inputs
-            if i.script_hex is not None
-            and i.owner is not None
-            and i.owner.entity_id == entity_id
-            and (tax_account_id is None or i.owner.tax_account_id == tax_account_id)
+            if i.script_hex and i.script_hex != script_hex
         )
         guard = tags.SuggestionGuard(view.txid, view.blockhash, view.mixing, anchors)
         with db_errors():

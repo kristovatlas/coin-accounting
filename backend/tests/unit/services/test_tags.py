@@ -16,6 +16,7 @@ from coinacct.services.graph import InputView, OutputView, Owner, TxView, _cospe
 from coinacct.services.imports import Busy, ImportRefused, Imports
 from coinacct.services.tags import Tagging
 from coinacct.storage import accounts as ac
+from coinacct.storage import chain_cache
 from coinacct.storage import tags as tags_storage
 from coinacct.storage.accounts import ME
 from coinacct.storage.chain_state import record_chain
@@ -200,6 +201,7 @@ class OneTx:
         self, conn: sqlite3.Connection, stranger_text: str | None, *, confirmed: bool = True
     ) -> None:
         self.conn, self.text, self.confirmed = conn, stranger_text, confirmed
+        self.extra: str | None = None  # a third input's script, unrecorded unless tagged
         if confirmed:  # as the real graph does: a confirmed transaction it read is cached in its block
             conn.execute(
                 "INSERT INTO tx_cache (txid, blockhash, height, data) VALUES (?, ?, 1, '[]')"
@@ -222,11 +224,17 @@ class OneTx:
                 InputView(
                     Outpoint("02" * 32, 1), 30_000, REGTEST_SCRIPT, self.text, owners.get(REGTEST_SCRIPT)
                 ),
+                *(
+                    ()
+                    if self.extra is None
+                    else (InputView(Outpoint("03" * 32, 0), 1_000, self.extra, None, owners.get(self.extra)),)
+                ),
             ),
             (OutputView(0, 69_000, "0014" + "ee" * 20, None, False, None),),
             mixing=flag,
         )
-        return dataclasses.replace(view, cospend=_cospend(view, flag))
+        queued = chain_cache.queued_for_review(self.conn, txid)
+        return dataclasses.replace(view, cospend=_cospend(view, flag, queued=queued))
 
 
 def _mine(conn: sqlite3.Connection) -> int:
@@ -376,6 +384,25 @@ def test_a_suggestion_is_refused_if_the_co_spent_third_partys_input_was_retagged
     assert [a.script_hex for a in ac.addresses(conn)] == [SCRIPT]
 
 
+def test_a_suggestion_is_refused_if_another_co_spent_input_was_tagged_as_someone_elses_since_t504(
+    tagging: Tagging, conn: sqlite3.Connection
+) -> None:
+    # the user chose from a view with one owner; another tab now shows a shared spend
+    wallet = _mine(conn)
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    other = "0014" + "dd" * 20
+    graph = Racing(
+        conn,
+        lambda: tagging.tag_address(
+            other, text=None, entity_id=exchange, tax_account_id=None, label="", client_ids=[]
+        ),
+    )
+    graph.extra = other
+    with pytest.raises(ImportRefused, match="rested on changed"):
+        _accept(tagging, graph, entity=ME, account=wallet)
+    assert {a.script_hex for a in ac.addresses(conn)} == {SCRIPT, other}
+
+
 def test_a_suggestion_from_a_transaction_a_reorg_removed_since_is_refused_t506(
     tagging: Tagging, conn: sqlite3.Connection
 ) -> None:
@@ -386,7 +413,7 @@ def test_a_suggestion_from_a_transaction_a_reorg_removed_since_is_refused_t506(
         conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (TXID,))
         conn.execute("DELETE FROM tx_cache WHERE txid = ?", (TXID,))
 
-    with pytest.raises(ImportRefused, match="no longer known"):
+    with pytest.raises(ImportRefused, match="waits for review"):
         _accept(tagging, Racing(conn, reorg), entity=ME, account=wallet)
     assert [a.script_hex for a in ac.addresses(conn)] == [SCRIPT]
 
@@ -397,9 +424,22 @@ def test_a_suggestion_from_a_transaction_queued_for_review_is_refused_t506(
     # queued but still cached in that block: refused until the review is done
     wallet = _mine(conn)
     graph = Racing(conn, lambda: conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (TXID,)))
-    with pytest.raises(ImportRefused, match="no longer known"):
+    with pytest.raises(ImportRefused, match="waits for review"):
         _accept(tagging, graph, entity=ME, account=wallet)
     assert [a.script_hex for a in ac.addresses(conn)] == [SCRIPT]
+
+
+def test_a_transaction_queued_for_review_offers_nothing_to_accept_t506(
+    tagging: Tagging, conn: sqlite3.Connection
+) -> None:
+    # the graph and the accept route agree: a queued transaction, cached again in a block, is withheld
+    wallet = _mine(conn)
+    conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (TXID,))
+    graph = OneTx(conn, None)
+    cospend = graph.tx(TXID, BLOCK).cospend
+    assert cospend is not None and cospend.withheld == "queued_for_review" and cospend.suggestions == ()
+    with pytest.raises(ImportRefused, match="isn't suggested"):
+        _accept(tagging, graph, entity=ME, account=wallet)
 
 
 def test_a_suggestion_from_a_transaction_the_graph_didnt_cache_is_refused(
