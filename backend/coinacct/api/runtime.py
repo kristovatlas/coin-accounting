@@ -25,6 +25,7 @@ from coinacct.services import (
     jobs,
     ledger,
     price_cache,
+    reports,
     startup,
     tags,
 )
@@ -97,6 +98,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
     event_service = None
     ledger_service = None
     price_reader = None
+    report_service = None
     if open_reader is not None:
         import_service = imports.service(
             db, open_reader, rpc.host, rpc.port, rpc.user, rpc.password, online=status.online
@@ -106,6 +108,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
         tag_service = tags.Tagging(db, open_reader, import_service)
         event_service = events.Events(db, open_reader)
         ledger_service = ledger.Ledger(open_reader)
+        report_service = reports.Reports(ledger_service)
         price_reader = price_cache.PriceReader(open_reader)
     app = create_app(
         port=port,
@@ -120,6 +123,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
         events=event_service,
         ledger=ledger_service,
         prices=price_reader,
+        reports=report_service,
     )
     starter = None
     if status.online:

@@ -1,0 +1,180 @@
+"""The reports (PLAN §8, M7; ADR 0011, ADR 0040, ADR 0044; THREAT_MODEL T-501, T-507, T-508, T-509,
+T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) per report.
+
+- **Form 8949's sale facts.** Until the user can enter a disposal's form facts (no override or broker
+  figures yet), each disposal's `Sale` comes from its account: a self-custody wallet's is on-chain, a
+  custodial account's an exchange sale, both with ADR 0011's defaults (`Sale.default`), except that a
+  custodial account that doesn't issue a Form 1099-DA (`issues_1099da`, off by default) reports none
+  of its sales (`reported=False`). So no row is in G/J (basis reported) and none carries an override
+  reason or a broker review flag.
+- **Blocking** (PLAN §7; T-506, T-509): the engine's blocking conditions (unknown basis, missing lots,
+  a self-transfer until coin tracing is passed in), as `GET /api/ledger` shows them, and the stored
+  events built on a transaction a reorg removed while the review queue holds it (`Reorged`). Not yet
+  passed: unconfirmed transactions, since the mempool pass isn't stored where a report can read it,
+  and the confirmation threshold (T-207), which isn't built. A blocking condition of any year blocks
+  every report (`Blocked`).
+- **Stale choices** (ADR 0044, #323): every report, blocked or not, lists each event whose stored
+  choice of lots the engine couldn't apply (`Stale`), with the warning that the user's identification
+  wasn't used and the method that was: the account's FIFO standing order, or FIFO otherwise (the
+  ledger passes no other method).
+- **Holdings** as of a date are the lots the engine's run up to that date left (`ledger.run_upto`),
+  blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
+- **Income** rows name no source yet.
+
+An engine refusal, of the run or of a builder, is the fixed message `ledger.refused` gives (T-403).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date
+from typing import Final, Literal
+
+from coinacct.services.imports import ImportRefused
+from coinacct.services.ledger import Ledger, Run, refused, run_upto, standing_methods
+from coinacct.tax import engine
+from coinacct.tax import reports as builders
+from coinacct.tax.engine import Disposal, LateIdentification
+from coinacct.tax.reports import (
+    Blocked,
+    Form8949,
+    Holdings,
+    IncomeSummary,
+    Row,
+    Sale,
+    Term,
+    Total,
+    YearSummary,
+)
+from coinacct.tax.rules import FIRST_YEAR, LAST_YEAR
+
+# the builders' result types are re-exported for the API, which imports only services (architecture §2)
+__all__ = [
+    "FIRST_YEAR",
+    "LAST_YEAR",
+    "YEAR_REFUSED",
+    "Blocked",
+    "Form8949",
+    "Holdings",
+    "IncomeSummary",
+    "LateIdentification",
+    "Reorged",
+    "Report",
+    "Reports",
+    "Row",
+    "Sale",
+    "Stale",
+    "Term",
+    "Total",
+    "YearSummary",
+    "sales",
+]
+
+YEAR_REFUSED: Final = f"a tax year is a whole number from {FIRST_YEAR} to {LAST_YEAR}"
+_WARNING: Final = (
+    "your choice of lots for this event couldn't be applied, so it wasn't used: {} was used instead"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Reorged:
+    """Blocking: a stored event built on a transaction a reorg removed, still in the review queue."""
+
+    event: int
+
+
+@dataclass(frozen=True, slots=True)
+class Stale:
+    """An event whose stored choice of lots went stale and took the standing method (ADR 0044)."""
+
+    event: int
+    standing_order: bool  # the account's FIFO standing order, or else the FIFO fallback
+    method: Literal["fifo"] = "fifo"  # the only standing method the ledger passes
+
+    @property
+    def warning(self) -> str:
+        used = "the account's FIFO standing order" if self.standing_order else "FIFO"
+        return _WARNING.format(used)
+
+
+@dataclass(frozen=True, slots=True)
+class Report[T]:
+    """A report, or why it can't be built, with every stale choice's warning and automatic mode's
+    unused choices (ADR 0021 §1)."""
+
+    report: T | Blocked
+    stale: tuple[Stale, ...]
+    automatic: tuple[int, ...]
+
+
+def sales(run: Run, tax_year: int) -> dict[str, Sale]:
+    """The tax year's disposals' sale facts, by their account (see the module docstring)."""
+    kinds = {str(a.id): a for a in run.tax_accounts}
+    out: dict[str, Sale] = {}
+    for e in run.inputs:
+        account = kinds.get(e.account)
+        if not isinstance(e, Disposal) or e.on.year != tax_year or account is None:
+            continue  # an unknown account leaves the disposal without facts: the builder names it
+        if account.kind == "self_custody":
+            out[e.id] = Sale.default("onchain", tax_year)
+        elif account.issues_1099da:
+            out[e.id] = Sale.default("exchange", tax_year)
+        else:
+            out[e.id] = Sale("exchange", reported=False)
+    return out
+
+
+def _stale(run: Run) -> tuple[Stale, ...]:
+    account = {e.id: e.account for e in run.inputs}
+    fifo = standing_methods(run.tax_accounts)
+    return tuple(Stale(i, account.get(str(i)) in fifo) for i in run.stale)
+
+
+def _checked_year(tax_year: object) -> int:
+    if type(tax_year) is not int or not FIRST_YEAR <= tax_year <= LAST_YEAR:
+        raise ImportRefused(YEAR_REFUSED)
+    return tax_year
+
+
+class Reports:
+    """The reports over the ledger's run of everything stored, for the API's report routes."""
+
+    def __init__(self, ledger: Ledger) -> None:
+        self._ledger = ledger
+
+    def form_8949(self, tax_year: int) -> Report[Form8949]:
+        year = _checked_year(tax_year)
+        return self._report(
+            lambda run, blocking: builders.form_8949(run.result, sales(run, year), year, blocking=blocking)
+        )
+
+    def income(self, tax_year: int) -> Report[IncomeSummary]:
+        year = _checked_year(tax_year)
+        return self._report(
+            lambda run, blocking: builders.income_summary(run.inputs, run.result, year, blocking=blocking)
+        )
+
+    def summary(self, tax_year: int) -> Report[YearSummary]:
+        year = _checked_year(tax_year)
+        return self._report(
+            lambda run, blocking: builders.year_summary(run.inputs, run.result, year, blocking=blocking)
+        )
+
+    def holdings(self, as_of: date) -> Report[Holdings]:
+        if type(as_of) is not date:
+            raise ImportRefused("holdings are as of a date")
+        return self._report(
+            lambda run, blocking: builders.holdings(
+                run.inputs, run.result, run_upto(run, as_of), as_of, blocking=blocking
+            )
+        )
+
+    def _report[T](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
+        run = self._ledger.run()
+        blocking: list[object] = [Reorged(i) for i in run.reorged]
+        try:
+            built = build(run, blocking)
+        except engine.EngineError as e:
+            raise refused(e) from None
+        return Report(built, _stale(run), run.automatic)

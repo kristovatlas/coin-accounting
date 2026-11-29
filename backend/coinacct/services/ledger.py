@@ -24,6 +24,11 @@ run (THREAT_MODEL T-501, T-507, T-508).
   ones, which a report shows with a warning, since the user's identification wasn't used.
 - **Methods.** An account's standing order of FIFO is passed on; a standing order of specific
   identification, or none, leaves FIFO, the engine's only standing method and the statutory fallback.
+- **Reorgs.** The run lists the stored events whose txid a reorg removed and the review queue still
+  holds (`storage.chain_cache.pending_review`, read in the same snapshot; T-207, T-506): they block
+  reports (`services.reports`) until the user checks them.
+- **Holdings as of a date** (`run_upto`): the engine's run of the same input up to that tax date, with
+  the same methods, so the choices the whole run dropped as stale stay dropped.
 
 The engine refuses input it can't use (`EngineError`); the run then stops with a fixed message naming
 the event when the refusal names one (`refused`), which the API shows as a 422.
@@ -34,12 +39,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Final
 from zoneinfo import ZoneInfo
 
 from coinacct.services.imports import ImportRefused, db_errors
-from coinacct.storage import accounts, events, settings
+from coinacct.storage import accounts, chain_cache, events, settings
 from coinacct.storage.db import Connection
 from coinacct.storage.events import ACQUISITIONS, DISPOSALS, Choice, Stored
 from coinacct.tax import engine
@@ -73,6 +78,7 @@ __all__ = [
     "engine_events",
     "ignored_choices",
     "refused",
+    "run_upto",
     "standing_methods",
 ]
 
@@ -193,6 +199,8 @@ class Run:
     result: Result
     automatic: tuple[int, ...]  # events whose stored choice wasn't used: automatic mode (ADR 0021 §1)
     stale: tuple[int, ...]  # events whose stored choice went stale and took the standing method: warn
+    tax_accounts: tuple[accounts.TaxAccount, ...] = ()  # from the same snapshot: kinds and methods
+    reorged: tuple[int, ...] = ()  # events whose txid a reorg removed, still in the review queue
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -219,6 +227,7 @@ class Ledger:
                 except events.EventError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
                 tax_accounts = accounts.tax_accounts(reader)
+                queued = chain_cache.pending_review(reader)
                 methods = standing_methods(tax_accounts)
                 automatic = automatic_accounts(tax_accounts)
                 try:
@@ -241,4 +250,17 @@ class Ledger:
                 ignored.add(event_id)  # the stale choice takes the standing method, and is listed
                 stale.add(event_id)
                 continue
-            return Run(inputs, result, tuple(sorted(unused)), tuple(sorted(stale)))
+            reorged = tuple(sorted(s.id for s in stored if s.event.txid in queued))
+            return Run(
+                inputs, result, tuple(sorted(unused)), tuple(sorted(stale)), tuple(tax_accounts), reorged
+            )
+
+
+def run_upto(run: Run, as_of: date) -> Result:
+    """The engine's run of `run`'s input up to `as_of` (by tax date: the input is in that order), with
+    the same methods. The engine applies events in order, so a prefix of an input it accepted is
+    accepted too; a refusal anyway is the fixed message `refused` gives."""
+    try:
+        return engine.run([e for e in run.inputs if e.on <= as_of], standing_methods(run.tax_accounts))
+    except engine.EngineError as e:
+        raise refused(e) from None

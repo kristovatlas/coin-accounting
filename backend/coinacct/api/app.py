@@ -30,6 +30,15 @@ Routes:
   each move's, the lots held, the late choices with the standing method's figures, what blocks a
   report, and which stored choices weren't used (automatic mode's, and stale ones, to warn about). A
   refusal is a 422 with a fixed message naming at most the event's id, a busy DB 503.
+- Reports (bearer; PLAN §8, M7, ADR 0011, ADR 0040, ADR 0044, T-507 to T-510), through
+  `services.reports.Reports`, each from one ledger run: `GET /api/reports/8949?year=YYYY` (Form 8949's
+  rows and box totals), `/api/reports/income?year=YYYY`, `/api/reports/summary?year=YYYY` (realized
+  short- and long-term totals) and `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
+  date, without a price). Each carries the rule set, the stated positions, every late warning, a
+  stopped late-choice replay, and each stale choice's warning with the method used instead (#323). A
+  blocked report is a 200 with `blocked` (as the ledger's `blocking`, plus `reorged` events) and the
+  stale warnings. A year outside the rule sets, or a malformed date, is a 422 with a fixed message;
+  the CSV export is still to come (T-702).
 - Prices (bearer; PLAN §6, ADR 0039), through `services.price_cache.PriceReader`, from the cache only
   (no download): `GET /api/prices?currency=USD|EUR|GBP`, every cached price in that currency by day,
   each with its method, source and the batch that wrote it; `GET /api/prices/status`, the last
@@ -76,6 +85,7 @@ from coinacct.services import events as event_service
 from coinacct.services import imports as import_service
 from coinacct.services import ledger as ledger_service
 from coinacct.services import price_cache
+from coinacct.services import reports as report_service
 from coinacct.services.graph import Graph, NotFound
 from coinacct.services.history import History
 from coinacct.services.imports import Busy, ImportRefused, Imports, OfflineError, Owner
@@ -192,6 +202,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     events: event_service.Events | None = None,
     ledger: ledger_service.Ledger | None = None,
     prices: price_cache.PriceReader | None = None,
+    reports: report_service.Reports | None = None,
 ) -> SecurityMiddleware:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -287,6 +298,8 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
         _ledger_routes(app, ledger, authenticated)
     if prices is not None:
         _price_routes(app, prices, authenticated)
+    if reports is not None:
+        _report_routes(app, reports, authenticated)
     return SecurityMiddleware(app, port=port)
 
 
@@ -740,6 +753,8 @@ def _blocking(item: Any) -> dict[str, Any]:
         # a self-transfer, until the ledger passes coin-traced wallets (ADR 0041, #293): its id and
         # fixed reason only, never the engine's detail, free text the API doesn't promise (T-403)
         return {"kind": "untraced", "event": int(item.event), "reason": item.reason}
+    if isinstance(item, report_service.Reorged):  # a report's only, from the review queue (T-506)
+        return {"kind": "reorged", "event": item.event}
     # the ledger passes no opening allocations, so the engine makes no other kind
     raise TypeError("an unknown kind of blocking item")  # pragma: no cover
 
@@ -762,6 +777,15 @@ def _lot(lot: Any) -> dict[str, Any]:
     }
 
 
+def _late(late: Any) -> dict[str, Any]:
+    return {
+        "event": int(late.disposal),
+        "identified_at": late.identified_at.isoformat(),
+        "replayed": late.replayed,
+        "standing": [_part(p) for p in late.standing],
+    }
+
+
 def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
     r = run.result
     return {
@@ -772,15 +796,7 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
         "moves": [_part(m) for m in r.moves],
         "holdings": [_lot(lot) for lot in r.holdings],
         "created": [_lot(lot) for lot in r.created],  # lots made for a withdrawal's unrecorded sats
-        "late": [
-            {
-                "event": int(late.disposal),
-                "identified_at": late.identified_at.isoformat(),
-                "replayed": late.replayed,
-                "standing": [_part(p) for p in late.standing],
-            }
-            for late in r.late
-        ],
+        "late": [_late(late) for late in r.late],
         "blocking": [_blocking(b) for b in r.blocking],
         "replay_stopped": None if r.replay_stopped is None else int(r.replay_stopped),
     }
@@ -790,6 +806,132 @@ def _ledger_routes(app: FastAPI, ledger: ledger_service.Ledger, authenticated: l
     @app.get("/api/ledger", dependencies=authenticated)
     def run_ledger() -> dict[str, Any]:
         return _ledger_json(ledger.run())
+
+
+_YEAR = re.compile(r"[0-9]{4}", re.ASCII)
+_AS_OF_REFUSED = "as_of is a date, YYYY-MM-DD"
+
+
+def _year(text: str) -> int:
+    """A tax year from the query, as four ASCII digits; the service checks its range."""
+    if not _YEAR.fullmatch(text):
+        raise ImportRefused(report_service.YEAR_REFUSED)
+    return int(text)
+
+
+def _as_of(text: str) -> date:
+    if not _ISO_DATE.fullmatch(text):
+        raise ImportRefused(_AS_OF_REFUSED)
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise ImportRefused(_AS_OF_REFUSED) from None
+
+
+def _term(t: Any) -> dict[str, Any]:
+    return {"rows": t.rows, "proceeds": _usd(t.proceeds), "basis": _usd(t.basis), "gain": _usd(t.gain)}
+
+
+def _report_body(report: Any) -> dict[str, Any]:
+    """A built report's own fields; the free text in it is only ids, dates and amounts (T-403)."""
+    if isinstance(report, report_service.Form8949):
+        return {
+            "tax_year": report.tax_year,
+            "rows": [
+                {
+                    "box": r.box,
+                    "description": r.description,  # "<amount> BTC", from the sats
+                    "acquired": r.acquired.isoformat(),
+                    "inherited": r.inherited,  # column (b) reads INHERITED
+                    "sold": r.sold.isoformat(),
+                    "proceeds": _usd(r.proceeds),
+                    "basis": _usd(r.basis),
+                    "gain": _usd(r.gain),
+                    "long_term": r.long_term,
+                    "event": int(r.disposal),
+                    "lot": r.lot,
+                    "late": r.late,
+                    "late_replayed": r.late_replayed,
+                }
+                for r in report.rows
+            ],
+            "totals": [{"box": t.box, **_term(t)} for t in report.totals],
+        }
+    if isinstance(report, report_service.IncomeSummary):
+        return {
+            "tax_year": report.tax_year,
+            "rows": [
+                {
+                    "event": int(r.event),
+                    "received": r.received.isoformat(),
+                    "sats": r.sats,
+                    "fmv": _usd(r.fmv),
+                }
+                for r in report.rows
+            ],
+            "total": _usd(report.total),
+        }
+    if isinstance(report, report_service.YearSummary):
+        return {"tax_year": report.tax_year, "short": _term(report.short), "long": _term(report.long)}
+    if isinstance(report, report_service.Holdings):
+        return {
+            "as_of": report.as_of.isoformat(),
+            "rows": [
+                {
+                    "lot": h.lot,
+                    "account": int(h.account),
+                    "acquired": h.acquired.isoformat(),
+                    "sats": h.sats,
+                    "basis": _usd(h.basis),
+                    "loss_basis": _maybe_usd(h.loss_basis),
+                    "loss_from": None if h.loss_from is None else h.loss_from.isoformat(),
+                    "long_term": h.long_term,
+                    "loss_long_term": h.loss_long_term,
+                }
+                for h in report.rows
+            ],
+        }
+    raise TypeError("an unknown kind of report")  # pragma: no cover - the service builds no other
+
+
+def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
+    """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044), or why it is blocked."""
+    shown: dict[str, Any] = {
+        "stale": [
+            {"event": s.event, "method": s.method, "standing_order": s.standing_order, "warning": s.warning}
+            for s in out.stale
+        ],
+        "automatic": list(out.automatic),
+    }
+    report = out.report
+    if isinstance(report, report_service.Blocked):
+        return {"blocked": [_blocking(b) for b in report.blocking], **shown}
+    return {
+        **_report_body(report),
+        "ruleset": report.ruleset,
+        "positions": list(report.positions),
+        "late": [_late(late) for late in report.late],
+        "replay_stopped": None if report.replay_stopped is None else int(report.replay_stopped),
+        **shown,
+    }
+
+
+def _report_routes(app: FastAPI, reports: report_service.Reports, authenticated: list[Any]) -> None:
+    @app.get("/api/reports/8949", dependencies=authenticated)
+    def form_8949(year: Annotated[str, Query(max_length=8)]) -> dict[str, Any]:
+        return _report_json(reports.form_8949(_year(year)))
+
+    @app.get("/api/reports/income", dependencies=authenticated)
+    def income(year: Annotated[str, Query(max_length=8)]) -> dict[str, Any]:
+        return _report_json(reports.income(_year(year)))
+
+    @app.get("/api/reports/summary", dependencies=authenticated)
+    def summary(year: Annotated[str, Query(max_length=8)]) -> dict[str, Any]:
+        return _report_json(reports.summary(_year(year)))
+
+    @app.get("/api/reports/holdings", dependencies=authenticated)
+    def holdings(as_of: Annotated[str, Query(max_length=16)]) -> dict[str, Any]:
+        return _report_json(reports.holdings(_as_of(as_of)))
 
 
 def _price_routes(app: FastAPI, reader: price_cache.PriceReader, authenticated: list[Any]) -> None:
