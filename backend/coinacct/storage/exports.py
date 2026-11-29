@@ -7,10 +7,12 @@ column holds a `str`, and one that a spreadsheet could read as a formula is neut
 leading `'` (the OWASP convention). That is a value whose first character is `= + - @`, a tab or
 a CR, or whose first character after leading whitespace (including zero-width characters) is
 one of `= + - @`, or a compatibility form of one (full-width U+FF1D, small U+FE62 and the like, which
-NFKC maps to them). Fields are quoted only where needed (`QUOTE_MINIMAL`): quoting never stops a
-formula, the neutralising does, and an unquoted number is read as a number everywhere. Newlines
-inside text are kept and quoted, as RFC 4180 allows: a spreadsheet reads them as one cell.
-Lines end with CRLF (RFC 4180), the last one included.
+NFKC maps to them; a form that maps to several characters counts by its first). Every text cell,
+the header's included, is quoted, with `"` doubled (RFC 4180), so a `;` or a tab inside it can't
+start a new cell in a spreadsheet that splits on its locale's list separator (T-702); numbers and
+dates are never quoted, so they are read as numbers and dates everywhere. Newlines inside text are
+kept inside the quotes: a spreadsheet reads them as one cell. Lines end with CRLF (RFC 4180), the
+last one included.
 
 `write_export` writes that text to `<data>/exports/<name>`, and nowhere else. The text is UTF-8
 without a BOM: the file is read back by tools and diffed, and a BOM only helps Excel guess the
@@ -18,7 +20,11 @@ encoding, which plain ASCII reports don't need (a browser download can add one l
 The file is written in `<data>/tmp` (0600, never through a link, on the verified device),
 fsynced, then hard-linked into `exports/`. A link never replaces an existing name, so an export
 is never overwritten: the caller picks a new name. A crash leaves at most a temp file, which
-start-up clears. Storage never reads the clock, so the caller names the file.
+start-up clears; any other failure removes what it made, the linked export included. On a
+filesystem without hard links (FAT, exFAT), the name is first claimed with an empty file
+(`O_EXCL`), and the complete temp file is renamed over it: an export is still never overwritten or
+seen part-written, but a crash between the two steps can leave an empty file under its name.
+Storage never reads the clock, so the caller names the file.
 
 Errors are `ExportError`, with fixed messages: they name a row's index and a column, never a
 cell's value or a path (T-403).
@@ -26,9 +32,8 @@ cell's value or a path (T-403).
 
 from __future__ import annotations
 
-import csv
 import enum
-import io
+import errno
 import os
 import re
 import secrets
@@ -47,7 +52,9 @@ EXPORTS: Final = "exports"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\.csv")
 FORMULA_START: Final = frozenset("=+-@\t\r")
 # Leading characters a spreadsheet may skip before it looks for a formula.
-_LEADING: Final = re.compile(r"^[\s\u200b\u200c\u200d\u2060\ufeff]*")
+_LEADING: Final = re.compile(
+    r"^[\s\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]*"
+)  # also bidi controls
 # Numbers wider than this are refused: no report needs them, and a Decimal such as 1E+999999
 # would otherwise render as a million digits.
 MAX_DIGITS: Final = 40
@@ -77,9 +84,13 @@ class _Refused(Exception):
 def neutralise(text: str) -> str:
     """`text`, with a leading `'` if a spreadsheet could read it as a formula (T-702)."""
     first = _LEADING.sub("", text, count=1)[:1]
-    if text[:1] in FORMULA_START or unicodedata.normalize("NFKC", first) in FORMULA_START:
+    if text[:1] in FORMULA_START or unicodedata.normalize("NFKC", first)[:1] in FORMULA_START:
         return "'" + text
     return text
+
+
+def _quoted(text: str) -> str:
+    return '"' + text.replace('"', '""') + '"'
 
 
 def _text(value: object) -> str:
@@ -96,7 +107,7 @@ def _text(value: object) -> str:
 
 def _cell(kind: Kind, value: object) -> str:
     if kind is Kind.TEXT:
-        return _text(value)
+        return _quoted(_text(value))
     if kind is Kind.INTEGER:
         if type(value) is not int:  # a bool is an int subclass: refused
             raise _Refused("an integer column takes an int")
@@ -122,28 +133,30 @@ def render(columns: Sequence[Column], rows: Iterable[Sequence[object]]) -> str:
     against its column's kind. Rows are numbered from 0 in errors."""
     if not columns:
         raise ExportError("an export needs at least one column")
-    out = io.StringIO(newline="")
-    writer = csv.writer(out, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
     header = []
     for j, column in enumerate(columns):
         if not isinstance(column, Column) or not isinstance(column.kind, Kind) or not column.name:
             raise ExportError(f"column {j}: not a named Column with a Kind")
         try:
-            header.append(_text(column.name))
+            header.append(_quoted(_text(column.name)))
         except _Refused as e:
             raise ExportError(f"column {j}'s name: {e}") from None
-    writer.writerow(header)
+    lines = [",".join(header)]
     for i, row in enumerate(rows):
-        if isinstance(row, (str, bytes)) or len(row) != len(columns):
+        if (
+            not isinstance(row, Sequence)
+            or isinstance(row, (str, bytes, bytearray))
+            or len(row) != len(columns)
+        ):
             raise ExportError(f"row {i}: needs exactly {len(columns)} cells")
         cells = []
         for j, (column, value) in enumerate(zip(columns, row, strict=True)):
             try:
                 cells.append(_cell(column.kind, value))
             except _Refused as e:
-                raise ExportError(f"row {i}, column {j} ({header[j]}): {e}") from None
-        writer.writerow(cells)
-    return out.getvalue()
+                raise ExportError(f"row {i}, column {j} ({columns[j].name}): {e}") from None
+        lines.append(",".join(cells))
+    return "\r\n".join(lines) + "\r\n"
 
 
 def _open_dir(path: Path, device: int) -> int:
@@ -169,7 +182,7 @@ def write_export(data_dir: DataDir, name: str, text: str) -> Path:
     """Write `text` to `<data>/exports/<name>` atomically, never over an existing file."""
     if not isinstance(name, str) or not NAME.fullmatch(name) or ".." in name:
         raise ExportError(
-            "an export's name must be 1-104 characters of a-z, 0-9, '.', '_' or '-', start with a "
+            "an export's name must be 5-104 characters of a-z, 0-9, '.', '_' or '-', start with a "
             "letter or digit, end in .csv, and contain no '..'"
         )
     try:
@@ -199,6 +212,11 @@ def write_export(data_dir: DataDir, name: str, text: str) -> Path:
     return data_dir.root / EXPORTS / name
 
 
+_NO_HARD_LINKS: Final = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS})
+_EXISTS: Final = "an export with this name already exists; choose another name"
+_UNWRITTEN: Final = "the export couldn't be written (is the data volume full or read-only?)"
+
+
 def _write_and_link(tmp_fd: int, temp: str, exports_fd: int, name: str, data: bytes, device: int) -> None:  # noqa: PLR0913, PLR0917 - two directories, two names, the bytes and the device
     try:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=tmp_fd)
@@ -208,9 +226,44 @@ def _write_and_link(tmp_fd: int, temp: str, exports_fd: int, name: str, data: by
             f.write(data)
             f.flush()
             os.fsync(fd)
-        os.link(temp, name, src_dir_fd=tmp_fd, dst_dir_fd=exports_fd)
+    except OSError:  # the temp name is random: an EEXIST here isn't the export's name
+        raise ExportError(_UNWRITTEN) from None
+    placed = False
+    try:
+        try:
+            os.link(temp, name, src_dir_fd=tmp_fd, dst_dir_fd=exports_fd, follow_symlinks=False)
+        except FileExistsError:
+            raise ExportError(_EXISTS) from None
+        except OSError as e:
+            if e.errno not in _NO_HARD_LINKS:
+                raise
+            _claim_and_rename(tmp_fd, temp, exports_fd, name)
+        placed = True
         os.fsync(exports_fd)
-    except FileExistsError:
-        raise ExportError("an export with this name already exists; choose another name") from None
     except OSError:
-        raise ExportError("the export couldn't be written (is the data volume full or read-only?)") from None
+        if placed:  # the export is in place, but its directory entry may not be durable: remove it
+            _remove(name, exports_fd)
+        raise ExportError(_UNWRITTEN) from None
+
+
+def _claim_and_rename(tmp_fd: int, temp: str, exports_fd: int, name: str) -> None:
+    """Without hard links: claim `name` with an empty file of our own, then rename the complete temp
+    file over it. Neither step can replace a file someone else put there."""
+    try:
+        os.close(
+            os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=exports_fd)
+        )
+    except FileExistsError:
+        raise ExportError(_EXISTS) from None
+    try:
+        os.rename(temp, name, src_dir_fd=tmp_fd, dst_dir_fd=exports_fd)
+    except OSError:
+        _remove(name, exports_fd)
+        raise
+
+
+def _remove(name: str, exports_fd: int) -> None:
+    try:
+        os.unlink(name, dir_fd=exports_fd)
+    except OSError:
+        pass  # nothing more can be done; the caller reports the failure

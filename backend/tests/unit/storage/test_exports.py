@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import csv
+import errno
 import io
 import os
 import re
+import secrets
+import stat
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -62,6 +65,10 @@ def one_text(value: str) -> str:
         "\uff0d1",  # full-width -
         "\uff20x",  # full-width @
         "\ufe621",  # small +
+        "\u2a75x",  # NFKC maps it to "==": counted by its first character
+        "\u200e=1",  # after a left-to-right mark
+        "\u202e=1",  # after a right-to-left override
+        "\u2066@x",  # after a bidi isolate
     ],
 )
 def test_a_text_cell_a_spreadsheet_could_run_is_neutralised_t702(value: str) -> None:
@@ -73,9 +80,23 @@ def test_ordinary_text_is_written_unchanged_t702(value: str) -> None:
     assert one_text(value) == value
 
 
+@pytest.mark.parametrize("value", ["x;=1+1", "x\t=1+1", 'a;"=1"', "x;@SUM(A1)"])
+def test_text_with_a_separator_inside_is_always_quoted_t702(value: str) -> None:
+    # A spreadsheet that splits on its locale's list separator (`;`) or on tabs must not find a new
+    # cell starting with a formula: every text cell is quoted, so the separator stays inside it.
+    text = render([Column("t", Kind.TEXT)], [[value]])
+    assert text == '"t"\r\n' + '"' + value.replace('"', '""') + '"\r\n'
+    assert one_text(value) == value
+
+
+def test_numbers_and_dates_are_never_quoted() -> None:
+    line = render(COLUMNS[1:], [[7, Decimal("-0.5"), date(2024, 2, 29)]]).split("\r\n")[1]
+    assert line == "7,-0.5,2024-02-29"
+
+
 def test_a_negative_number_stays_a_number_t702() -> None:
     text = render(COLUMNS, [["x", -3, Decimal("-1.50"), date(2025, 3, 1)]])
-    assert text == "Description,Count,Gain,Sold\r\nx,-3,-1.50,2025-03-01\r\n"
+    assert text == '"Description","Count","Gain","Sold"\r\n"x",-3,-1.50,2025-03-01\r\n'
 
 
 @pytest.mark.parametrize("value", ["=1+1", "-1.50", "+1", "@x", "\t1"])
@@ -147,7 +168,18 @@ def test_the_column_named_in_an_error_is_the_cells_own() -> None:
         render(COLUMNS, [["x", 1, 0.5, date(2025, 1, 1)]])
 
 
-@pytest.mark.parametrize("row", [["x", 1, Decimal(1)], ["x", 1, Decimal(1), date(2025, 1, 1), "y"], "abcd"])
+@pytest.mark.parametrize(
+    "row",
+    [
+        ["x", 1, Decimal(1)],
+        ["x", 1, Decimal(1), date(2025, 1, 1), "y"],
+        "abcd",
+        b"abcd",
+        bytearray(b"abcd"),
+        {"a": 1, "b": 2, "c": 3, "d": 4},  # has a length, but isn't a row
+        (x for x in ["x", 1, Decimal(1), date(2025, 1, 1)]),  # no length
+    ],
+)
 def test_a_row_with_the_wrong_number_of_cells_is_refused(row: list[object]) -> None:
     with pytest.raises(ExportError, match=r"^row 0: needs exactly 4 cells$"):
         render(COLUMNS, [row])
@@ -182,7 +214,7 @@ def test_text_round_trips_with_quoting() -> None:
     text = render([Column("t", Kind.TEXT)], [[v] for v in values])
     assert [r[0] for r in parse(text)[1:]] == values
     assert '"a,b"' in text and '"say ""hi"""' in text and '"line1\nline2"' in text
-    assert text.startswith("t\r\n") and text.endswith("\r\ncafé ₿\r\n")
+    assert text.startswith('"t"\r\n') and text.endswith('\r\n"café ₿"\r\n')
 
 
 def test_a_full_document_round_trips() -> None:
@@ -200,7 +232,7 @@ def test_a_full_document_round_trips() -> None:
 
 
 def test_a_header_alone_ends_with_crlf() -> None:
-    assert render(COLUMNS, []) == "Description,Count,Gain,Sold\r\n"
+    assert render(COLUMNS, []) == '"Description","Count","Gain","Sold"\r\n'
 
 
 # --- The writer ------------------------------------------------------------------------------
@@ -351,3 +383,119 @@ def test_text_that_isnt_valid_unicode_is_refused(dd: DataDir) -> None:
     with pytest.raises(ExportError, match="valid Unicode"):
         write_export(dd, "a.csv", "\ud800")
     assert os.listdir(dd.root / "exports") == []
+
+
+def test_a_failed_directory_sync_after_the_link_removes_the_export(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, calls = os.fsync, []
+
+    def second_fails(fd: int) -> None:
+        calls.append(fd)
+        if len(calls) == 2:  # the file's sync passes; the directory's, after the link, fails
+            raise OSError(5, "I/O error")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", second_fails)
+    with pytest.raises(ExportError, match=r"^the export couldn't be written"):
+        write_export(dd, "a.csv", "x\r\n")
+    assert len(calls) == 2
+    assert os.listdir(dd.root / "exports") == []
+    assert os.listdir(dd.tmp) == []
+    monkeypatch.setattr(os, "fsync", real)
+    write_export(dd, "a.csv", "x\r\n")  # a retry under the same name works
+    assert (dd.root / "exports" / "a.csv").read_bytes() == b"x\r\n"
+
+
+def test_the_link_never_follows_a_link_at_the_temp_name(dd: DataDir, monkeypatch: pytest.MonkeyPatch) -> None:
+    real, seen = os.link, []
+
+    def spy(*args: object, **kwargs: object) -> None:
+        seen.append(kwargs.get("follow_symlinks", True))
+        real(*args, **kwargs)  # type: ignore[arg-type]  # passed through unchanged
+
+    monkeypatch.setattr(os, "link", spy)
+    write_export(dd, "a.csv", "x\r\n")
+    assert seen == [False]
+
+
+def test_a_clash_on_the_temp_name_isnt_reported_as_an_existing_export(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(secrets, "token_hex", lambda n: "0" * (2 * n))
+    (dd.tmp / ("export-" + "0" * 16 + ".tmp")).write_bytes(b"stale")
+    with pytest.raises(ExportError, match=r"^the export couldn't be written"):
+        write_export(dd, "a.csv", "x\r\n")
+    assert os.listdir(dd.root / "exports") == []
+
+
+def _no_hard_links(monkeypatch: pytest.MonkeyPatch, errno_: int) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise OSError(errno_, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", refuse)
+
+
+@pytest.mark.parametrize("errno_", [errno.EPERM, errno.ENOTSUP, errno.EMLINK])
+def test_without_hard_links_the_export_is_claimed_then_renamed_in(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch, errno_: int
+) -> None:
+    _no_hard_links(monkeypatch, errno_)
+    path = write_export(dd, "a.csv", "x\r\n")
+    assert path.read_bytes() == b"x\r\n"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert os.listdir(dd.tmp) == []
+    with pytest.raises(ExportError, match="already exists"):
+        write_export(dd, "a.csv", "y\r\n")  # the claim is O_EXCL: never over an existing file
+    assert path.read_bytes() == b"x\r\n"
+    assert os.listdir(dd.tmp) == []
+
+
+def test_without_hard_links_a_failed_rename_leaves_no_file(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_hard_links(monkeypatch, errno.EPERM)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError(28, "No space left")
+
+    monkeypatch.setattr(os, "rename", fail)
+    with pytest.raises(ExportError, match=r"^the export couldn't be written"):
+        write_export(dd, "a.csv", "x\r\n")
+    assert os.listdir(dd.root / "exports") == []
+    assert os.listdir(dd.tmp) == []
+
+
+def test_another_link_error_is_a_failed_write_not_a_fallback(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_hard_links(monkeypatch, errno.EIO)
+    monkeypatch.setattr(os, "rename", lambda *a, **k: pytest.fail("fell back on an I/O error"))
+    with pytest.raises(ExportError, match=r"^the export couldn't be written"):
+        write_export(dd, "a.csv", "x\r\n")
+    assert os.listdir(dd.root / "exports") == []
+
+
+def test_the_exports_directory_descriptor_is_checked_for_its_device_t401(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # tmp is opened and passes; only the exports directory's open descriptor reports another
+    # device, so its own check must refuse before any file is made.
+    write_export(dd, "warm.csv", "x\r\n")  # makes exports/ first, so only _open_dir's fstat runs
+    monkeypatch.setattr(exports, "ensure_private_subdir", lambda path, device: None)
+    monkeypatch.setattr(exports, "_write_and_link", lambda *a: pytest.fail("wrote into a refused directory"))
+    real, calls = os.fstat, []
+
+    def other_device(fd: int) -> os.stat_result:
+        st = real(fd)
+        calls.append(fd)
+        if len(calls) == 2:  # the second directory opened is exports/
+            fields = list(st)
+            fields[stat.ST_DEV] = st.st_dev + 1
+            return os.stat_result(fields)
+        return st
+
+    monkeypatch.setattr(os, "fstat", other_device)
+    with pytest.raises(ExportError, match="not links or mounts"):
+        write_export(dd, "a.csv", "x\r\n")
+    assert len(calls) == 2
