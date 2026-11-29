@@ -338,3 +338,134 @@ export function satsOf(text: string): number | null {
   const sats = Number(m[1]) * 100_000_000 + Number((m[2] ?? "").padEnd(8, "0"));
   return sats > 0 && sats <= 2_100_000_000_000_000 ? sats : null;
 }
+
+// --- Reports (services/reports; PLAN §8, M7, ADR 0040, ADR 0044, T-503, T-507, T-508) -------------------
+// USD amounts are the API's exact-cent text and are shown as given, never parsed into numbers.
+
+export type StaleWarning = { event: number; method: string; standing_order: boolean; warning: string };
+export type AccountSetting = {
+  id: number;
+  kind: string;
+  standing_method: string | null;
+  automatic: boolean;
+  issues_1099da: boolean;
+};
+/** What every report carries, blocked or not (PLAN §8, T-503, T-507), with the stale warnings (T-508). */
+export type Envelope = {
+  stale: StaleWarning[];
+  automatic: number[];
+  app_version: string;
+  ruleset: string;
+  settings: { time_zone: string; accounts: AccountSetting[] };
+  input_hash: string;
+  input_hash_format: number;
+  unsupported: string[];
+};
+export type Blocking =
+  | { kind: "missing_lots"; event: number; sats: number; proceeds: string }
+  | { kind: "unknown_basis"; lot: string }
+  | { kind: "untraced"; event: number; reason: string }
+  | { kind: "reorged"; event: number };
+/** A lot part as the ledger shows it: an allocation, a gift given or a moved part. */
+export type Part = {
+  lot: string;
+  sats: number;
+  basis: string;
+  acquired: string;
+  event: number;
+  proceeds?: string;
+  long_term?: boolean;
+  into?: string;
+  to?: number;
+  carried_fee?: number;
+  carried_from?: string[];
+};
+export type Late = { event: number; identified_at: string; replayed: boolean; standing: Part[] };
+/** A built report's shared fields (ADR 0040: the positions, late warnings and a stopped replay). */
+export type Built = { positions: string[]; late: Late[]; replay_stopped: number | null };
+export type Blocked = { blocked: Blocking[] };
+export type Term = { rows: number; proceeds: string; basis: string; gain: string };
+export type Form8949 = {
+  tax_year: number;
+  rows: {
+    box: string;
+    description: string;
+    acquired: string;
+    inherited: boolean;
+    sold: string;
+    proceeds: string;
+    basis: string;
+    gain: string;
+    long_term: boolean;
+    event: number;
+    lot: string;
+    late: boolean;
+    late_replayed: boolean;
+  }[];
+  totals: ({ box: string } & Term)[];
+};
+export type IncomeSummary = {
+  tax_year: number;
+  rows: { event: number; received: string; sats: number; fmv: string }[];
+  total: string;
+};
+export type YearSummary = { tax_year: number; short: Term; long: Term };
+export type HoldingsReport = {
+  as_of: string;
+  rows: {
+    lot: string;
+    account: number;
+    acquired: string;
+    sats: number;
+    basis: string;
+    loss_basis: string | null;
+    loss_from: string | null;
+    long_term: boolean;
+    loss_long_term: boolean | null;
+  }[];
+};
+export type Pick = { lot: string; sats: number };
+export type Movement = {
+  kind: string;
+  event: number;
+  account: number;
+  on: string;
+  sats: number;
+  at?: string;
+  picks?: Pick[] | null;
+  identified_at?: string | null;
+  proceeds?: string;
+  basis?: string | null;
+  fmv?: string | null;
+  to?: number;
+  fee_sats?: number;
+  allocations: Part[];
+  gifts: Part[];
+  moves: Part[];
+  created: { lot: string; sats: number; basis: string; unknown_basis: boolean }[];
+  method: string | null;
+  late: Late | null;
+  stale: boolean;
+  dropped_picks: Pick[] | null;
+  dropped_at: string | null;
+  ignored_by_automatic: boolean;
+  standing_order: boolean;
+  txid: string | null;
+};
+export type AuditTrail = { tax_year: number; movements: Movement[]; not_recorded: string[] };
+/** A report as a route returns it: the envelope, and either its figures or what blocks it. */
+export type Report<T> = Envelope & (Blocked | (Built & T));
+
+export const isBlocked = <T,>(r: Report<T>): r is Envelope & Blocked => "blocked" in r;
+
+export const getReport8949 = (session: string, year: string) =>
+  call<Report<Form8949>>(session, "GET", `/api/reports/8949?year=${encodeURIComponent(year)}`);
+export const getIncomeReport = (session: string, year: string) =>
+  call<Report<IncomeSummary>>(session, "GET", `/api/reports/income?year=${encodeURIComponent(year)}`);
+export const getSummaryReport = (session: string, year: string) =>
+  call<Report<YearSummary>>(session, "GET", `/api/reports/summary?year=${encodeURIComponent(year)}`);
+/** The lots held on the tax year's last day, December 31. */
+export const getHoldingsReport = (session: string, year: string) =>
+  call<Report<HoldingsReport>>(session, "GET", `/api/reports/holdings?as_of=${encodeURIComponent(`${year}-12-31`)}`);
+export const getAuditTrail = (session: string, year: string) =>
+  call<Report<AuditTrail>>(session, "GET", `/api/reports/audit-trail?year=${encodeURIComponent(year)}`);

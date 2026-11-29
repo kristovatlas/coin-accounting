@@ -38,3 +38,23 @@
   font-family: monospace;
   overflow-wrap: anywhere;
 }
+
+/* Reports (Reports.tsx): warnings stand out before a report's figures (ADR 0044, T-507, T-508). */
+.report-warning {
+  border-left: 4px solid #b35900;
+  padding: 0.25rem 0.75rem;
+  background: #fff4e5;
+}
+
+.report-blocked {
+  border-left-color: #b00020;
+  background: #fdecee;
+}
+
+.report-envelope dt {
+  font-weight: bold;
+}
+
+.report-envelope dd {
+  margin: 0 0 0.25rem 1rem;
+}

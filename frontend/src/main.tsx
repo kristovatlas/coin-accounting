@@ -9,6 +9,7 @@ import { Events } from "./views/Events";
 import { Graph } from "./views/Graph";
 import { Holdings } from "./views/Holdings";
 import { Imports } from "./views/Imports";
+import { Reports } from "./views/Reports";
 
 // Before anything renders: the token leaves the address bar at once (T-110), and the claim runs
 // exactly once, however often React runs the effect below (StrictMode runs it twice in development).
@@ -74,6 +75,7 @@ function App() {
           <Events session={state.session} />
           <Graph session={state.session} />
           <Imports session={state.session} />
+          <Reports session={state.session} />
         </>
       )}
     </main>
