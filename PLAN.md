@@ -139,8 +139,9 @@ Amounts are integer sats. Fiat is `Decimal`, stored as a string with a currency 
 - `identification`: disposal/withdrawal → lot choices, `identified_at` timestamp, method (`specific | standing_order | fifo_default`), and a `late` flag (warning only).
 - `disposal_allocation`: disposal → lot_id, sats, basis, proceeds share (net of disposal costs), holding period, and the 8949 box plus the reason it was chosen.
 - `doxx_tag`: outpoint or scripthash, entity_id, **confidence** (`certain | inferred`), reason (`paid_to | change_of | co_spent_with | address_reuse | cluster_backward | received_from | manual`), source txid, `manual_override`.
+- `suggestion_rejection` (ADR 0047): a rejected suggestion, per kind (`cospend` for now), address script and rejected entity, with the transaction it was rejected from, `rejected_at` and `withdrawn_at`. At most one holds per kind, script and entity; a withdrawal sets `withdrawn_at`, and nothing is deleted.
 - `price`: UTC date, currency, price, source, method, content hash.
-- `change_log`: append-only record of every edit to events, tags, identifications, overrides, lot links, wallet tracking start dates and the whole-wallet FIFO setting.
+- `change_log`: append-only record of every edit to events, tags, identifications, overrides, lot links, wallet tracking start dates, the whole-wallet FIFO setting, and suggestion rejections and their withdrawals (ADR 0047).
 - `settings`: time zone, proxy, confirmation threshold, etc.
 
 ### 3. Import, discovery, clustering (`services/discovery.py`, `services/tagging.py`)
@@ -395,6 +396,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
 
    What M3 left open is tracked in the THREAT_MODEL rows' "Pending" notes and the `review-panel` issues #206, #209, #220, #222, #224–#227, #229 (tag provenance per change: done in #232, before M4) and #230 (frontend unit tests).
 5. **M4 clustering suggestions + doxx propagation:** certain and inferred links, plus the sell planner view.
+   - Co-spend suggestions (`doxx/cospend.py`, PLAN §3's common-input heuristic): an unrecorded address spent alongside a recorded one (the user's or a tagged one) is suggested as perhaps that owner's, never applied, and withheld through a flagged or likely mix or an unconfirmed transaction (T-504); the graph returns them and `POST /api/tags/cospend` accepts one. The graph view's transaction panel lists them, with a shared-spend warning, and accepts one for the owner the user picks. Still to do: remembering a rejected suggestion.
 6. **M5 prices:** USD from Coin Metrics' daily reference rate with Bitstamp as the cross-check (ADR 0039), display FX for all pairs, proxy support.
 7. **M6 lot engine:**
    - events, per-account basis
