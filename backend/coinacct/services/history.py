@@ -30,7 +30,7 @@ busy or unusable DB is `imports.Busy` or a fixed `ImportRefused`, as for the imp
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 from coinacct.domain.chain import Outpoint
@@ -129,6 +129,40 @@ def _scanned_to(conn: Connection) -> dict[str, int]:
     return found
 
 
+def scanned_to(conn: Connection) -> dict[str, int]:
+    """Each script's scanned height (see the module docstring); a script missing hasn't been scanned."""
+    return _scanned_to(conn)
+
+
+def own_utxos(
+    conn: Connection,
+    tax_account_id: int | None = None,
+    *,
+    activity: Mapping[str, list[Activity]] | None = None,
+    scanned: Mapping[str, int] | None = None,
+) -> list[Utxo]:
+    """`History.utxos`, in the caller's snapshot (`services.doxx` reads it with the rest of its input,
+    and passes the cached activity and scanned heights it has already read, by script)."""
+    as_of = last_tip(conn)
+    scanned = _scanned_to(conn) if scanned is None else scanned
+    found: list[Utxo] = []
+    for a in accounts.addresses(conn):
+        if a.tax_account_id is None or (tax_account_id is not None and a.tax_account_id != tax_account_id):
+            continue  # not the user's own (another owner's), or another account
+        known = None if activity is None else activity.get(a.script_hex)
+        events = _settled(chain_cache.activity_for(conn, a.script_hex) if known is None else known, as_of)
+        to = scanned.get(a.script_hex)
+        complete = as_of is not None and to is not None and to >= as_of.height
+        for outpoint, e in _unspent(events).items():
+            found.append(Utxo(outpoint.txid, outpoint.vout, e.sats, a.script_hex, a.text, e.height, complete))
+    return sorted(found, key=lambda u: (u.height, u.txid, u.vout))
+
+
+def settled_activity(conn: Connection, script_hex: str) -> list[Activity]:
+    """A script's cached activity up to the last finished sync, as every view here counts it."""
+    return _settled(chain_cache.activity_for(conn, script_hex), last_tip(conn))
+
+
 class History:
     """What the API's history routes call; reads only."""
 
@@ -184,25 +218,7 @@ class History:
         """The unspent outputs of the user's own addresses (or one tax account's), oldest first, as of
         the last finished sync."""
 
-        def read(conn: Connection) -> list[Utxo]:
-            as_of = last_tip(conn)
-            scanned = _scanned_to(conn)
-            found: list[Utxo] = []
-            for a in accounts.addresses(conn):
-                if a.tax_account_id is None or (
-                    tax_account_id is not None and a.tax_account_id != tax_account_id
-                ):
-                    continue  # not the user's own (another owner's), or another account
-                events = _settled(chain_cache.activity_for(conn, a.script_hex), as_of)
-                to = scanned.get(a.script_hex)
-                complete = as_of is not None and to is not None and to >= as_of.height
-                for outpoint, e in _unspent(events).items():
-                    found.append(
-                        Utxo(outpoint.txid, outpoint.vout, e.sats, a.script_hex, a.text, e.height, complete)
-                    )
-            return sorted(found, key=lambda u: (u.height, u.txid, u.vout))
-
-        return self._read(read)
+        return self._read(lambda conn: own_utxos(conn, tax_account_id))
 
     def events(self, script_hex: str) -> list[Event] | None:
         """One address's receive and spend events by height, as of the last finished sync; None if it

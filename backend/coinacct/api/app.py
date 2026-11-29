@@ -43,7 +43,8 @@ Routes:
   refresh (when, the reference rate's last day and staleness, each source's SHA-256, how many review
   flags of each kind) and the reference rate's last day any refresh priced (`reference_through`;
   later days may be Bitstamp's fill, ADR 0039). A damaged price is a 422 with the backup
-  remedy, a busy DB 503.
+  remedy, a busy DB 503, any other
+  DB failure (a full disk, an I/O error) a 422 with "see the log".
 - History (bearer; PLAN §3), through `services.history.History`, from the chain cache only, as of the
   last finished sync (`as_of`; each address's `scanned_to` says how far its own history is scanned):
   - `GET /api/addresses[?tax_account_id=N]`: every address, with its owner, balance, UTXO count and
@@ -55,6 +56,17 @@ Routes:
     `complete` when its address's history is scanned to `as_of`.
 
   A busy DB is a 503, and an unusable one a 422 with a fixed message, as for the import routes.
+- Sell planner (bearer; PLAN §5, ADR 0010, T-504, T-505, T-511), through `services.doxx.Planner`, from
+  the user DB and the chain cache only: `GET /api/sell-planner`, the user's unspent outputs grouped by
+  doxx set (the identity-knowing entities that can link them; empty: no known link), each link with
+  its confidence, reason, transaction, source coin and whether it rests on the cluster heuristic; the
+  receipts the graph suggests and no event records; recorded receipts the engine couldn't apply; the
+  transactions the cache doesn't hold (`uncached`) or holds without an input's spent coin
+  (`partial`): links through them may be missing; the owned scripts not scanned through `as_of`
+  (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
+  those naming no transaction; and the fields it doesn't have yet (`not_yet`: basis and holding
+  period, #293).
+  A refusal is a 422 with a fixed message, a busy DB 503.
 
 FastAPI's docs, OpenAPI schema and default validation errors are off: the docs page loads
 third-party assets (T-106), and the default error body echoes the request input.
@@ -79,6 +91,7 @@ from coinacct.api.security import MAX_BODY_BYTES, SecurityMiddleware
 from coinacct.api.session import ClaimError, Sessions
 from coinacct.domain.chain import MAX_SATS
 from coinacct.domain.keys import PrivateKeyError
+from coinacct.services import doxx as doxx_service
 from coinacct.services import events as event_service
 from coinacct.services import imports as import_service
 from coinacct.services import ledger as ledger_service
@@ -201,6 +214,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     ledger: ledger_service.Ledger | None = None,
     prices: price_cache.PriceReader | None = None,
     tracing: tracing_service.Tracing | None = None,
+    planner: doxx_service.Planner | None = None,
 ) -> SecurityMiddleware:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -290,6 +304,8 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
         _graph_routes(app, graph, authenticated)
     if tagging is not None:
         _tag_routes(app, tagging, authenticated)
+    if graph is not None and tagging is not None:
+        _cospend_routes(app, graph, tagging, authenticated)
     if events is not None:
         _event_routes(app, events, authenticated)
     if ledger is not None:
@@ -298,6 +314,8 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
         _price_routes(app, prices, authenticated)
     if tracing is not None:
         _tracing_routes(app, tracing, authenticated)
+    if planner is not None:
+        _planner_routes(app, planner, authenticated)
     return SecurityMiddleware(app, port=port)
 
 
@@ -475,6 +493,19 @@ def _owner(o: Any) -> dict[str, Any] | None:
     )
 
 
+def _cospend_json(c: Any) -> dict[str, Any] | None:
+    """Co-spend suggestions: only suggestions, which the user accepts or ignores (T-504)."""
+    if c is None:
+        return None
+    return {  # the candidates once per transaction, so the reply stays linear in its size (T-205)
+        "withheld": c.withheld,
+        "candidates": [
+            {"entity_id": k.entity_id, "tax_account_ids": list(k.tax_account_ids)} for k in c.candidates
+        ],
+        "suggestions": [{"script": s.script_hex, "address": s.address} for s in c.suggestions],
+    }
+
+
 # POST, with txids in the body: which transactions the user expands would otherwise sit in URLs the
 # browser may keep, outside the volume (T-105).
 def _graph_routes(app: FastAPI, graph: Graph, authenticated: list[Any]) -> None:
@@ -487,6 +518,7 @@ def _graph_routes(app: FastAPI, graph: Graph, authenticated: list[Any]) -> None:
             "confirmations": found.confirmations,
             "block_time": found.block_time,
             "mixing": found.mixing,
+            "cospend": _cospend_json(found.cospend),
             "inputs": [
                 {
                     "prevout": None
@@ -535,6 +567,13 @@ class AddressTag(Strict):
     tax_account_id: RowId | None = None
     label: str = Field(default="", max_length=200)
     client_ids: list[RowId] = Field(default_factory=list, max_length=100)
+
+
+class CoSpendAccept(TxQuery):
+    script: str = Field(pattern=r"^(?:[0-9a-f]{2}){1,10000}$")
+    entity_id: RowId
+    tax_account_id: RowId | None = None  # the user's own address only
+    label: str = Field(default="", max_length=200)
 
 
 class MixingFlag(Strict):
@@ -916,6 +955,21 @@ def _flag_count(value: object) -> int:
     raise TypeError("a review flag of a shape the service didn't check")  # never shown as 0
 
 
+def _cospend_routes(app: FastAPI, graph: Graph, tagging: Tagging, authenticated: list[Any]) -> None:
+    @app.post("/api/tags/cospend", dependencies=authenticated)
+    def accept_cospend(body: CoSpendAccept) -> dict[str, Any]:
+        new = tagging.accept_cospend(
+            graph,
+            body.txid,
+            body.blockhash,
+            body.script,
+            entity_id=body.entity_id,
+            tax_account_id=body.tax_account_id,
+            label=body.label,
+        )
+        return {"new": new}
+
+
 # POST bodies, as for the graph: scripts and txids stay out of URLs (T-105).
 def _tag_routes(app: FastAPI, tagging: Tagging, authenticated: list[Any]) -> None:
     @app.post("/api/tags/address", dependencies=authenticated)
@@ -943,3 +997,62 @@ def _tag_routes(app: FastAPI, tagging: Tagging, authenticated: list[Any]) -> Non
                 for c in tagging.changes(body.kind, body.subject)
             ]
         }
+
+
+def _point(o: Any) -> dict[str, Any]:
+    return {"txid": o.txid, "vout": o.vout}
+
+
+def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
+    return {
+        "as_of": _tip(plan.as_of),
+        "catching_up": plan.catching_up,
+        "complete": plan.complete,
+        "entities": [{"id": k, "name": name} for k, name in plan.entities.items()],
+        "groups": [
+            {
+                "entities": list(g.entity_ids),
+                "sats": g.sats,
+                "utxos": [
+                    {
+                        "txid": c.utxo.txid,
+                        "vout": c.utxo.vout,
+                        "sats": c.utxo.sats,
+                        "script": c.utxo.script_hex,
+                        "address": c.utxo.address,
+                        "height": c.utxo.height,
+                        "complete": c.utxo.complete,
+                        "links": [
+                            {
+                                "entity": link.entity_id,
+                                "confidence": link.confidence,
+                                "reason": link.reason,
+                                "txid": link.txid,
+                                "source": None if link.source is None else _point(link.source),
+                                "heuristic": link.heuristic,
+                            }
+                            for link in c.links
+                        ],
+                    }
+                    for c in g.coins
+                ],
+            }
+            for g in plan.groups
+        ],
+        "suggestions": [
+            {**_point(s.outpoint), "entity": s.entity_id, "from_txid": s.txid} for s in plan.suggestions
+        ],
+        "unresolved": [{**_point(u.outpoint), "entity": u.entity_id, "why": u.why} for u in plan.unresolved],
+        "uncached": list(plan.uncached),
+        "partial": list(plan.partial),
+        "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
+        "unmatched_events": list(plan.unmatched),
+        "withdrawals_without_txid": list(plan.withdrawals_without_txid),
+        "not_yet": [{"field": name, "issue": 293} for name in doxx_service.NOT_YET],
+    }
+
+
+def _planner_routes(app: FastAPI, planner: doxx_service.Planner, authenticated: list[Any]) -> None:
+    @app.get("/api/sell-planner", dependencies=authenticated)
+    def sell_planner() -> dict[str, Any]:
+        return _plan_json(planner.plan())
