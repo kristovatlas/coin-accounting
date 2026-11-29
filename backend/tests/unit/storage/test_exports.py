@@ -511,15 +511,20 @@ def test_the_open_directory_is_checked_not_just_the_path_t401(
 def test_a_failed_write_leaves_no_file_behind_t403(
     dd: DataDir, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
-    real = getattr(os, failing)
+    real, failed = getattr(os, failing), []
 
     def fail(*args: object, **kwargs: object) -> None:
+        if failing == "fsync" and os.fstat(args[0]).st_ino == dd.inode:  # type: ignore[arg-type]
+            real(*args, **kwargs)  # <data>'s own sync passes, so the temp file's is the one that fails
+            return
+        failed.append(args)
         raise OSError(28, f"No space left: {dd.root}")
 
     monkeypatch.setattr(os, failing, fail)
     with pytest.raises(ExportError, match=r"^the export couldn't be written") as e:
         write_export(dd, "a.csv", doc("x"))
     monkeypatch.setattr(os, failing, real)
+    assert failed  # the temp file was made and its sync (or the link) failed: tmp/ below proves the cleanup
     assert str(dd.root) not in str(e.value)
     assert e.value.__cause__ is None and e.value.__suppress_context__
     assert os.listdir(dd.tmp) == []

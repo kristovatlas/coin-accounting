@@ -25,7 +25,8 @@ opened without following a link and must be the one verified at start (its devic
 The text is UTF-8 without a BOM: the file is read back by tools and diffed, and a BOM only helps Excel
 guess the encoding, which plain ASCII reports don't need (a browser download can add one later if needed).
 The file is written in `<data>/tmp` (0600, never through a link, on the verified device),
-fsynced, then hard-linked into `exports/`. A link never replaces an existing name, so an export
+fsynced, then hard-linked into `exports/`, whose entry in `<data>` is synced on every write.
+A link never replaces an existing name, so an export
 is never overwritten: the caller picks a new name. A crash leaves at most a temp file, which
 start-up clears; any other failure removes what it made, the linked export included, and only that
 (the export is known by the temp file's identity, from the descriptor that wrote it); if that can't
