@@ -23,13 +23,17 @@ import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from coinacct.domain.chain import is_hash
 from coinacct.domain.keys import refuse_private
 from coinacct.storage.accounts import AccountsError
 from coinacct.storage.change_log import Origin, address_state, append
 from coinacct.storage.db import transaction
+
+
+class TagConflict(AccountsError):
+    """A suggestion accepted for an address that is no longer new (a fixed message)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,9 +57,12 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
     label: str,
     client_ids: Sequence[int],
     at: str,
+    origin: Literal["user", "suggestion"] = "user",
 ) -> bool:
     """Set whose `script_hex` is. Returns True if the address was new to the user DB. A change that
-    changes nothing is not logged."""
+    changes nothing is not logged. `origin` "suggestion" is an accepted co-spend suggestion
+    (`doxx.cospend`, T-504): it only ever adds an address new to the user DB, so an address tagged
+    in the meantime is refused, never overwritten by a suggestion made before."""
     refuse_private(label)  # a backstop: no private key reaches the DB, whoever calls (T-703)
     if text is not None:
         refuse_private(text)
@@ -63,6 +70,8 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
     try:
         with transaction(conn):
             before = address_state(conn, script_hex)
+            if origin == "suggestion" and before is not None:
+                raise TagConflict("that address was tagged since it was suggested: reload the transaction")
             after: dict[str, Any] = {
                 "entity_id": entity_id,
                 "tax_account_id": tax_account_id,
@@ -98,7 +107,7 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
                 "INSERT INTO address_client (script_hex, client_id) VALUES (?, ?)",
                 [(script_hex, c) for c in clients],
             )
-            append(conn, at, ("address_tag", script_hex, before, after), "user")
+            append(conn, at, ("address_tag", script_hex, before, after), origin)
     except sqlite3.IntegrityError:
         raise AccountsError(
             "that tag (an unknown owner, account or client; the user's address needs one self-custody"

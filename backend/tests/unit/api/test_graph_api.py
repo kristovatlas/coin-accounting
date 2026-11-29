@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
@@ -14,9 +15,12 @@ from coinacct.api.app import create_app
 from coinacct.api.session import Sessions
 from coinacct.chain import txs
 from coinacct.chain.spenders import Spend, SpendState
-from coinacct.domain.chain import Outpoint
+from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.graph import Graph
+from coinacct.services.imports import Imports
 from coinacct.services.startup import NodeStatus
+from coinacct.services.tags import Tagging
+from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import tags
 from coinacct.storage.datadir import DataDir, open_data_dir
@@ -128,3 +132,115 @@ def test_malformed_queries_are_refused_without_echo(world: World, body: dict[str
     path = "/api/graph/spender" if "n" in body else "/api/graph/tx"
     reply = world.post(path, body)
     assert reply.status == 422 and reply.json() == {"error": "invalid request"}
+
+
+# Co-spend suggestions (`doxx.cospend`, T-504): shown with the transaction, accepted only as computed.
+
+STRANGER = "0014751e76e8199196d454941c45d1b3a323f1433bd6"  # BIP173's test program (public test data)
+STRANGER_TEXT = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+
+
+def cospent(n: int, *, outputs: tuple[TxOut, ...] = ()) -> Tx:
+    """Transaction `n` spending the user's coin (paid to MINE) and a stranger's (unrecorded)."""
+    base = tx(n, outputs=outputs)
+    ins = (
+        TxIn(Outpoint(h(n + 1000), 0), 0xFFFFFFFD, TxOut(70_000, MINE, "witness_v0_keyhash", "bcrt1qmine")),
+        TxIn(
+            Outpoint(h(n + 2000), 1), 0xFFFFFFFD, TxOut(30_000, STRANGER, "witness_v0_keyhash", STRANGER_TEXT)
+        ),
+    )
+    return dataclasses.replace(base, inputs=ins)
+
+
+class TagWorld(World):
+    def __init__(self, data: DataDir, db: sqlite3.Connection) -> None:
+        imports = Imports(db, lambda: open_reader(data), None)
+        self.app = create_app(
+            port=PORT,
+            sessions=Sessions(TOKEN),
+            status=lambda: NodeStatus(online=True, chain="regtest", reasons=()),
+            on_quit=lambda: None,
+            graph=Graph(db, lambda: open_reader(data), object()),  # type: ignore[arg-type]
+            tagging=Tagging(db, lambda: open_reader(data), imports, now=lambda: "2026-11-29T12:00:00+00:00"),
+        )
+        session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
+        self.auth = {"Authorization": f"Bearer {session}"}
+
+
+@pytest.fixture
+def tag_world(data: DataDir, conn: sqlite3.Connection, chain: FakeChain) -> TagWorld:
+    return TagWorld(data, conn)
+
+
+def wallet_of(conn: sqlite3.Connection) -> int:
+    (mine,) = [a for a in ac.addresses(conn) if a.script_hex == MINE]
+    assert mine.tax_account_id is not None
+    return mine.tax_account_id
+
+
+def test_a_transaction_comes_with_its_co_spend_suggestions_t504(world: World, chain: FakeChain) -> None:
+    chain.txs[(h(1), h(490))] = cospent(1)
+    body = world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()
+    assert body["cospend"]["withheld"] is None
+    (s,) = body["cospend"]["suggestions"]
+    assert s["script"] == STRANGER and s["address"] == STRANGER_TEXT and len(s["tax_account_ids"]) == 1
+    chain.txs[(h(2), h(490))] = tx(2)  # the user receives here, spends nothing: nothing co-spent
+    assert world.post("/api/graph/tx", {"txid": h(2), "blockhash": h(490)}).json()["cospend"] == {
+        "withheld": None,
+        "suggestions": [],
+    }
+
+
+def test_a_transaction_that_looks_like_a_coinjoin_says_why_it_suggests_nothing_t504(
+    world: World, chain: FakeChain
+) -> None:
+    equal = tuple(TxOut(33_000, "0014" + f"{k:02x}" * 20, "witness_v0_keyhash") for k in range(3))
+    chain.txs[(h(1), h(490))] = cospent(1, outputs=equal)
+    assert world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()["cospend"] == {
+        "withheld": "looks_like_coinjoin",
+        "suggestions": [],
+    }
+
+
+def test_the_accept_route_needs_the_session(tag_world: TagWorld) -> None:
+    assert call(tag_world.app, "POST", "/api/tags/cospend", json_body={}).status == 401
+
+
+def test_a_suggestion_is_accepted_through_the_api_and_logged_as_one_t504(
+    tag_world: TagWorld, chain: FakeChain, conn: sqlite3.Connection
+) -> None:
+    chain.txs[(h(1), h(490))] = cospent(1)
+    wallet = wallet_of(conn)
+    body = {
+        "txid": h(1),
+        "blockhash": h(490),
+        "script": STRANGER,
+        "tax_account_id": wallet,
+        "label": "co-spent",
+    }
+    reply = tag_world.post("/api/tags/cospend", body)
+    assert reply.status == 200 and reply.json() == {"new": True}
+    history = tag_world.post("/api/tags/history", {"kind": "address_tag", "subject": STRANGER}).json()
+    assert [c["origin"] for c in history["changes"]] == ["suggestion"]
+    # now recorded, it is no longer suggested, and accepting again is refused
+    assert (
+        tag_world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()["cospend"]["suggestions"]
+        == []
+    )
+    again = tag_world.post("/api/tags/cospend", body)
+    assert again.status == 422 and again.json() == {
+        "error": "that address isn't suggested for this transaction"
+    }
+
+
+def test_an_address_not_suggested_is_refused_by_the_api_t504(
+    tag_world: TagWorld, chain: FakeChain, conn: sqlite3.Connection
+) -> None:
+    chain.txs[(h(1), h(490))] = cospent(1)
+    tags.set_mixing(conn, h(1), True, at="2026-11-29T12:00:00+00:00")  # flagged: nothing is suggested
+    body = {"txid": h(1), "blockhash": h(490), "script": STRANGER, "tax_account_id": wallet_of(conn)}
+    reply = tag_world.post("/api/tags/cospend", body)
+    assert reply.status == 422 and reply.json() == {
+        "error": "that address isn't suggested for this transaction"
+    }
+    assert [a.script_hex for a in ac.addresses(conn)] == [MINE]

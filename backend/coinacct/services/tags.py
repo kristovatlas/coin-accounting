@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 
 from coinacct.domain.addresses import AddressError, parse_address
 from coinacct.domain.keys import refuse_private
+from coinacct.services.graph import TxView
 from coinacct.services.imports import ImportRefused, Imports, db_errors
 from coinacct.storage import tags
 from coinacct.storage.chain_state import recorded_chain
@@ -64,6 +65,39 @@ class Tagging:
                 label=label,
                 client_ids=client_ids,
                 at=self._now(),
+            )
+        if new:
+            self._imports.request_sync()
+        return new
+
+    def accept_cospend(self, view: TxView, script_hex: str, *, tax_account_id: int, label: str) -> bool:
+        """Accept a co-spend suggestion of `view` (`doxx.cospend`, T-504): `script_hex` becomes the
+        user's, in `tax_account_id`, one of the accounts it was co-spent with. The suggestion is the
+        one the server just computed, never one the client names, so a tag logged as an accepted
+        `suggestion` is always one the heuristic made. Returns True, as the address is new."""
+        suggested = () if view.cospend is None else view.cospend.suggestions
+        found = next((s for s in suggested if s.script_hex == script_hex), None)
+        if found is None:
+            raise ImportRefused("that address isn't suggested for this transaction")
+        if tax_account_id not in found.tax_account_ids:
+            raise ImportRefused("that account isn't one this address was co-spent with")
+        entity_id = next(
+            i.owner.entity_id
+            for i in view.inputs
+            if i.owner is not None and i.owner.tax_account_id == tax_account_id
+        )
+        with db_errors():
+            text = None if found.address is None else self._address_text(script_hex, found.address)
+            new = tags.tag_address(
+                self._writer,
+                script_hex,
+                text=text,
+                entity_id=entity_id,
+                tax_account_id=tax_account_id,
+                label=label,
+                client_ids=(),
+                at=self._now(),
+                origin="suggestion",
             )
         if new:
             self._imports.request_sync()
