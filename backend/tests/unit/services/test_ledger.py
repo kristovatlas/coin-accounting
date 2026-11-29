@@ -18,7 +18,7 @@ from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services import chain_sync
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
-    CONFIRMATIONS,
+    DEFAULT_CONFIRMATIONS,
     Ledger,
     Run,
     Unchecked,
@@ -189,6 +189,17 @@ def test_a_damaged_time_zone_keeps_its_remedy(db: tuple[sqlite3.Connection, Ledg
     conn, ledger = db
     conn.execute("INSERT INTO setting (key, value) VALUES ('time_zone', 'Not/A_Zone')")
     with pytest.raises(ImportRefused, match="set the time zone again"):
+        ledger.run()
+
+
+def test_a_damaged_confirmation_threshold_keeps_its_remedy_t408(
+    db: tuple[sqlite3.Connection, Ledger],
+) -> None:
+    conn, ledger = db
+    conn.execute("PRAGMA ignore_check_constraints = ON")  # m0015's CHECK would refuse it
+    conn.execute("INSERT INTO setting (key, value) VALUES ('confirmations', '0')")
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    with pytest.raises(ImportRefused, match="confirmation threshold is damaged"):
         ledger.run()
 
 
@@ -655,11 +666,12 @@ def test_a_lot_entered_two_hours_after_its_outputs_block_time_is_allowed_adr0041
 def test_a_transaction_below_the_confirmation_threshold_blocks_t207(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, which: str
 ) -> None:
-    """A wallet transaction with fewer than `CONFIRMATIONS` blocks the report (ADR 0041 §5, T-207): a
+    """A wallet transaction with fewer than `DEFAULT_CONFIRMATIONS`, the threshold until the user sets one,
+    blocks the report (ADR 0041 §5, T-207): a
     spend's, and a linked output's. One with exactly that many doesn't."""
     _, ledger = db
     buy = chain.bought()
-    shallow = Chain.TIP_HEIGHT - CONFIRMATIONS + 2  # CONFIRMATIONS - 1
+    shallow = Chain.TIP_HEIGHT - DEFAULT_CONFIRMATIONS + 2  # DEFAULT_CONFIRMATIONS - 1
     if which == "link":
         chain.conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (shallow, h(1)))
         spend = chain.spend(height=Chain.TIP_HEIGHT)
@@ -676,8 +688,63 @@ def test_a_spend_with_exactly_the_threshold_doesnt_block_t207(
 ) -> None:
     _, ledger = db
     chain.bought()
-    chain.spend(height=Chain.TIP_HEIGHT - CONFIRMATIONS + 1)
+    chain.spend(height=Chain.TIP_HEIGHT - DEFAULT_CONFIRMATIONS + 1)
     assert ledger.run().unchecked == ()
+
+
+def test_the_default_threshold_is_six_t207() -> None:
+    assert DEFAULT_CONFIRMATIONS == 6
+
+
+@pytest.mark.parametrize("which", ["spend", "link"])
+def test_a_lower_threshold_lets_a_shallower_transaction_through_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, which: str
+) -> None:
+    """The user's threshold is the one used (T-207): at 3, a spend's or a link's transaction with 3
+    confirmations doesn't block, and one with 2 does."""
+    conn, ledger = db
+    settings.set_confirmations(conn, 3)
+    buy = chain.bought()
+    three = Chain.TIP_HEIGHT - 2
+    if which == "link":
+        conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (three, h(1)))
+        spend = chain.spend(height=Chain.TIP_HEIGHT)
+    else:
+        spend = chain.spend(height=three)
+    named = buy if which == "link" else spend
+    assert not _unconfirmed(ledger.run(), named)
+    settings.set_confirmations(conn, 4)
+    assert _unconfirmed(ledger.run(), named)
+
+
+@pytest.mark.parametrize("which", ["spend", "link"])
+def test_a_higher_threshold_blocks_a_transaction_the_default_lets_through_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, which: str
+) -> None:
+    """At 10, a spend's or a link's transaction with 6 confirmations blocks (T-207); with 10 it doesn't."""
+    conn, ledger = db
+    buy = chain.bought()
+    six = Chain.TIP_HEIGHT - 5
+    if which == "link":
+        conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (six, h(1)))
+        spend = chain.spend(height=Chain.TIP_HEIGHT)
+    else:
+        spend = chain.spend(height=six)
+    named = buy if which == "link" else spend
+    assert not _unconfirmed(ledger.run(), named)  # the default, 6
+    settings.set_confirmations(conn, 10)
+    assert _unconfirmed(ledger.run(), named)
+    ten = Chain.TIP_HEIGHT - 9
+    conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (ten, h(1) if which == "link" else h(2)))
+    assert not _unconfirmed(ledger.run(), named)
+
+
+def _unconfirmed(run: Run, event: int) -> bool:
+    """Whether the run blocks `event` as unconfirmed. A link's test spends the coin at the tip, so that
+    spend blocks too, whatever the threshold."""
+    blocked = Unchecked(event, "unconfirmed") in run.unchecked
+    assert blocked == (Unchecked(event, "unconfirmed") in run.blocking)
+    return blocked
 
 
 def test_a_spend_without_its_transaction_leaves_its_wallet_out_and_blocks_adr0041(
