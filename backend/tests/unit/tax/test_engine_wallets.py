@@ -1343,3 +1343,22 @@ def test_a_consolidations_fee_takes_its_basis_before_the_change_fragments() -> N
         "L": (1, D("0.01")),
         "L@tx1#0": (1, D("0.00")),
     }
+
+
+@pytest.mark.parametrize(("kind", "bought"), [("buy", True), ("p2p_buy", False)])
+def test_a_split_off_change_fragment_keeps_its_lots_bought_flag(kind: str, bought: bool) -> None:
+    # the consolidation above splits L1@tx1#0 off L1 in the same account: still the coins bought there,
+    # so a sale of that fragment is a `buy` row for Form 8949's covered test (not a moved part)
+    events: list[Event] = [
+        Acquisition("L1", "w", date(2024, 1, 1), kind, 1_100, D("11.00"), coins=(Coin("a:0", 1_100, 1_100),)),  # type: ignore[arg-type]
+    ]
+    outs = [
+        Output(0, 500, b"\x00\x14c1", account="w", kind="self_custody"),
+        Output(1, 450, b"\x00\x14c2", account="w", kind="self_custody"),
+    ]
+    sale = Disposal("s", "w", DAY, AT, "sell", 400, D("4.00"))
+    second = wtx(
+        sale, [Output(0, 400, PAY, event="s")], id="tx2", txid="t2", inputs=(Spent("t1:0", 500, "w"),)
+    )
+    result = run([*events, wtx(None, outs, inputs=(Spent("a:0", 1_100, "w"),)), second], wallets=WALLETS)
+    assert [(a.lot, a.bought) for a in result.allocations] == [("L1@tx1#0", bought)]
