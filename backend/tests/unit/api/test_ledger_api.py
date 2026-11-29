@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,13 @@ import pytest
 
 from coinacct.api.app import _usd, create_app
 from coinacct.api.session import Sessions
+from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
 from coinacct.services.ledger import Ledger
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
-from coinacct.storage.chain_state import record_chain
+from coinacct.storage import chain_cache, tracing
+from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import DbBusy, open_db, open_reader
 from coinacct.tax import engine
@@ -36,6 +39,8 @@ class World:
         record_chain(self.db, "regtest")
         self.wallet = ac.add_tax_account(self.db, "Wallet", "self_custody")  # automatic, the default
         self.manual = ac.add_tax_account(self.db, "Manual wallet", "self_custody", automatic=False)
+        for wallet in (self.wallet, self.manual):  # tracked from the start: the tests' spends block apart
+            tracing.set_tracking_start(self.db, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=NOW)
         exchange = ac.add_entity(self.db, "Some exchange", "exchange")
         self.exchange = ac.add_tax_account(self.db, "Exchange", "custodial", entity_id=exchange)
         reader = lambda: open_reader(data)  # noqa: E731 - one opener for both services
@@ -121,13 +126,16 @@ def test_automatic_mode_shows_the_lots_it_used_adr0021(world: World) -> None:
         }
     ]
     assert out["created"] == []
-    assert (out["automatic"], out["stale"], out["late"], out["blocking"], out["replay_stopped"]) == (
+    assert (out["automatic"], out["stale"], out["traced"], out["late"], out["replay_stopped"]) == (
         [],
         [],
         [],
         [],
         None,
     )
+    # the spend names no transaction the chain cache holds, so the wallet's figures are FIFO's,
+    # provisionally, and block (ADR 0041)
+    assert out["blocking"] == [{"kind": "untraced", "event": spend, "reason": "no_transaction"}]
 
 
 def test_a_late_choice_comes_with_the_standing_methods_figures_adr0008(world: World) -> None:
@@ -160,7 +168,11 @@ def test_moves_gifts_and_what_blocks_a_report(world: World) -> None:
         (g["event"], g["lot"], g["sats"], g["unknown_basis"], g["always_long"]) for g in out["gifts"]
     ] == [(gift, str(a), 400, False, False)]
     assert (move["carried_fee"], move["carried_from"]) == (100, [])  # the fee's basis rides on (ADR 0043)
-    assert out["blocking"] == [{"kind": "missing_lots", "event": short, "sats": 400, "proceeds": "20.00"}]
+    assert out["blocking"] == [
+        {"kind": "missing_lots", "event": short, "sats": 400, "proceeds": "20.00"},
+        {"kind": "untraced", "event": deposit, "reason": "no_transaction"},  # no chain data: provisional
+        {"kind": "untraced", "event": gift, "reason": "no_transaction"},
+    ]
 
 
 def test_a_sales_rows_say_whether_each_lot_was_inherited_or_bought_there(world: World) -> None:
@@ -220,15 +232,48 @@ def test_an_engine_refusal_is_a_422_naming_only_the_event_t403(
 
 
 def test_a_self_transfer_blocks_as_untraced_naming_only_the_event_adr0041(world: World) -> None:
-    """The ledger doesn't pass coin-traced wallets yet (#293), so the engine blocks a self-transfer,
-    figuring it by FIFO meanwhile. The reply gives the event and the reason, not the engine's detail."""
+    """A self-transfer whose transaction the chain cache doesn't hold leaves its wallet out of coin
+    tracing (`no_transaction`), so the engine blocks it as a self-transfer from an account that isn't
+    coin-traced, figuring it by FIFO meanwhile; the wallet it arrives in has no tracking start, which
+    blocks too. The reply gives the event or account and the reason, not the engine's detail."""
     world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
     cold = ac.add_tax_account(world.db, "Cold wallet", "self_custody")
     move = world.add("self_transfer", world.wallet, "2024-03-02T12:00:00Z", 1_000, to=cold)
     reply = world.ledger()
     assert reply.status == 200
-    assert reply.json()["blocking"] == [{"kind": "untraced", "event": move, "reason": "mixed_transfer"}]
+    assert reply.json()["blocking"] == [
+        {"kind": "untraced", "account": cold, "reason": "no_tracking_start"},
+        {"kind": "untraced", "event": move, "reason": "mixed_transfer"},
+        {"kind": "untraced", "event": move, "reason": "no_transaction"},
+    ]
     assert "coin-traced" not in reply.body.decode()  # nothing of the engine's detail text
+
+
+def test_two_spends_naming_one_transaction_block_naming_each_event_adr0041(world: World) -> None:
+    """Two leaving events naming one cached transaction block, each named with the ledger's fixed reason
+    (`shared_transaction`, ADR 0041 §3), and the ledger still answers, by FIFO, provisionally."""
+    script = "0014" + "11" * 20  # synthetic
+    ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
+    tip = Tip(f"{200:064x}", 200)
+    set_tip(world.db, tip)
+    tx = Tx(
+        f"{2:064x}",
+        f"{150:064x}",
+        51,
+        int(datetime(2025, 3, 1, 12, tzinfo=UTC).timestamp()),
+        (TxIn(Outpoint(f"{1:064x}", 0), 0xFFFFFFFD, TxOut(1_000, script, "witness_v0_keyhash")),),
+        (TxOut(990, "0014" + "33" * 20, "witness_v0_keyhash"),),
+    )
+    chain_cache.put_tx(world.db, tx, 150, tip)
+    world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    first = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 500, usd="30.00", txid=tx.txid)
+    second = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 490, usd="30.00", txid=tx.txid)
+    reply = world.ledger()
+    assert reply.status == 200
+    assert reply.json()["blocking"] == [
+        {"kind": "untraced", "event": first, "reason": "shared_transaction"},
+        {"kind": "untraced", "event": second, "reason": "shared_transaction"},
+    ]
 
 
 def test_a_gift_without_its_donors_basis_blocks_a_report(world: World) -> None:
@@ -317,7 +362,10 @@ def test_a_gifted_inheritance_stays_long_term_and_an_unrecorded_withdrawal_makes
         500,
         True,
     )
-    assert out["blocking"] == [{"kind": "unknown_basis", "lot": made["lot"]}]
+    assert out["blocking"] == [
+        {"kind": "unknown_basis", "lot": made["lot"]},
+        {"kind": "untraced", "event": gift, "reason": "no_transaction"},  # no chain data: provisional
+    ]
 
 
 def test_a_withdrawals_missing_basis_in_an_account_with_lots_is_a_422_naming_it(world: World) -> None:
@@ -371,3 +419,46 @@ def test_a_held_inheritance_is_always_long_and_a_late_gift_shows_the_standing_lo
     assert [(p["event"], p["lot"], p["always_long"], p["unknown_basis"]) for p in late["standing"]] == [
         (gift, str(inherited), True, False)
     ]
+
+
+def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world: World) -> None:
+    """A late withdrawal choice puts the newer buy's lot on the wallet's coin, the replay (FIFO) both
+    buys' lots; a spend of the coin to two identical outputs traces in the real run but blocks in the
+    replay, which stops at the spend's wallet transaction. The reply names the stored spend (ADR 0040),
+    never the engine's id for its wallet transaction (until #371's review, a 500)."""
+    script, stranger = "0014" + "11" * 20, "0014" + "33" * 20  # synthetic
+    ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
+    tip = Tip(f"{200:064x}", 200)
+    set_tip(world.db, tip)
+    keyhash = "witness_v0_keyhash"
+    bought = datetime(2024, 1, 2, 12, tzinfo=UTC)
+    funding = Tx(
+        f"{1:064x}",
+        f"{100:064x}",
+        101,
+        int(bought.timestamp()),
+        (TxIn(Outpoint(f"{99:064x}", 0), 0xFFFFFFFD, TxOut(5_000, stranger, keyhash)),),
+        (TxOut(1_000, script, keyhash), TxOut(3_900, stranger, keyhash)),
+    )
+    spending = Tx(
+        f"{2:064x}",
+        f"{150:064x}",
+        51,
+        int(datetime(2025, 3, 1, 12, tzinfo=UTC).timestamp()),
+        (TxIn(Outpoint(funding.txid, 0), 0xFFFFFFFD, TxOut(1_000, script, keyhash)),),
+        (TxOut(500, stranger, keyhash), TxOut(500, stranger, keyhash)),
+    )
+    chain_cache.put_tx(world.db, funding, 100, tip)
+    chain_cache.put_tx(world.db, spending, 150, tip)
+    exchange = ac.add_entity(world.db, "Another exchange", "exchange")
+    x = ac.add_tax_account(world.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
+    world.add("buy", x, "2023-12-31T12:00:00Z", 500, usd="1.00")
+    newer = world.add("buy", x, "2024-01-01T12:00:00Z", 1_000, usd="4.00")
+    out = world.add("withdrawal", x, "2024-01-02T12:00:00Z", 1_000, to=world.wallet)
+    tracing.add_link(world.db, out, tracing.Link(funding.txid, 0, 1_000), at=NOW)
+    world.identify(out, (newer, 1_000))  # made now: late
+    spend = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 1_000, usd="30.00", txid=spending.txid)
+    reply = world.ledger()
+    assert reply.status == 200
+    body = reply.json()
+    assert (body["blocking"], body["replay_stopped"]) == ([], spend)

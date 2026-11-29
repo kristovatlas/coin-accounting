@@ -35,8 +35,10 @@ Routes:
 - Ledger (bearer; PLAN §7, ADR 0021 §1, T-507, T-508), through `services.ledger.Ledger`:
   `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and
   each move's, the lots held, the late choices with the standing method's figures, what blocks a
-  report, and which stored choices weren't used (automatic mode's, and stale ones, to warn about). A
-  refusal is a 422 with a fixed message naming at most the event's id, a busy DB 503.
+  report (the ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which
+  stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
+  coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
+  busy DB 503.
 - Prices (bearer; PLAN §6, ADR 0039), through `services.price_cache.PriceReader`, from the cache only
   (no download): `GET /api/prices?currency=USD|EUR|GBP`, every cached price in that currency by day,
   each with its method, source and the batch that wrote it; `GET /api/prices/status`, the last
@@ -854,9 +856,13 @@ def _blocking(item: Any) -> dict[str, Any]:
     if isinstance(item, ledger_service.UnknownBasis):
         return {"kind": "unknown_basis", "lot": item.lot}
     if isinstance(item, ledger_service.Untraced):
-        # a self-transfer, until the ledger passes coin-traced wallets (ADR 0041, #293): its id and
-        # fixed reason only, never the engine's detail, free text the API doesn't promise (T-403)
-        return {"kind": "untraced", "event": int(item.event), "reason": item.reason}
+        # the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), or a wallet's
+        # without a tracking start, and the fixed reason only, never the engine's detail, free text the
+        # API doesn't promise (T-403)
+        named = "account" if item.reason == "no_tracking_start" else "event"
+        return {"kind": "untraced", named: int(item.event), "reason": item.reason}
+    if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
+        return {"kind": "untraced", "event": item.event, "reason": item.reason}
     # the ledger passes no opening allocations, so the engine makes no other kind
     raise TypeError("an unknown kind of blocking item")  # pragma: no cover
 
@@ -884,6 +890,7 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
     return {
         "automatic": list(run.automatic),
         "stale": list(run.stale),
+        "traced": list(run.traced),  # wallet spends whose stored choice wasn't used: the coins decide
         "allocations": [_part(a) for a in r.allocations],
         "gifts": [_part(g) for g in r.gifts],
         "moves": [_part(m) for m in r.moves],
@@ -898,8 +905,9 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
             }
             for late in r.late
         ],
-        "blocking": [_blocking(b) for b in r.blocking],
-        "replay_stopped": None if r.replay_stopped is None else int(r.replay_stopped),
+        "blocking": [_blocking(b) for b in run.blocking],
+        # the stored event the replay stopped at (a wallet transaction's is its leaving event's, ADR 0040)
+        "replay_stopped": None if run.replay_stopped is None else int(run.replay_stopped),
     }
 
 
