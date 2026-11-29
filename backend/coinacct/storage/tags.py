@@ -23,13 +23,33 @@ import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from coinacct.domain.chain import is_hash
 from coinacct.domain.keys import refuse_private
 from coinacct.storage.accounts import AccountsError
 from coinacct.storage.change_log import Origin, address_state, append
 from coinacct.storage.db import transaction
+
+
+class TagConflict(AccountsError):
+    """A suggestion accepted after what it rested on changed (a fixed message)."""
+
+
+@dataclass(frozen=True, slots=True)
+class SuggestionGuard:
+    """What a co-spend suggestion rested on (`doxx.cospend`, T-504), checked again inside the write's
+    own transaction: the transaction not queued for review and still cached in its block, which a
+    reorg undoes (T-207, T-506), so a suggestion from an orphaned transaction is refused; its mixing
+    flag; and the owner and account of every other input (none for one not recorded), as they were
+    when the suggestion was computed, so a retag of any of them meanwhile refuses it. A transaction
+    the graph read but couldn't cache (the tip moved meanwhile) is refused too: reading it again
+    caches it."""
+
+    txid: str
+    blockhash: str
+    mixing: bool | None
+    anchors: tuple[tuple[str, int | None, int | None], ...]  # (script, entity id, account): None, unrecorded
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,9 +73,17 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
     label: str,
     client_ids: Sequence[int],
     at: str,
+    origin: Literal["user", "suggestion"] = "user",
+    guard: SuggestionGuard | None = None,
 ) -> bool:
     """Set whose `script_hex` is. Returns True if the address was new to the user DB. A change that
-    changes nothing is not logged."""
+    changes nothing is not logged. `origin` "suggestion" is an accepted co-spend suggestion
+    (`doxx.cospend`, T-504), with the `guard` it rested on: it only ever adds an address new to the
+    user DB, and only while the guard still holds, so a suggestion made before an edit (an address
+    tagged since, the transaction flagged as mixing, a co-spent input retagged) is refused, never
+    applied over it."""
+    if origin == "suggestion" and guard is None:
+        raise ValueError("an accepted suggestion needs what it rested on")
     refuse_private(label)  # a backstop: no private key reaches the DB, whoever calls (T-703)
     if text is not None:
         refuse_private(text)
@@ -63,6 +91,12 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
     try:
         with transaction(conn):
             before = address_state(conn, script_hex)
+            if origin == "suggestion" and guard is not None:
+                if before is not None:
+                    raise TagConflict(
+                        "that address was tagged since it was suggested: reload the transaction"
+                    )
+                _check(conn, guard)
             after: dict[str, Any] = {
                 "entity_id": entity_id,
                 "tax_account_id": tax_account_id,
@@ -98,13 +132,31 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
                 "INSERT INTO address_client (script_hex, client_id) VALUES (?, ?)",
                 [(script_hex, c) for c in clients],
             )
-            append(conn, at, ("address_tag", script_hex, before, after), "user")
+            append(conn, at, ("address_tag", script_hex, before, after), origin)
     except sqlite3.IntegrityError:
         raise AccountsError(
             "that tag (an unknown owner, account or client; the user's address needs one self-custody"
             " account, anyone else's none; a descriptor's address changes owner only with its descriptor)"
         ) from None
     return before is None
+
+
+def _check(conn: sqlite3.Connection, guard: SuggestionGuard) -> None:
+    """Refuse unless the guard still holds, read inside the caller's transaction."""
+    if conn.execute("SELECT 1 FROM review_queue WHERE txid = ?", (guard.txid,)).fetchone() is not None:
+        raise TagConflict("that transaction waits for review after a reorg: nothing from it is suggested")
+    cached = conn.execute(
+        "SELECT 1 FROM tx_cache WHERE txid = ? AND blockhash = ?", (guard.txid, guard.blockhash)
+    ).fetchone()
+    if cached is None:
+        raise TagConflict("that transaction's block is no longer known: reload the transaction")
+    if mixing(conn, guard.txid) != guard.mixing:
+        raise TagConflict("what that suggestion rested on changed since: reload the transaction")
+    for script, entity, account in guard.anchors:
+        now = address_state(conn, script)
+        owner = (None, None) if now is None else (now["entity_id"], now["tax_account_id"])
+        if owner != (entity, account):
+            raise TagConflict("what that suggestion rested on changed since: reload the transaction")
 
 
 def set_mixing(conn: sqlite3.Connection, txid: str, mixing: bool, *, at: str) -> None:
