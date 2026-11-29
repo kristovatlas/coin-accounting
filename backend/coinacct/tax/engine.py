@@ -533,6 +533,7 @@ class Result:
     replaced: tuple[Lot, ...] = ()  # the lots the 2025 opening allocations replaced (ADR 0008 §6)
     opening_late: tuple[LateOpening, ...] = ()  # opening allocations recorded late (warnings)
     opening_differs: tuple[OpeningDiffers, ...] = ()  # allocated basis by date not the replaced (warnings)
+    events: tuple[Event, ...] = ()  # the events the run took, in order: what a report was built from
 
 
 @dataclass(frozen=True)
@@ -714,6 +715,7 @@ class _Engine:
         self._given: dict[str, tuple[tuple[Pick, ...], dict[str, int]]] = {}
 
     def run(self, events: Sequence[Event]) -> Result:
+        events = tuple(events)  # once: a one-shot iterable is read once, and the result keeps it
         for wallet in sorted(w for w, start in self._tracking.items() if start is None):  # ADR 0041 §3
             self._blocking.append(Untraced(wallet, "no_tracking_start", f"{wallet!r} has no tracking start"))
         last: date | None = None
@@ -775,6 +777,7 @@ class _Engine:
             tuple(self._replaced),
             tuple(opening_late),
             self._opening_differs(),
+            events,
         )
 
     def _follow(self, event: Event) -> None:
