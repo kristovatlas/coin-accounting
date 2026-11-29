@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Version | 0.2.9 (status: see ADR 0014, ADR 0029, ADR 0034, ADR 0035, ADR 0036, ADR 0039, ADR 0045) |
+| Version | 0.2.10 (status: see ADR 0014, ADR 0029, ADR 0034, ADR 0035, ADR 0036, ADR 0039, ADR 0043, ADR 0045) |
 | Last updated | 2026-11-29 |
 | Scope | v1: Bitcoin (Bitcoin Core), single user, Linux + macOS |
 | Related | [`PLAN.md`](../PLAN.md) · [`THREAT_MODEL.md`](THREAT_MODEL.md) (IDs such as TB1, T-203, F2 refer to it) · [`ENGINEERING.md`](ENGINEERING.md) |
@@ -161,9 +161,9 @@ flowchart TD
 
   | Thread | Job |
   |---|---|
-  | Event loop (uvicorn) | Serves the API. Long work is handed to the job worker, never run in a request |
-  | **Request workers** (the framework's thread pool) | Run the synchronous route handlers: DB reads and short writes, and the node calls an import needs to answer (a descriptor's `getdescriptorinfo` and `deriveaddresses`, at most 1,000 indexes, never `scanblocks`), through the API's own node client. Each call has a 120 s per-operation timeout, and the import client runs at most 4 calls at once; a stalled or trickling node can hold a request longer (ADR 0036). The ledger view and the JSON reports (Form 8949, income, year summary, holdings) are reads: one engine pass over a read snapshot of the user DB, with no node call and no write, so they run here too (ADR 0045) |
-  | **Job worker** (1 thread) | Runs queued jobs one at a time: scan ranges, activity batches, price refreshes, report exports (writing a report to a file). Sequential, because Core allows one `scanblocks` at a time. Jobs have ids, progress and cancel |
+  | Event loop (uvicorn) | Serves the API. Long work, whose length grows with the chain or depends on the network (scan ranges, activity batches, price refreshes), is handed to the job worker, never run in a request. The request workers' bounded node calls (ADR 0036) and the report views and exports (ADR 0045) are not long work |
+  | **Request workers** (the framework's thread pool) | Run the synchronous route handlers: DB reads and short writes, and the node calls an import needs to answer (a descriptor's `getdescriptorinfo` and `deriveaddresses`, at most 1,000 indexes, never `scanblocks`), through the API's own node client. Each call has a 120 s per-operation timeout, and the import client runs at most 4 calls at once; a stalled or trickling node can hold a request longer (ADR 0036). The ledger view, the JSON reports (Form 8949, income, year summary, holdings) and report exports run here too (ADR 0045): each reads one snapshot of the user DB and runs the engine (one pass, rerun once per stale choice: ADR 0044), then the pure builders, with no node or network call (prices come from the stored cache, never a refresh). An export's text is then returned as the browser download's blob, or written under `<data>/exports/` (§6) |
+  | **Job worker** (1 thread) | Runs queued jobs one at a time: scan ranges, activity batches, price refreshes. Sequential, because Core allows one `scanblocks` at a time. Jobs have ids, progress and cancel |
   | **Tip poller** | Calls `getbestblockhash` every 30 s. A change queues a tip-change job (§8.4). An import, or a descriptor window that grew (§8.2), requests a sync at the same tip, which the next poll queues. No ZMQ, because that would be a new flow |
   | **Watchdog** | Checks every 2 s that the data directory still exists on the verified device. If not, it starts shutdown |
 
@@ -422,4 +422,5 @@ flowchart LR
 | 2026-10-08 | 0.2.6 | M1 as built (ADR 0035): §2 module tree (`chain/txs.py`; the chain cache's tables in `storage/`); §3 a stuck job keeps the DB open at shutdown; §8.2 the scan target, the cancel check before each range, a subject that waits instead of failing the job, a refused budget that waits for the user; §8.4 two tips (the scan target and the last-seen tip) and the review queue |
 | 2026-10-08 | 0.2.7 | M2 as built (ADR 0036): §2 module tree (`chain/descriptors.py`, `storage/accounts.py` and `datadir.py`, the M2 services; no `models.py`); §3 the request workers, and an import's node calls on them through the API's node client, imports and grown windows request a same-tip sync, the writer lock's 5 s wait ends in 503, readers per request, the node clients and their caps; §6 uploads aren't spooled; §7 subjects and window growth in `services/`, the history views; §8.2 scan subjects and window growth; §8.4 window growth after a sync |
 | 2026-10-09 | 0.2.8 | USD prices from Coin Metrics' daily reference rate (ADR 0039): §7's data-flow label reads "daily USD price", not "daily VWAP": the source is decided by ADR 0039, not by the diagram. §5's F3 row names no hosts, so it is unchanged |
-| 2026-11-29 | 0.2.9 | §3: the ledger view and the JSON reports run on the request workers, as reads over one snapshot; the job worker runs report exports (ADR 0045) |
+| 2026-10-13 | 0.2.9 | Network fees are never a taxable event (ADR 0043): §6 drops the fee-treatment setting from the user DB's settings, and §7's engine label reads "fees", not "fees by role". (Recorded here on 2026-11-29: ADR 0043 changed the text and recorded its hash, but added no version row.) |
+| 2026-11-29 | 0.2.10 | §3: the ledger view, the JSON reports and report exports run on the request workers, each one engine run over one snapshot with no node or network call; "long work" is named (scan ranges, activity batches, price refreshes); the job worker no longer lists report generation (ADR 0045) |

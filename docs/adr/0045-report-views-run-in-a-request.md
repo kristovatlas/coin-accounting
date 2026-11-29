@@ -2,63 +2,86 @@
 status: proposed
 date: 2026-11-29
 deciders: repository owner (human), drafted by Claude Code
-architecture_sha256: 1c1e9cb5f326d171587c7d08d4a0a3126b5ece00ffa8197f3f2be475746ad259
-amends: 0014
+architecture_sha256: 29c30a677b4d322095779f780de446a45a079658335ee73b44599fdd2ca00c05
 ---
 
-# 0045: The ledger view and the JSON reports run in a request; report exports run on the job worker
+# 0045: The ledger view, the JSON reports and report exports run in a request
 
-_This ADR amends architecture §3, the runtime model adopted by [ADR 0014](0014-architecture-baseline.md), for one kind of work: building a report from the user DB. The architecture text changes to 0.2.9, and its new SHA-256 is recorded above._
+_This ADR changes the text of architecture §3, the runtime model, for building reports from the user DB. ADR 0014's hash workflow is unchanged. The architecture text moves to 0.2.10, and its new SHA-256 is recorded above. The same change adds the 0.2.9 version row that ADR 0043's text change never got._
 
 ## Context and Problem Statement
 
-Architecture §3 says that long work is handed to the job worker and never run in a request. Its threads table lists "report generation" among the job worker's jobs, next to scan ranges, activity batches and price refreshes.
+Architecture §3 says that long work is handed to the job worker and never run in a request. Its threads table lists "report generation" among the job worker's jobs, next to scan ranges, activity batches and price refreshes. §3 doesn't say what "long work" is, but it already runs some node calls in a request: an import's `getdescriptorinfo` and `deriveaddresses`, bounded by ADR 0036.
 
 Two kinds of route build tax figures from the user DB:
-- **`GET /api/ledger`** (merged in M6) runs the lot engine once over the stored events and choices, and returns the allocations, lots and warnings.
-- **The JSON report routes** (`GET /api/reports/8949`, `/income`, `/summary` and `/holdings`, PR #356) run the same pass, then the pure report builders in `tax/reports.py`.
+- **`GET /api/ledger`** (merged in M6) reads one snapshot of the stored events and choices, and runs the lot engine. The engine runs once, and once more for each stale choice it finds (ADR 0044; #322 tracks that cost).
+- **The JSON report routes** (`GET /api/reports/8949`, `/income`, `/summary` and `/holdings`, PR #356) do the same, then run the pure report builders in `tax/reports.py`.
 
-Both run on the request workers. The review panel on PR #356 (round 2) found that the report routes don't follow §3's text. The ledger route already departs from it in the same way.
+Both run on the request workers. In round 2, the review panel on PR #356 found that the report routes don't follow §3's text. The ledger route already departs from it in the same way.
 
 What the job worker is for, in §3:
 - Serializing work that would contend: Core allows one `scanblocks` at a time.
 - Giving long work an id, progress and cancel.
 
-An engine pass is different:
-- It makes no node call and no write.
-- It reads one snapshot of the user DB on a per-request read-only connection (§3, Database).
-- For a personal ledger, it finishes in milliseconds to seconds.
+It runs only online. The runtime starts neither it nor the tip poller when the node is unreachable (T-203). Yet §3 promises that reports work from the cache in offline mode.
 
-Moving it to the job worker would bring costs:
-- Every report view would turn into a job id to poll.
-- The view would wait behind any running scan.
-- The worker would have to run in offline mode, where §3 says reports work from the cache.
+The engine's run is different from that work:
+- It makes no node or network call: prices come from the stored cache.
+- It makes no write.
+- Its length depends on the user's own records, not on the chain.
 
-Writing a report to a file is different from viewing it:
-- It touches the filesystem through the export path (T-702).
-- It may be large.
-- The user may want to cancel it.
+The Form 8949 CSV and the other exports are the same run and the same builders, rendered as CSV (T-702). Architecture §6 gives an export two destinations:
+- a file under `<data>/exports/`;
+- a browser download: a POST that returns a blob, which the browser writes (R-5).
+
+## Considered Options
+
+1. **Views and exports run in a request.** The JSON views and the exports run on the request workers. "Long work" is named: work whose length grows with the chain or depends on the network.
+2. **Views run in a request, exports run as jobs.** This would need a job worker that runs offline but accepts no chain jobs (T-203), and a way to hand a finished job's output to the browser download, which §6 describes as one POST.
+3. **Everything runs on the job worker,** as §3 says now. Every view becomes a job to poll, and waits behind any running scan. Reports stop working offline unless the worker runs offline too (T-203).
 
 ## Decision Outcome
 
-1. **Views run in a request.** The ledger view and the JSON reports run on the request workers, like other DB reads. Each is one engine pass over a read snapshot of the user DB, followed by the pure builders. It makes no node call and no write, and it never waits on the job worker.
-2. **Exports run as jobs.** Writing a report to a file runs as a job on the job worker, with an id, progress and cancel. This covers the Form 8949 CSV and the later exports.
-3. **"Long work" in §3** now means work that calls the node, writes the DB in bulk, or writes files. An engine pass over the stored data is not long work under this ADR.
-4. **The architecture text** changes to 0.2.9:
-   - The request workers' row names the ledger view and the JSON reports.
-   - The job worker's row says "report exports" instead of "report generation".
-   - The new SHA-256 is recorded above (ADR 0014).
+Option 1.
+
+1. **What runs in a request.** The ledger view, the JSON reports and report exports all run on the request workers. Each one:
+   - reads one snapshot of the user DB;
+   - runs the engine: one pass, rerun once per stale choice (ADR 0044);
+   - then runs the pure builders.
+
+   None of them makes a node or network call. Prices come from the stored cache, and a report never starts a price refresh (F3 stays on the job worker).
+2. **Where an export goes.** An export's text (type-aware CSV, T-702) goes to one of §6's two destinations:
+   - returned as the browser download's blob;
+   - written under `<data>/exports/` by `storage/`.
+
+   This works offline as well as online.
+3. **Long work** is now named in §3: work whose length grows with the chain or depends on the network. That means scan ranges, activity batches and price refreshes, and it stays on the job worker. ADR 0036's bounded node calls and these report routes are not long work. The job worker's row no longer lists report generation.
+4. **The architecture text** moves to 0.2.10:
+   - §3's event-loop, request-worker and job-worker rows change as above.
+   - The header names ADR 0043 and this ADR.
+   - The changelog gets ADR 0043's missing 0.2.9 row and this ADR's 0.2.10 row.
 
 ### Consequences
 
-- PR #356's routes, and `GET /api/ledger`, follow §3 without being changed.
-- **A risk accepted.** A very large ledger can hold a request worker for as long as its engine pass takes, and several report requests at once each take a worker. This holds for a single user on localhost, with the SPA making the requests.
-- **If that changes:** if a ledger grows large enough for this to matter, a later ADR can add a size or time limit, or move views to the job worker.
-- **If the owner rejects this ADR,** the report routes and the ledger route move to the job worker instead, as §3 says now.
+- PR #356's routes, and `GET /api/ledger`, follow §3 without being changed. So will the Form 8949 CSV route.
+- **A risk accepted (R-15).**
+  - Every report request ties up a request worker for the length of its engine run. That length grows with the number of events and with the number of stale choices (#322).
+  - Several requests at once each tie one up, and could hold every request worker, so other synchronous routes would wait.
+  - It takes the bearer session to do this (T-103). There is a single user on localhost, and the SPA makes the requests.
+  - A later ADR can add a limit, or move these routes to the job worker, if a real ledger makes this matter.
+- **If the owner rejects this ADR,** the report routes and the ledger route move to the job worker as §3 says now (option 3). The job worker would then need to run offline.
 
 ## References
 
-- docs/architecture.md §3 (0.2.8 → 0.2.9)
+- docs/architecture.md §3 and §6 (0.2.8 → 0.2.10)
 - ADR 0014 (the hash workflow)
-- PR #356, review panel round 2 (GPT-5.6-sol functional and security)
-- THREAT_MODEL T-702 (exports)
+- ADR 0036 (bounded node calls in a request)
+- ADR 0043 (the 0.2.9 row)
+- ADR 0044 (the rerun per stale choice)
+- PR #356, review panel round 2
+- THREAT_MODEL:
+  - T-103 (the session)
+  - T-108 and T-407 (where exports go)
+  - T-203 (no job worker offline)
+  - T-702 (escaping)
+  - R-15
