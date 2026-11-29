@@ -1,0 +1,277 @@
+// The sell planner (PLAN §5, M4; ADR 0010): the user's unspent outputs grouped by doxx set, the
+// identity-knowing entities that can link them, each link with its certainty and where it comes from.
+// Known links only: a coin with no known link is labelled so, never "private" or "clean", under a
+// persistent note (T-505). Whatever the plan can't see is said prominently, so a missing link is never
+// silent (T-511). Basis and holding period aren't in the plan yet (#293): named, never made up.
+// React renders every value as text (T-104); the plan is fetched from the same origin only.
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { btc, type DoxxLink, type DoxxReason, getSellPlan, type Plan, type PlannedCoin, type Point } from "../api/client";
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : "Something went wrong.";
+}
+
+const REASONS: Record<DoxxReason, string> = {
+  paid_to: "spent in a payment to them",
+  change_of: "the output of a transaction they can link (a payment to them, or coins they can link)",
+  received_from: "received from them, as you recorded",
+  address_reuse: "at an address that holds a coin they can link",
+  cluster_backward: "spent together with a coin they can link",
+  manual: "set by you",
+};
+
+const WHY: Record<string, string> = {
+  not_identity: "this entity doesn't know your identity, so it can't link coins",
+  not_owned: "the coin isn't one of yours",
+};
+
+const FIELDS: Record<string, string> = { basis: "basis", holding_period: "holding period" };
+
+const point = (p: Point) => `${p.txid}:${p.vout}`;
+
+/** A list of ids that may be long: its count in the summary, the ids when opened. */
+function Listed({ id, items, children }: { id: string; items: (string | number)[]; children: string }) {
+  return (
+    <li id={id} className="planner-notice">
+      {children}
+      <details>
+        <summary>{items.length === 1 ? "1 item" : `${items.length} items`}</summary>
+        <ul>
+          {items.map((t) => (
+            <li key={String(t)} className="txid">
+              {t}
+            </li>
+          ))}
+        </ul>
+      </details>
+    </li>
+  );
+}
+
+function Link({ link, name }: { link: DoxxLink; name: (id: number) => string }) {
+  const certain = link.confidence === "certain";
+  return (
+    <li className={certain ? "planner-link planner-certain" : "planner-link planner-inferred"}>
+      <span className="planner-confidence">{certain ? "Certain" : "Inferred"}</span> {name(link.entity)}:{" "}
+      {REASONS[link.reason] ?? link.reason}
+      {link.heuristic && <span className="planner-heuristic"> (common-input heuristic: a suggestion, not a fact)</span>}
+      {link.txid !== null && (
+        <>
+          {" "}
+          — transaction <span className="txid">{link.txid}</span>
+        </>
+      )}
+      {link.source !== null && (
+        <>
+          {" "}
+          — from coin <span className="txid">{point(link.source)}</span>
+        </>
+      )}
+    </li>
+  );
+}
+
+function Coin({ coin, name }: { coin: PlannedCoin; name: (id: number) => string }) {
+  return (
+    <tr>
+      <td className="txid">{point(coin)}</td>
+      <td className="address">{coin.address ?? coin.script}</td>
+      <td className="sats">{btc(coin.sats)}</td>
+      <td>block {coin.height}</td>
+      <td>
+        {!coin.complete && (
+          <p className="planner-coin-incomplete">
+            Its address isn't fully scanned: it may since be spent, and links may be missing.
+          </p>
+        )}
+        {coin.links.length === 0 ? (
+          <span className="planner-no-link">No known link</span>
+        ) : (
+          <ul className="planner-links">
+            {coin.links.map((l) => (
+              <Link key={`${l.entity}:${l.reason}:${l.txid}:${l.source ? point(l.source) : ""}`} link={l} name={name} />
+            ))}
+          </ul>
+        )}
+      </td>
+    </tr>
+  );
+}
+
+function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
+  const incomplete = !plan.complete || plan.incomplete.length > 0;
+  return (
+    <ul id="planner-notices">
+      {incomplete && (
+        <li id="planner-incomplete" className="planner-notice">
+          This plan doesn't cover every address yet: links may be missing.
+          {plan.incomplete.length > 0 && (
+            <details>
+              <summary>
+                {plan.incomplete.length === 1
+                  ? "1 address isn't scanned through the last sync"
+                  : `${plan.incomplete.length} addresses aren't scanned through the last sync`}
+              </summary>
+              <ul>
+                {plan.incomplete.map((s) => (
+                  <li key={s} className="txid">
+                    {plan.groups.flatMap((g) => g.utxos).find((u) => u.script === s)?.address ?? s}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </li>
+      )}
+      {plan.catching_up && (
+        <li id="planner-catching-up" className="planner-notice">
+          A sync is running: newer blocks aren't counted yet.
+        </li>
+      )}
+      {plan.uncached.length > 0 && (
+        <Listed id="planner-uncached" items={plan.uncached}>
+          Some transactions aren't held whole in the cache (open them in the graph to fetch them): links through
+          them may be missing.
+        </Listed>
+      )}
+      {plan.partial.length > 0 && (
+        <Listed id="planner-partial" items={plan.partial}>
+          Some cached transactions lack a coin one of their inputs spent: links through them may be missing.
+        </Listed>
+      )}
+      {plan.unmatched_events.length > 0 && (
+        <Listed id="planner-unmatched" items={plan.unmatched_events}>
+          Some recorded withdrawals (by event number) pay none of their wallet's coins, so they link nothing: check
+          their transaction ids.
+        </Listed>
+      )}
+      {plan.withdrawals_without_txid.length > 0 && (
+        <Listed id="planner-no-txid" items={plan.withdrawals_without_txid}>
+          Some recorded withdrawals (by event number) name no transaction, so their coins aren't linked to the
+          exchange: add the transaction id.
+        </Listed>
+      )}
+      {plan.unresolved.length > 0 && (
+        <li id="planner-unresolved" className="planner-notice">
+          Some recorded receipts couldn't be applied:
+          <ul>
+            {plan.unresolved.map((u) => (
+              <li key={`${point(u)}:${u.entity}:${u.why}`}>
+                <span className="txid">{point(u)}</span> from {name(u.entity)}: {WHY[u.why] ?? u.why}
+              </li>
+            ))}
+          </ul>
+        </li>
+      )}
+      <li id="planner-not-yet" className="planner-notice">
+        Not available yet: {plan.not_yet.map((f) => FIELDS[f.field] ?? f.field).join(" and ")}. They need each
+        coin's lots, which come with coin tracing (#{plan.not_yet[0]?.issue ?? 293}), so no figures are shown.
+      </li>
+    </ul>
+  );
+}
+
+export function SellPlanner({ session }: { session: string }) {
+  const [plan, setPlan] = useState<Plan | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const loads = useRef(0); // only the latest load's answer is shown, so a slow one never lands on a newer one
+
+  const load = useCallback(async () => {
+    const mine = ++loads.current;
+    setBusy(true);
+    setError(null);
+    try {
+      const p = await getSellPlan(session);
+      if (mine === loads.current) setPlan(p);
+    } catch (e) {
+      // The API's fixed refusal text; the older plan is dropped, so it is never shown as current.
+      if (mine === loads.current) {
+        setPlan(null);
+        setError(message(e));
+      }
+    } finally {
+      if (mine === loads.current) setBusy(false);
+    }
+  }, [session]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const names = new Map<number, string>((plan?.entities ?? []).map((e) => [e.id, e.name]));
+  const name = (id: number) => names.get(id) ?? `entity ${id}`;
+
+  return (
+    <section id="sell-planner">
+      <h2>Sell planner</h2>
+      <p id="planner-note" className="planner-note">
+        Known links only: who can tie each coin to you from your records and the cached chain data. Chain-analysis
+        firms use more (amounts, timing, change detection, data from outside the chain), so a coin with no known link
+        may still be linked to you.
+      </p>
+      <p id="planner-as-of">
+        {plan === null
+          ? ""
+          : plan.as_of === null
+            ? "No sync has finished yet."
+            : `As of block ${plan.as_of.height}.`}
+      </p>
+      <button id="planner-refresh" type="button" disabled={busy} onClick={() => void load()}>
+        Refresh
+      </button>
+      {error !== null && <p id="planner-error">{error}</p>}
+      {plan === null && error === null && <p>Loading…</p>}
+      {plan !== null && (
+        <>
+          <Notices plan={plan} name={name} />
+          {plan.groups.length === 0 && <p id="planner-empty">No unspent outputs as of the last sync.</p>}
+          {plan.groups.map((g) => (
+            <section key={g.entities.join(",") || "none"} className="planner-group">
+              <h3 className="planner-set">
+                {g.entities.length === 0 ? "No known link" : `Known to: ${g.entities.map(name).join(", ")}`}
+              </h3>
+              <p className="planner-group-total">
+                {btc(g.sats)} BTC in {g.utxos.length === 1 ? "1 output" : `${g.utxos.length} outputs`}
+              </p>
+              <table className="planner-utxos">
+                <thead>
+                  <tr>
+                    <th>Output</th>
+                    <th>Address</th>
+                    <th>BTC</th>
+                    <th>Confirmed</th>
+                    <th>Links</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {g.utxos.map((u) => (
+                    <Coin key={point(u)} coin={u} name={name} />
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          ))}
+          {plan.suggestions.length > 0 && (
+            <section id="planner-suggestions">
+              <h3>Suggestions</h3>
+              <p>
+                These coins were paid by a transaction spending a coin of someone who knows your identity, but no
+                event records the receipt, so they aren't linked above. Record the event if it's right.
+              </p>
+              <ul>
+                {plan.suggestions.map((s) => (
+                  <li key={`${point(s)}:${s.entity}`}>
+                    <span className="txid">{point(s)}</span> may be from {name(s.entity)} (transaction{" "}
+                    <span className="txid">{s.from_txid}</span>)
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

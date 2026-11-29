@@ -338,3 +338,43 @@ export function satsOf(text: string): number | null {
   const sats = Number(m[1]) * 100_000_000 + Number((m[2] ?? "").padEnd(8, "0"));
   return sats > 0 && sats <= 2_100_000_000_000_000 ? sats : null;
 }
+
+// --- The sell planner (services/doxx; PLAN §5, M4; ADR 0010; T-504, T-505, T-511) ---------------------
+
+export type Point = { txid: string; vout: number };
+export type DoxxReason = "paid_to" | "change_of" | "received_from" | "address_reuse" | "cluster_backward" | "manual";
+export type DoxxLink = {
+  entity: number;
+  confidence: "certain" | "inferred";
+  reason: DoxxReason;
+  txid: string | null;
+  source: Point | null;
+  heuristic: boolean; // rests on the common-input cluster (T-504)
+};
+export type PlannedCoin = Point & {
+  sats: number;
+  script: string;
+  address: string | null;
+  height: number;
+  complete: boolean;
+  links: DoxxLink[];
+};
+/** A doxx set: the identity-knowing entities that can link its coins; empty means no known link (T-505). */
+export type DoxxGroup = { entities: number[]; sats: number; utxos: PlannedCoin[] };
+export type Plan = {
+  as_of: Tip | null;
+  catching_up: boolean;
+  complete: boolean;
+  entities: { id: number; name: string }[];
+  groups: DoxxGroup[];
+  suggestions: (Point & { entity: number; from_txid: string })[];
+  unresolved: (Point & { entity: number; why: string })[];
+  uncached: string[];
+  partial: string[];
+  incomplete: string[]; // script hex
+  unmatched_events: number[];
+  withdrawals_without_txid: number[];
+  not_yet: { field: string; issue: number }[];
+};
+
+export const getSellPlan = (session: string) => call<Plan>(session, "GET", "/api/sell-planner");

@@ -1,0 +1,106 @@
+// M4's sell planner (PLAN §5): import an address with real regtest history, let the chain jobs scan it,
+// and see its coins under "No known link" (never "private", T-505), with basis and holding period named
+// as not available yet (#293). Then record a withdrawal from an exchange whose transaction paid one of
+// them: that coin is linked to the exchange, certainly, and its address's other coins by reuse (T-511).
+// The production build under the real CSP. Synthetic regtest data only: the harness mines to a public
+// test address.
+import { pathToFileURL } from "node:url";
+
+import { expect, test } from "@playwright/test";
+
+import { MINED_TO, startApp, stop, watchCsp } from "./app";
+
+test("the sell planner lists unlinked coins as no known link, and a recorded withdrawal links one certainly", async ({
+  page,
+}) => {
+  const violations = await watchCsp(page);
+  const app = await startApp();
+  try {
+    await page.goto(pathToFileURL(app.launchFile).href);
+    await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
+    await expect(page.locator("#planner-note")).toContainText("Known links only");
+
+    await page.locator("#new-wallet-name").fill("Miner");
+    await page.locator("#new-wallet").click();
+    await expect(page.locator("#import-account option")).toHaveText(["Miner"]);
+    await page.locator("#import-text").fill(MINED_TO);
+    await page.locator("#preview-button").click();
+    await page.locator("#import-button").click();
+    await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+
+    // Refresh until the plan covers the scanned address: then it says nothing is missing for coverage.
+    const groups = page.locator("#sell-planner .planner-group");
+    await expect(async () => {
+      await page.locator("#planner-refresh").click();
+      await expect(page.locator("#planner-as-of")).toHaveText("As of block 101.", { timeout: 2_000 });
+      await expect(page.locator("#planner-incomplete")).toHaveCount(0, { timeout: 2_000 });
+      await expect(groups).toHaveCount(1, { timeout: 2_000 });
+    }).toPass({ timeout: 60_000 });
+
+    // 101 coinbase outputs, none linked to anyone: "No known link", never "private" or "clean" (T-505).
+    const unlinked = groups.filter({ has: page.locator(".planner-set", { hasText: "No known link" }) });
+    await expect(unlinked).toHaveCount(1);
+    await expect(unlinked.locator(".planner-utxos tbody tr")).toHaveCount(101);
+    await expect(unlinked.locator(".planner-group-total")).toHaveText("5050.00000000 BTC in 101 outputs");
+    await expect(page.locator("#sell-planner")).not.toContainText(/private|clean/i);
+    await expect(page.locator("#planner-not-yet")).toContainText("Not available yet: basis and holding period.");
+    await expect(page.locator("#planner-not-yet")).toContainText("#293");
+    // The graph hasn't cached the coinbase transactions, so links through them may be missing (T-511).
+    await expect(page.locator("#planner-uncached")).toContainText("links through them may be missing");
+
+    const outpoint = (await unlinked.locator(".planner-utxos tbody tr .txid").first().textContent())?.trim() ?? "";
+    const [txid] = outpoint.split(":");
+    expect(txid).toMatch(/^[0-9a-f]{64}$/);
+
+    // The UI has no form for custodial accounts yet (#319): an exchange and its account through the API,
+    // with the page's own session (same origin, under the CSP), and a withdrawal from it into the Miner
+    // wallet naming the coin's transaction.
+    const created = await page.evaluate(async (paid: string) => {
+      const headers = {
+        Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}`,
+        "Content-Type": "application/json",
+      };
+      const post = async (path: string, body: object) => {
+        const response = await fetch(path, { method: "POST", headers, body: JSON.stringify(body) });
+        return { status: response.status, body: (await response.json()) as { id?: number } };
+      };
+      const accounts = (await (await fetch("/api/accounts", { headers })).json()) as {
+        tax_accounts: { id: number; name: string }[];
+      };
+      const miner = accounts.tax_accounts.find((t) => t.name === "Miner")?.id;
+      const exchange = await post("/api/entities", { name: "An exchange", kind: "exchange" });
+      const broker = await post("/api/tax-accounts", {
+        name: "Broker",
+        kind: "custodial",
+        entity_id: exchange.body.id,
+        automatic: true,
+      });
+      const withdrawal = await post("/api/events", {
+        kind: "withdrawal",
+        account: broker.body.id,
+        to: miner,
+        at: "2025-01-02T10:00:00Z",
+        sats: 5_000_000_000,
+        txid: paid,
+      });
+      return [exchange.status, broker.status, withdrawal.status];
+    }, txid);
+    expect(created).toEqual([201, 201, 201]);
+
+    // Every coin is at the one address, so the withdrawn coin links the others too, by reuse.
+    await page.locator("#planner-refresh").click();
+    const linked = groups.filter({ has: page.locator(".planner-set", { hasText: "Known to: An exchange" }) });
+    await expect(linked).toHaveCount(1);
+    await expect(groups.filter({ has: page.locator(".planner-set", { hasText: "No known link" }) })).toHaveCount(0);
+    const coin = linked.locator(".planner-utxos tbody tr", { hasText: outpoint });
+    const received = coin.locator(".planner-link", { hasText: "received from them" });
+    await expect(received).toHaveCount(1);
+    await expect(received).toHaveClass(/planner-certain/);
+    await expect(received.locator(".planner-confidence")).toHaveText("Certain");
+    await expect(received).toContainText("An exchange");
+    await expect(page.locator("#planner-unmatched")).toHaveCount(0); // the withdrawal paid the wallet's coin
+    expect(await violations()).toEqual([]);
+  } finally {
+    await stop(app);
+  }
+});
