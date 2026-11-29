@@ -2,12 +2,12 @@
 status: proposed
 date: 2026-11-29
 deciders: repository owner (human), drafted by Claude Code
-architecture_sha256: c0ccf69c4ae2b51cfdf93aa651f8c4df0b4884e13ee15b1840f938e0618d3ba0
+architecture_sha256: 861a20b69e60b55ba6d7f5a8368ef0a2813441ba78a9900854c20010c229956e
 ---
 
 # 0045: The ledger view, the JSON reports and report exports run in a request
 
-_This ADR changes the text of architecture §3, the runtime model, for building reports from the user DB. ADR 0014's hash workflow is unchanged. The architecture text moves to 0.2.10, and its new SHA-256 is recorded above. The same change adds the 0.2.9 version row that ADR 0043's text change never got._
+_This ADR changes the text of architecture §3, the runtime model, for building reports from the user DB, and §6's Temp row for an export while it is written. ADR 0014's hash workflow is unchanged. The architecture text moves to 0.2.10, and its new SHA-256 is recorded above. The same change adds the 0.2.9 version row that ADR 0043's text change never got._
 
 ## Context and Problem Statement
 
@@ -30,7 +30,7 @@ The engine's run is different from that work:
 - It makes no write. (Writing an export's file is one `storage/` write after the run.)
 - Its length depends on the user's own records, not on the chain.
 
-The Form 8949 CSV and the other exports are the same run and the same builders, rendered as CSV (T-702). Architecture §6 gives an export two destinations:
+The Form 8949 CSV and the other exports are the same run and the same builders, rendered as CSV (type-aware, T-702), or as JSON for the audit trail, which PLAN asks for in both forms. Architecture §6 gives an export two destinations:
 - a file under `<data>/exports/`;
 - a browser download: a POST that returns a blob, which the browser writes (R-5).
 
@@ -50,9 +50,9 @@ Option 1.
    - then runs the pure builders.
 
    None of them makes a node or network call, or writes the DB. Prices come from the stored cache, and a report never starts a price refresh (F3 stays on the job worker). The exports covered are every report §6 lists: the Form 8949 CSV, income, the summaries and the audit trail.
-2. **Where an export goes.** An export's text (type-aware CSV, T-702) goes to one of §6's two destinations:
-   - returned as the browser download's blob;
-   - written under `<data>/exports/` by `storage/`, under a name the app chooses. `storage/` never writes over an existing file, and never leaves one partly written under the export's name: it writes in `<data>/tmp`, which is cleared at start, and moves the file in when it is complete (#363).
+2. **Where an export goes.** An export's text goes to one of §6's two destinations. It is type-aware CSV (T-702), or JSON for the audit trail, which T-702's escaping doesn't apply to:
+   - returned as the browser download's blob, after the confirmation that warns about the destination, over a POST with the bearer header (§6, T-108);
+   - written under `<data>/exports/` by `storage/`, under a name the app chooses. `storage/` never writes over an existing file, and never leaves one partly written under the export's name: it writes in `<data>/tmp`, which is cleared at start and at shutdown, and moves the file in when it is complete with a move that refuses an existing name (a hard link, never `rename`, which replaces; #363). An export whose write or move fails leaves nothing under its name. Once shutdown has begun, `storage/` refuses an export's write, so nothing is staged in `<data>/tmp` after it is cleared.
 
    This works offline as well as online.
 3. **Long work** is now named in §3: work whose length grows with the chain or depends on the network. That means scan ranges, activity batches and price refreshes, and it stays on the job worker. ADR 0036's bounded node calls and these report routes are not long work. The job worker's row no longer lists report generation.
@@ -67,7 +67,7 @@ Option 1.
 - **A risk accepted (R-15).**
   - Every report request ties up a request worker for the length of its engine run. That length grows with the number of events and with the number of stale choices (#322).
   - Several requests at once each tie one up, and could hold every request worker, so other synchronous routes would wait.
-  - A run isn't cancelled when the client leaves, and shutdown doesn't wait for one: §3's shutdown joins only the job worker. A run holds no DB connection while the engine runs. An export that reaches its write after the volume is gone is refused by `storage/`'s device checks (T-401).
+  - A run isn't cancelled when the client leaves. At shutdown, uvicorn waits for open requests only for its graceful timeout (5 s); a run still going after that is abandoned, and the coordinator's deadline ends the process. A run holds no DB connection while the engine runs, and its export's write is refused once shutdown has begun. An export that reaches its write after the volume is gone is refused by `storage/`'s device checks (T-401).
   - An export to `<data>/exports/` writes one file there through `storage/`, and the write can fail (a full disk or a dismounted volume). Decision 2 is the requirement that a failure leaves nothing under the export's name (T-108, T-407).
   - The framework (FastAPI) encodes a route's JSON reply on the event loop, after the worker returns. A very large ledger or report reply holds the loop, and so every route, while it is encoded. A later change can render the reply in the worker.
   - It takes the bearer session to do this (T-103). There is a single user on localhost, and the SPA makes the requests.
