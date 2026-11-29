@@ -2,7 +2,7 @@
 status: proposed
 date: 2026-11-28
 deciders: repository owner (human), drafted by Claude Code
-amends: 0008, 0040
+amends: 0008, 0021, 0040
 ---
 
 # 0044: A stored choice of lots the engine can't apply takes FIFO or the standing order, with a warning
@@ -14,19 +14,22 @@ _This ADR adds one exception to the rule that the app uses the user's selection:
 - **What a stored choice is:** the user's choice of lots for a sale, spend, gift given or movement, with when it was made (ADR 0008 decision 3). It is stored with the event (`storage/events.py`) and given to the lot engine as that event's picks (`services/ledger.py`).
 - **What ADR 0008 and ADR 0040 say:** a late choice is warned about, judged against a replay without the late choices, and the app still uses it.
 - **What they don't cover:** a choice the engine *can't* apply. It can be one that:
-  - names a lot the run doesn't make;
+  - names a lot the run hasn't made by that event, or made in another account;
   - names more sats than that lot holds;
   - names lots in an account the run leaves without any (a withdrawal's choice).
 - **How a choice gets there:**
   - **An edit elsewhere,** which changes the lots that exist when the choice's event is reached.
-  - **From the moment it is saved,** because storage doesn't check a choice against what the run holds. When a choice is saved, storage checks only that:
-    - the chosen sats cover the event's sats;
+  - **From the moment it is saved,** because storage doesn't check a choice against the lots the run holds. Besides form and dating rules, storage checks a choice against its event only for these:
+    - only a disposal or a movement chooses lots;
+    - a withdrawal with a stored basis for unrecorded sats chooses none;
+    - the chosen sats cover the event's sats, or a movement's sats less its fee;
     - each lot is named once;
     - the stored event each lot starts from exists.
 
     So a choice that never named a real lot, or that names another account's lot, is accepted when written, and can't be applied from the start. Checking a choice against what its account holds when it is made is #313.
+  - **Outside the app:** a stored choice that is well formed but invalid, including one written to the user DB by something other than the app, is treated the same way. It is listed as stale, not refused as damaged (T-408 refuses only a malformed row).
 - **What happens without a rule:** the engine refuses such a choice (`EngineError`), and every report stops until the user chooses again.
-- **The owner's decision:** the question was raised in PR #315's and #321's hand-offs and on #323. The owner decided on 2026-11-28 to take the standing method for that event, with a warning, rather than block reports (recorded on #323). The owner confirmed it when PR #321 merged.
+- **The owner's decision:** the question was raised in PR #315's and #321's hand-offs and on #323. The owner decided on 2026-11-28 to take the standing method for that event, with a warning, rather than block reports. That is recorded on #323, the one written record. The same day, the owner had PR #321 merged as is, and asked for this ADR.
 
 ## Considered Options
 
@@ -40,8 +43,9 @@ Chosen option: 2, the owner's decision of 2026-11-28.
 - **A stale choice** is one the engine refuses for one of the reasons above. The ledger recognises it by the engine's refusal for that event (`_STALE` in `services/ledger.py`), drops that event's choice, and runs again. This covers both a choice an edit made stale and one that was never valid (until #313).
 - **The method used instead:**
   - **The account's standing order, if it is FIFO.**
-  - **FIFO otherwise,** including an account whose standing order is specific identification: the ledger passes only a FIFO standing order to the engine, and FIFO is the statutory fallback (Treas. Reg. §1.1012-1(j)). Today, every stale choice is therefore figured by FIFO.
-  - **The warning names the method used.**
+  - **FIFO otherwise,** including an account whose standing order is specific identification: the ledger passes only a FIFO standing order to the engine, and FIFO is the statutory fallback (Treas. Reg. §1.1012-1(j)). Today, every stale choice that has lots to take is therefore figured by FIFO.
+  - **A withdrawal's stale choice in an account without lots** has no lots to take. Its sats become a lot for unrecorded sats (ADR 0009). The withdrawal has no stored basis for them (storage refuses a choice on one that has), so the lot's basis is unknown, and it **blocks reports** until the user gives it (T-509).
+  - **Reports and exports must name the method used** in the warning (#323). `GET /api/ledger`'s `stale` lists only the events today.
 - **The late-choice rules don't apply to it.** A dropped choice is gone from both the real run and ADR 0040's replay. So a stale choice is never also warned about as late, and its stale warning is the only one.
 - **Only stored choices are dropped, and each one once.** These still stop the run, with a fixed message that names at most the event (T-403):
   - a refusal that is not of these kinds;
@@ -56,13 +60,13 @@ Chosen option: 2, the owner's decision of 2026-11-28.
 
 ### Consequences
 
-- **Good:** one bad or stale choice doesn't stop every report. The warning says which events need a new choice.
-- **Bad:** until the user chooses again, the figures for a stale event aren't the ones the user identified. A choice that was never valid is saved without complaint and only shows up as stale. The warning is what keeps this visible, so a report without it would be wrong (#323), and #313 would refuse such a choice when it is made.
+- **Good:** a bad or stale choice no longer stops the run. The event is figured without it, though the run's other blocking conditions still apply: a withdrawal's, in an account left without lots, leaves a lot of unknown basis, which blocks until the user gives it. The warning says which events need a new choice.
+- **Bad:** until the user chooses again, the figures for a stale event aren't the ones the user identified. A choice that was never valid is saved without complaint, and one changed outside the app isn't refused as damaged: both only show up as stale. The warning is what keeps this visible, so a report without it would be wrong (#323). #313 would refuse a bad choice when it is made, and the change log for choices (T-408, pending) would show one changed outside the app.
 - **Bad:** stale detection reads the engine's refusal text. A changed message fails safe, because the run then stops, and tests pin the patterns. A typed engine error would be sturdier.
 
 ## References
 
-- ADR 0008 decisions 3 and 4; ADR 0021 §1; ADR 0040; ADR 0043
-- THREAT_MODEL T-508
+- ADR 0008 decisions 3 and 4; ADR 0009; ADR 0021 §1, §2; ADR 0040; ADR 0043
+- THREAT_MODEL T-408, T-508, T-509
 - Treas. Reg. §1.1012-1(j)
 - #313, #322, #323 (the owner's decision), #353; PR #315, PR #321
