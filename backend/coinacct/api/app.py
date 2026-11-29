@@ -39,11 +39,12 @@ Routes:
   how its lots were chosen (FIFO by the account's standing order or by default), whether late, stale
   (with the dropped choice) or set aside by automatic mode, and its txid; and what the engine doesn't
   record yet). Each
-  carries the rule set, the stated positions, every late warning, a stopped late-choice replay, and
-  each stale choice's warning with the method used instead (#323). Every one, blocked or not, carries
-  the envelope (PLAN §8, T-503, T-507): `app_version`, the tax-affecting `settings` (the time zone,
-  and each account's kind, standing order, automatic mode and 1099-DA flag), the `input_hash` and the
-  `unsupported` situations, all from the same ledger run as its figures. A blocked report is a 200
+  carries the stated positions, every late warning, a stopped late-choice replay, and each stale
+  choice's warning with the method used instead (#323). Every one, blocked or not, carries the
+  envelope (PLAN §8, T-503, T-507): `app_version`, the `ruleset`, the tax-affecting `settings` (the
+  time zone, and each account's kind, standing order, automatic mode and 1099-DA flag), the
+  `input_hash` and its `input_hash_format`, and the `unsupported` situations, all from the same ledger
+  run as its figures. A blocked report is a 200
   with `blocked` (as the ledger's `blocking`, plus `reorged` events), the stale warnings and the
   envelope. A year outside the rule sets, or a malformed date, is a 422 with a fixed message;
   the CSV export is still to come (T-702).
@@ -987,7 +988,8 @@ def _event(e: Any) -> dict[str, Any]:
 
 def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
     """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044, T-507), or why it is
-    blocked: either way with the envelope (the app version, settings, input hash and unsupported list)."""
+    blocked: either way with the envelope (the app version, rule set, settings, input hash and its
+    format, and unsupported list)."""
     shown: dict[str, Any] = {
         "stale": [
             {"event": s.event, "method": s.method, "standing_order": s.standing_order, "warning": s.warning}
@@ -996,6 +998,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         "automatic": list(out.automatic),
         # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
         "app_version": out.app_version,
+        "ruleset": out.ruleset,
         "settings": {
             "time_zone": out.settings.time_zone,
             "accounts": [
@@ -1010,6 +1013,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
             ],
         },
         "input_hash": out.input_hash,
+        "input_hash_format": out.input_hash_format,
         "unsupported": list(out.unsupported),
     }
     report = out.report
@@ -1017,7 +1021,6 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         return {"blocked": [_blocking(b) for b in report.blocking], **shown}
     return {
         **_report_body(report),
-        "ruleset": report.ruleset,
         "positions": list(report.positions),
         "late": [_late(late) for late in report.late],
         "replay_stopped": None if report.replay_stopped is None else int(report.replay_stopped),

@@ -30,11 +30,14 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   report is.
 - **The envelope** (PLAN §8; T-503, T-507): every report, blocked or not, carries the app version
   (`domain.version`), the settings that decide its tax treatment (`Settings`: the time zone tax dates
-  are taken in, and each account's kind, standing order, automatic mode and 1099-DA flag), the input
-  hash (`input_hash`) and the situations the app doesn't handle (`UNSUPPORTED`). The settings and the
-  hash come from the same ledger run, so the same snapshot of the user DB, as the report's figures.
+  are taken in, and each account's kind, standing order, automatic mode and 1099-DA flag), the rule
+  set (`tax.rules.RULESET`, one for every supported year, so known before the run), the input hash
+  (`input_hash`) and its format (`input_hash_format`), and the situations the app doesn't handle
+  (`UNSUPPORTED`). The settings and the hash come from the same ledger run, so the same snapshot of the
+  user DB, as the report's figures.
 
-An engine refusal, of the run or of a builder, is the fixed message `ledger.refused` gives (T-403).
+An engine refusal, of the run or of a builder, is the fixed message `ledger.refused` gives (T-403), and
+so is an input the hash can't serialize one way (`input_hash`'s `TypeError`).
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ from typing import Final, Literal
 
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, refused, run_upto, standing_methods
+from coinacct.services.ledger import REFUSED, Ledger, Run, refused, run_upto, standing_methods
 from coinacct.storage.accounts import AccountKind
 from coinacct.storage.accounts import Method as StandingOrder
 from coinacct.storage.events import Choice
@@ -69,7 +72,7 @@ from coinacct.tax.reports import (
     Total,
     YearSummary,
 )
-from coinacct.tax.rules import FIRST_YEAR, LAST_YEAR, y2024
+from coinacct.tax.rules import FIRST_YEAR, LAST_YEAR, RULESET, y2024
 
 # the builders' result types are re-exported for the API, which imports only services (architecture §2)
 __all__ = [
@@ -164,6 +167,10 @@ class Settings:
     accounts: tuple[AccountSettings, ...]
 
 
+# The input hash's format: changed whenever what it covers, or how it is serialized, changes.
+_HASH_FORMAT: Final = 1
+
+
 @dataclass(frozen=True, slots=True)
 class Report[T]:
     """A report, or why it can't be built, with every stale choice's warning, automatic mode's unused
@@ -174,7 +181,9 @@ class Report[T]:
     automatic: tuple[int, ...]
     settings: Settings
     input_hash: str
+    input_hash_format: int = _HASH_FORMAT
     app_version: str = APP_VERSION
+    ruleset: str = RULESET  # every supported year's, so a blocked report carries it too
     unsupported: tuple[str, ...] = UNSUPPORTED
 
 
@@ -189,30 +198,45 @@ def settings(run: Run) -> Settings:
     )
 
 
-# The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 1
-
-
 def _canonical(value: object) -> object:
     """`value` as plain JSON values, each kind of value one way only. A dataclass (an engine event or
     pick, or a setting) is its type's name and every field, so a field added later is covered too;
-    anything else, such as a float, is refused rather than serialized loosely."""
+    anything else, such as a float, is refused rather than serialized loosely.
+
+    Every `Decimal` in the engine's input is a USD amount (sats are ints; no BTC amount is a Decimal),
+    and storage gives each one in exact cents at
+    one exponent: an event's `usd`, `fmv` and `missing_basis` are written as `str(signed_usd(...))`,
+    which quantizes to the cent and maps -0.00 to 0.00 (`storage.events._row`), and a stored row is read
+    back only if writing it again gives the same text (`storage.events._event`, T-408), so "10" or
+    "-0.00" is refused as damage; `Decimal("10.00")` keeps exponent -2. The ledger passes them to the
+    engine unchanged (`ledger.engine_events`), so `str` serializes equal amounts alike. A `Decimal` not
+    in that form, two fractional digits and no negative zero, is refused rather than hashed apart from
+    an equal one (format 1 needs no change: every amount it took before it takes the same way).
+    Bytes (a traced output's script) are lowercase hex."""
     if value is None or isinstance(value, bool | int | str):
         return value
     if isinstance(value, Decimal):
+        if value.as_tuple().exponent != -2 or (value.is_zero() and value.is_signed()):
+            raise TypeError("the input hash takes USD amounts in exact cents, written one way, only")
         return {"decimal": str(value)}
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            raise TypeError("the input hash takes timezone-aware moments only")
-        return {"at": value.astimezone(UTC).isoformat()}
-    if isinstance(value, date):
-        return {"date": value.isoformat()}
+    if isinstance(value, bytes):
+        return {"hex": value.hex()}
+    if isinstance(value, date):  # a datetime is a date too
+        return _day_or_moment(value)
     if isinstance(value, tuple | list):
         return [_canonical(v) for v in value]
     if is_dataclass(value):
         named = {f.name: _canonical(getattr(value, f.name)) for f in fields(value)}
         return {"type": type(value).__name__, "fields": named}
     raise TypeError(f"the input hash can't take a {type(value).__name__}")
+
+
+def _day_or_moment(value: date) -> dict[str, str]:
+    if not isinstance(value, datetime):
+        return {"date": value.isoformat()}
+    if value.tzinfo is None:
+        raise TypeError("the input hash takes timezone-aware moments only")
+    return {"at": value.astimezone(UTC).isoformat()}
 
 
 def input_hash(run: Run) -> str:
@@ -230,20 +254,28 @@ def input_hash(run: Run) -> str:
     (ADR 0041 §5), which the ledger doesn't pass to the engine yet; the time-zone database's version
     (#316); and a disposal's form facts, which come from the account settings above until they can be
     entered. The report's own parameter (its tax year or date), the app version and the rule set are
-    shown beside the hash, not in it. The hash holds no secret and no file path: only the ledger's
-    values, ids and the zone's IANA name.
+    shown beside the hash, not in it; its format (`_HASH_FORMAT`) is in it and shown beside it as
+    `input_hash_format`. A blocked report carries all of these too. The hash holds no file path, only
+    the ledger's values, ids and the zone's IANA name, and reveals no input on its own: it can only
+    confirm a guess at the complete input.
+
+    A value it can't serialize one way raises `TypeError` (see `_canonical`).
     """
+    return hashlib.sha256(_payload(run).encode("ascii")).hexdigest()
+
+
+def _payload(run: Run) -> str:
+    """The canonical JSON text `input_hash` digests."""
     payload = {
         "format": _HASH_FORMAT,
         "settings": _canonical(settings(run)),
-        "methods": sorted(standing_methods(run.tax_accounts).items()),
+        "methods": _canonical(sorted(standing_methods(run.tax_accounts).items())),
         "events": _canonical(run.inputs),
         "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
-        "txids": sorted(run.txids.items()),
-        "reorged": sorted(run.reorged),
+        "txids": _canonical(sorted(run.txids.items())),
+        "reorged": _canonical(sorted(run.reorged)),
     }
-    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    return hashlib.sha256(text.encode("ascii")).hexdigest()
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def sales(run: Run, tax_year: int) -> dict[str, Sale]:
@@ -339,4 +371,8 @@ class Reports:
             built = build(run, blocking)
         except engine.EngineError as e:
             raise refused(e) from None
-        return Report(built, _stale(run), run.automatic, settings(run), input_hash(run))
+        try:
+            digest = input_hash(run)
+        except TypeError:  # an input it can't serialize one way: the same fixed refusal (T-403)
+            raise ImportRefused(REFUSED) from None
+        return Report(built, _stale(run), run.automatic, settings(run), digest)

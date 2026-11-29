@@ -70,6 +70,7 @@ from coinacct.tax.engine import (
 
 # the engine's result types are re-exported for the API, which imports only services (architecture §2)
 __all__ = [
+    "REFUSED",
     "Allocation",
     "GiftGiven",
     "Ledger",
@@ -110,6 +111,8 @@ _STALE: Final = re.compile(
     r"|transfer '(?P<transfer>[1-9][0-9]{0,18})': an account without lots has none to choose)",
     re.ASCII,
 )
+# the fixed refusal when the stored events can't be used and no event can be named (T-403)
+REFUSED: Final = "the lot engine can't use the stored events: check them, or restore from a backup"
 # the event an engine refusal names, as `str(id)` of a stored event (`engine_events`)
 _REFUSED: Final = re.compile(r"(?:event|acquisition|disposal|transfer|gift) '([1-9][0-9]{0,18})'", re.ASCII)
 
@@ -126,9 +129,7 @@ def refused(error: engine.EngineError) -> ImportRefused:
     repeat stored lot ids and kinds (T-403)."""
     match = _REFUSED.match(str(error))
     if match is None:
-        return ImportRefused(
-            "the lot engine can't use the stored events: check them, or restore from a backup"
-        )
+        return ImportRefused(REFUSED)
     return ImportRefused(
         f"the lot engine can't use event {int(match.group(1))} as stored: check it, its accounts and its lots"
     )
