@@ -238,16 +238,17 @@ def _open_root(data_dir: DataDir) -> int:
 
 
 def _ensure_exports(root_fd: int) -> None:
-    """Make `exports/` (0700) if it isn't there, synced into `<data>`; `_open_dir` then checks whatever
-    is there."""
+    """Make `exports/` (0700) if it isn't there, and sync its entry in `<data>` on every write, not
+    only after a `mkdir` here: start-up makes `exports/` without a sync, so the first export after
+    it would otherwise rest on an unsynced entry. `_open_dir` then checks whatever is there."""
     try:
         os.mkdir(EXPORTS, 0o700, dir_fd=root_fd)
     except FileExistsError:
-        return
+        pass
     except OSError as e:
         raise _dir_error(e) from None
     try:
-        os.fsync(root_fd)  # the new entry in <data>: unsynced, a crash could lose it and the export
+        os.fsync(root_fd)  # the entry in <data>: unsynced, a crash could lose it and the export
     except OSError:
         raise ExportError(_UNWRITTEN) from None
 

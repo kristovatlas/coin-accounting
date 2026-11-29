@@ -331,6 +331,40 @@ def test_a_new_exports_directory_that_cant_be_synced_is_a_failed_write(
     assert os.listdir(dd.tmp) == []
 
 
+def test_an_exports_directory_made_at_start_is_synced_into_data_on_the_first_write(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert (dd.root / "exports").is_dir()  # made before the write, as start-up does, with no sync
+    real, synced = os.fsync, []
+
+    def note(fd: int) -> None:
+        synced.append(os.fstat(fd).st_ino)
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", note)
+    write_export(dd, "a.csv", doc("x"))
+    assert synced[0] == dd.inode  # its entry in <data> is synced before the export is reported written
+    write_export(dd, "b.csv", doc("x"))
+    assert synced.count(dd.inode) == 2  # on every write, not only the first
+
+
+def test_an_existing_exports_directory_that_cant_be_synced_into_data_is_a_failed_write(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = os.fsync
+
+    def root_fails(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:
+            raise OSError(5, "I/O error")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", root_fails)
+    with pytest.raises(ExportError, match=r"^the export couldn't be written"):
+        write_export(dd, "a.csv", doc("x"))
+    assert os.listdir(dd.root / "exports") == []
+    assert os.listdir(dd.tmp) == []
+
+
 def test_a_data_directory_that_is_gone_is_reported_as_that_t405(dd: DataDir, tmp_path: Path) -> None:
     dd.root.rename(tmp_path / "moved")  # a dismounted volume looks the same: nothing at the path
     with pytest.raises(ExportError, match="is the volume still mounted"):
@@ -521,6 +555,9 @@ def test_a_failed_directory_sync_after_the_link_removes_the_export(
     real, calls = os.fsync, []
 
     def second_fails(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:  # <data>'s own sync, before the export's: not counted
+            real(fd)
+            return
         calls.append(fd)
         if len(calls) == 2:  # the file's sync passes; the directory's, after the link, fails
             raise OSError(5, "I/O error")
@@ -641,6 +678,9 @@ def test_without_hard_links_a_failed_directory_sync_removes_the_export(
     real, calls = os.fsync, []
 
     def second_fails(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:  # <data>'s own sync, before the export's: not counted
+            real(fd)
+            return
         calls.append(fd)
         if len(calls) == 2:  # the file's sync passes; the directory's, after the rename, fails
             raise OSError(5, "I/O error")
@@ -706,6 +746,9 @@ def test_a_failed_sync_never_removes_a_file_swapped_in_at_the_name(
     exports_dir = dd.root / "exports"
 
     def swap_then_fail(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:  # <data>'s own sync, before the export's: not counted
+            real(fd)
+            return
         calls.append(fd)
         if len(calls) == 2:  # after the link: another file takes the name, then the sync fails
             (exports_dir / "a.csv").unlink()
@@ -730,6 +773,9 @@ def test_a_failed_cleanup_says_a_file_may_be_left(
     real_fsync, real_unlink, calls = os.fsync, os.unlink, []
 
     def second_fails(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:  # <data>'s own sync, before the export's: not counted
+            real_fsync(fd)
+            return
         calls.append(fd)
         if len(calls) == 2:
             raise OSError(5, "I/O error")
@@ -851,6 +897,9 @@ def test_a_file_swapped_in_right_after_the_link_is_never_removed(
         (exports_dir / "a.csv").write_bytes(b"theirs")
 
     def second_fails(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:  # <data>'s own sync, before the export's: not counted
+            real_fsync(fd)
+            return
         calls.append(fd)
         if len(calls) == 2:
             raise OSError(5, "I/O error")
@@ -874,6 +923,9 @@ def test_an_unsynced_removal_says_a_file_may_be_left(
     real, calls = os.fsync, []
 
     def after_first_fails(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:  # <data>'s own sync, before the export's: not counted
+            real(fd)
+            return
         calls.append(fd)
         if len(calls) >= 2:
             raise OSError(5, "I/O error")
@@ -898,6 +950,9 @@ def test_a_name_that_cant_be_checked_is_never_taken_for_absent(
         return real_stat(path, *a, **k)  # type: ignore[arg-type]  # passed through unchanged
 
     def second_fails(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:  # <data>'s own sync, before the export's: not counted
+            real_fsync(fd)
+            return
         calls.append(fd)
         if len(calls) == 2:
             raise OSError(5, "I/O error")
