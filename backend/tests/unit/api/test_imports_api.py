@@ -150,10 +150,15 @@ def test_accounts_are_listed_and_added(world: World) -> None:
         "automatic": True,
     }
     manual = world.post(
-        "/api/tax-accounts", {"name": "Cold", "kind": "self_custody", "automatic": False}
+        "/api/tax-accounts", {"name": "Broker", "kind": "custodial", "entity_id": exchange, "automatic": False}
     ).json()["id"]
     (listed,) = [a for a in world.get("/api/accounts").json()["tax_accounts"] if a["id"] == manual]
     assert listed["automatic"] is False
+    # a self-custody wallet's lots follow the coins it spends (ADR 0041 §2): never chosen by hand
+    before = world.get("/api/accounts").json()["tax_accounts"]
+    refused = world.post("/api/tax-accounts", {"name": "Cold", "kind": "self_custody", "automatic": False})
+    assert (refused.status, refused.json()) == (422, {"error": "invalid request"})
+    assert world.get("/api/accounts").json()["tax_accounts"] == before  # nothing was stored
     assert (
         world.post("/api/tax-accounts", {"name": "X", "kind": "self_custody", "automatic": "no"}).status
         == 422

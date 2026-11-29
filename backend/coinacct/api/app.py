@@ -53,7 +53,7 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from coinacct.api.placeholder import APP_JS, INDEX_HTML
 from coinacct.api.security import MAX_BODY_BYTES, SecurityMiddleware
@@ -104,8 +104,16 @@ class NewTaxAccount(Strict):
     name: str = Field(min_length=1, max_length=200)
     kind: Literal["self_custody", "custodial"]
     entity_id: int | None = None
-    # ADR 0021 §1: whether the standing method selects the account's lots (the default), or the user does
+    # ADR 0021 §1: whether the standing method selects the account's lots (the default), or the user does.
+    # Only a custodial account's lots are chosen by hand: a self-custody wallet's lots follow the coins it
+    # spends (ADR 0041 §2), so a free choice there could store figures the ADR doesn't allow.
     automatic: Annotated[bool, Field(strict=True)] = True
+
+    @model_validator(mode="after")
+    def _self_custody_is_automatic(self) -> NewTaxAccount:
+        if self.kind == "self_custody" and not self.automatic:
+            raise ValueError("a self-custody wallet's lots follow its coins (ADR 0041)")
+        return self
 
 
 class NewClient(Strict):

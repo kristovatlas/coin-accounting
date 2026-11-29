@@ -1,5 +1,6 @@
 // M6's events (PLAN §2, §7): enter a purchase, a gift and a spend by hand, see refusals before
-// anything is sent, and choose a spend's lots in a wallet whose lots are chosen by hand (ADR 0021 §1).
+// anything is sent, and choose a spend's lots in a custodial account whose lots are chosen by hand
+// (ADR 0021 §1). A self-custody wallet offers no picker: its lots follow the coins it spends (ADR 0041 §2).
 // The production build under the real CSP. Synthetic data only.
 import { pathToFileURL } from "node:url";
 
@@ -17,15 +18,61 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     await page.locator("#new-wallet-name").fill("Cold wallet");
-    await page.locator("#new-wallet-manual").check(); // its lots chosen by hand (ADR 0021 §1)
+    await expect(page.locator("#new-wallet-manual")).toHaveCount(0); // a wallet's lots follow its coins
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Cold wallet"]); // created
+    // The UI has no form for custodial accounts yet (#319): make one whose lots are chosen by hand
+    // through the API, with the page's own session (same origin, under the CSP).
+    const created = await page.evaluate(async () => {
+      const post = async (path: string, body: object) => {
+        const response = await fetch(path, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+        return { status: response.status, body: (await response.json()) as { id?: number } };
+      };
+      const exchange = await post("/api/entities", { name: "An exchange", kind: "exchange" });
+      const broker = await post("/api/tax-accounts", {
+        name: "Broker",
+        kind: "custodial",
+        entity_id: exchange.body.id,
+        automatic: false,
+      });
+      const wallet = await post("/api/tax-accounts", { name: "Hand-picked", kind: "self_custody", automatic: false });
+      return [exchange.status, broker.status, wallet.status];
+    });
+    expect(created).toEqual([201, 201, 422]); // and a hand-picked self-custody wallet is refused
     await page.locator("#events-refresh").click();
-    await expect(page.locator("#event-account option")).toHaveText(["Account…", "Cold wallet"]);
+    await expect(page.locator("#event-account option")).toHaveText(["Account…", "Cold wallet", "Broker"]);
 
     const rows = page.locator("#events-list tbody tr");
+
+    // A self-custody wallet's spend offers no lot picker.
     await page.locator("#event-kind").selectOption("buy");
     await page.locator("#event-account").selectOption({ label: "Cold wallet" });
+    await page.locator("#event-at").fill("2025-01-02T09:00");
+    await page.locator("#event-btc").fill("0.001");
+    await page.locator("#event-usd").fill("50.00");
+    await page.locator("#event-add").click();
+    await expect(rows).toHaveCount(1);
+    await page.locator("#event-kind").selectOption("spend");
+    await page.locator("#event-at").fill("2025-03-01T09:00");
+    await page.locator("#event-btc").fill("0.0004");
+    await page.locator("#event-usd").fill("30.00");
+    await page.locator("#event-add").click();
+    await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ hasText: "Spend" }).locator(".choose")).toHaveCount(0);
+    for (const kind of ["Spend", "Buy (exchange)"]) {
+      await rows.filter({ hasText: kind }).locator(".remove").click();
+    }
+    await expect(rows).toHaveCount(0);
+
+    await page.locator("#event-kind").selectOption("buy");
+    await page.locator("#event-account").selectOption({ label: "Broker" });
     await page.locator("#event-at").fill("2025-01-02T10:00");
     await page.locator("#event-btc").fill("0.001");
     await page.locator("#event-usd").fill("50.00");
@@ -65,7 +112,7 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await expect(page.locator("#events-error")).toHaveText("Enter BTC amounts such as 0.015.");
     await expect(rows).toHaveCount(3);
 
-    // The wallet's lots are chosen by hand, so its spend offers the picker.
+    // The account's lots are chosen by hand, so its spend offers the picker.
     const spend = rows.filter({ hasText: "Spend" });
     await spend.locator(".choose").click();
     await expect(page.locator("#choose-lots-save")).toBeDisabled(); // nothing chosen, nothing changed
