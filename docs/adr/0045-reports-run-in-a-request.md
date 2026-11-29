@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-11-29
 deciders: repository owner (human), drafted by Claude Code
 architecture_sha256: 861a20b69e60b55ba6d7f5a8368ef0a2813441ba78a9900854c20010c229956e
