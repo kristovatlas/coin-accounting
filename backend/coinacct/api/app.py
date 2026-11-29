@@ -49,6 +49,17 @@ Routes:
     `complete` when its address's history is scanned to `as_of`.
 
   A busy DB is a 503, and an unusable one a 422 with a fixed message, as for the import routes.
+- Sell planner (bearer; PLAN §5, ADR 0010, T-504, T-505, T-511), through `services.doxx.Planner`, from
+  the user DB and the chain cache only: `GET /api/sell-planner`, the user's unspent outputs grouped by
+  doxx set (the identity-knowing entities that can link them; empty: no known link), each link with
+  its confidence, reason, transaction, source coin and whether it rests on the cluster heuristic; the
+  receipts the graph suggests and no event records; recorded receipts the engine couldn't apply; the
+  transactions the cache doesn't hold (`uncached`) or holds without an input's spent coin
+  (`partial`): links through them may be missing; the owned scripts not scanned through `as_of`
+  (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
+  those naming no transaction; and the fields it doesn't have yet (`not_yet`: basis and holding
+  period, #293).
+  A refusal is a 422 with a fixed message, a busy DB 503.
 
 FastAPI's docs, OpenAPI schema and default validation errors are off: the docs page loads
 third-party assets (T-106), and the default error body echoes the request input.
@@ -73,6 +84,7 @@ from coinacct.api.security import MAX_BODY_BYTES, SecurityMiddleware
 from coinacct.api.session import ClaimError, Sessions
 from coinacct.domain.chain import MAX_SATS
 from coinacct.domain.keys import PrivateKeyError
+from coinacct.services import doxx as doxx_service
 from coinacct.services import events as event_service
 from coinacct.services import imports as import_service
 from coinacct.services import ledger as ledger_service
@@ -193,6 +205,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     events: event_service.Events | None = None,
     ledger: ledger_service.Ledger | None = None,
     prices: price_cache.PriceReader | None = None,
+    planner: doxx_service.Planner | None = None,
 ) -> SecurityMiddleware:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -290,6 +303,8 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
         _ledger_routes(app, ledger, authenticated)
     if prices is not None:
         _price_routes(app, prices, authenticated)
+    if planner is not None:
+        _planner_routes(app, planner, authenticated)
     return SecurityMiddleware(app, port=port)
 
 
@@ -904,3 +919,62 @@ def _tag_routes(app: FastAPI, tagging: Tagging, authenticated: list[Any]) -> Non
                 for c in tagging.changes(body.kind, body.subject)
             ]
         }
+
+
+def _point(o: Any) -> dict[str, Any]:
+    return {"txid": o.txid, "vout": o.vout}
+
+
+def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
+    return {
+        "as_of": _tip(plan.as_of),
+        "catching_up": plan.catching_up,
+        "complete": plan.complete,
+        "entities": [{"id": k, "name": name} for k, name in plan.entities.items()],
+        "groups": [
+            {
+                "entities": list(g.entity_ids),
+                "sats": g.sats,
+                "utxos": [
+                    {
+                        "txid": c.utxo.txid,
+                        "vout": c.utxo.vout,
+                        "sats": c.utxo.sats,
+                        "script": c.utxo.script_hex,
+                        "address": c.utxo.address,
+                        "height": c.utxo.height,
+                        "complete": c.utxo.complete,
+                        "links": [
+                            {
+                                "entity": link.entity_id,
+                                "confidence": link.confidence,
+                                "reason": link.reason,
+                                "txid": link.txid,
+                                "source": None if link.source is None else _point(link.source),
+                                "heuristic": link.heuristic,
+                            }
+                            for link in c.links
+                        ],
+                    }
+                    for c in g.coins
+                ],
+            }
+            for g in plan.groups
+        ],
+        "suggestions": [
+            {**_point(s.outpoint), "entity": s.entity_id, "from_txid": s.txid} for s in plan.suggestions
+        ],
+        "unresolved": [{**_point(u.outpoint), "entity": u.entity_id, "why": u.why} for u in plan.unresolved],
+        "uncached": list(plan.uncached),
+        "partial": list(plan.partial),
+        "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
+        "unmatched_events": list(plan.unmatched),
+        "withdrawals_without_txid": list(plan.withdrawals_without_txid),
+        "not_yet": [{"field": name, "issue": 293} for name in doxx_service.NOT_YET],
+    }
+
+
+def _planner_routes(app: FastAPI, planner: doxx_service.Planner, authenticated: list[Any]) -> None:
+    @app.get("/api/sell-planner", dependencies=authenticated)
+    def sell_planner() -> dict[str, Any]:
+        return _plan_json(planner.plan())
