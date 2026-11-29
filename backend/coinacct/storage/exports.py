@@ -5,12 +5,16 @@ against it: a number column holds an exact `Decimal` or `int`, written as a plai
 negative gain stays `-12.34`; a date column holds a `date`, written as `YYYY-MM-DD`; a text
 column holds a `str`, and one that a spreadsheet could read as a formula is neutralised with a
 leading `'` (the OWASP convention). That is a value whose first character is `= + - @`, a tab or
-a CR, or whose first character after leading whitespace (including zero-width characters) is
-one of `= + - @`, or a compatibility form of one (full-width U+FF1D, small U+FE62 and the like, which
-NFKC maps to them; a form that maps to several characters counts by its first). Every text cell,
-the header's included, is quoted, with `"` doubled (RFC 4180), so a `;` or a tab inside it can't
-start a new cell in a spreadsheet that splits on its locale's list separator (T-702); numbers and
-dates are never quoted, so they are read as numbers and dates everywhere. Newlines inside text are
+a CR, or whose first character after leading whitespace and invisible format characters (Unicode
+category Cf: zero-width, bidi controls, the soft hyphen) is one of `= + - @`, or a compatibility
+form of one (full-width U+FF1D, small U+FE62 and the like, which NFKC maps to them; a form that maps
+to several characters counts by its first). The same check runs on each piece of the text after a
+`;`, a tab, a CR or an LF, with the `'` put after the separator: a spreadsheet that splits on its
+locale's list separator, or on tabs or lines, without honouring quotes in mid-field (a row that
+starts with a number does that) could otherwise start a new cell there (T-702). Every text cell, the
+header's included, is also quoted, with `"` doubled (RFC 4180); numbers and dates are never quoted,
+so they are read as numbers and dates everywhere. `render` returns a `Rendered`, the only thing
+`write_export` takes, so nothing reaches a file without these checks. Newlines inside text are
 kept inside the quotes: a spreadsheet reads them as one cell. Lines end with CRLF (RFC 4180), the
 last one included.
 
@@ -51,12 +55,12 @@ from coinacct.storage.datadir import DataDir, DataDirError, ensure_private_subdi
 EXPORTS: Final = "exports"
 NAME: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\.csv")
 FORMULA_START: Final = frozenset("=+-@\t\r")
-# Leading characters a spreadsheet may skip before it looks for a formula.
-_LEADING: Final = re.compile(
-    r"^[\s\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]*"
-)  # also bidi controls
-# Numbers wider than this are refused: no report needs them, and a Decimal such as 1E+999999
-# would otherwise render as a million digits.
+# Where a spreadsheet that splits on its locale's list separator, on tabs or on lines could start a
+# new cell inside a text value: each piece after one of these is checked like the value's start.
+_SEPARATOR: Final = re.compile(r"([;\t\r\n])")
+_INVISIBLE: Final = frozenset("\u034f")  # format-like, but category Mn, not Cf
+# At most this many digits before the point, and this many after: no report needs more, and a
+# Decimal such as 1E+999999 would otherwise render as a million digits.
 MAX_DIGITS: Final = 40
 
 
@@ -81,12 +85,46 @@ class _Refused(Exception):
     pass
 
 
+_RENDER: Final = object()  # only `render` makes a `Rendered`
+
+
+class Rendered:
+    """An export's text, as `render` made it: the only thing `write_export` writes, so every file
+    under `exports/` went through the type checks and the neutralising (T-702)."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str, token: object) -> None:
+        if token is not _RENDER:
+            raise ExportError("an export's text comes only from render")
+        self.text = text
+
+
+def _skip_leading(text: str) -> str:
+    """`text` without the characters a spreadsheet may skip before it looks for a formula: whitespace,
+    and invisible format characters (Unicode category Cf: zero-width, bidi controls, soft hyphen and
+    the like)."""
+    i = 0
+    while i < len(text) and (
+        text[i].isspace() or unicodedata.category(text[i]) == "Cf" or text[i] in _INVISIBLE
+    ):
+        i += 1
+    return text[i:]
+
+
+def _formula_start(piece: str) -> bool:
+    first = _skip_leading(piece)[:1]
+    return piece[:1] in FORMULA_START or unicodedata.normalize("NFKC", first)[:1] in FORMULA_START
+
+
 def neutralise(text: str) -> str:
-    """`text`, with a leading `'` if a spreadsheet could read it as a formula (T-702)."""
-    first = _LEADING.sub("", text, count=1)[:1]
-    if text[:1] in FORMULA_START or unicodedata.normalize("NFKC", first)[:1] in FORMULA_START:
-        return "'" + text
-    return text
+    """`text`, with a `'` put before its start, and before each piece after a `;`, tab, CR or LF,
+    wherever a spreadsheet could read that piece as a formula (T-702)."""
+    parts = _SEPARATOR.split(text)  # pieces at even indexes, the separators between them at odd
+    for i in range(0, len(parts), 2):
+        if (parts[i] and _formula_start(parts[i])) or (i == 0 and _formula_start(text)):
+            parts[i] = "'" + parts[i]
+    return "".join(parts)
 
 
 def _quoted(text: str) -> str:
@@ -128,7 +166,7 @@ def _cell(kind: Kind, value: object) -> str:
     return value.isoformat()
 
 
-def render(columns: Sequence[Column], rows: Iterable[Sequence[object]]) -> str:
+def render(columns: Sequence[Column], rows: Iterable[Sequence[object]]) -> Rendered:
     """CSV text: a header of the columns' names, then one line per row, each cell checked
     against its column's kind. Rows are numbered from 0 in errors."""
     if not columns:
@@ -156,7 +194,7 @@ def render(columns: Sequence[Column], rows: Iterable[Sequence[object]]) -> str:
             except _Refused as e:
                 raise ExportError(f"row {i}, column {j} ({columns[j].name}): {e}") from None
         lines.append(",".join(cells))
-    return "\r\n".join(lines) + "\r\n"
+    return Rendered("\r\n".join(lines) + "\r\n", _RENDER)
 
 
 def _open_dir(path: Path, device: int) -> int:
@@ -178,36 +216,35 @@ _DIR_REFUSED: Final = (
 )
 
 
-def write_export(data_dir: DataDir, name: str, text: str) -> Path:
-    """Write `text` to `<data>/exports/<name>` atomically, never over an existing file."""
+def write_export(data_dir: DataDir, name: str, export: Rendered) -> Path:
+    """Write `export` (`render`'s output) to `<data>/exports/<name>` atomically, never over an existing
+    file."""
+    if not isinstance(export, Rendered):
+        raise ExportError("an export's text comes only from render")
     if not isinstance(name, str) or not NAME.fullmatch(name) or ".." in name:
         raise ExportError(
             "an export's name must be 5-104 characters of a-z, 0-9, '.', '_' or '-', start with a "
             "letter or digit, end in .csv, and contain no '..'"
         )
-    try:
-        data = text.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ExportError("the export's text must be valid Unicode") from None
+    data = export.text.encode("utf-8")  # render refused lone surrogates
     try:
         ensure_private_subdir(data_dir.root / EXPORTS, data_dir.device)
     except (DataDirError, OSError):
         raise ExportError(_DIR_REFUSED) from None
     tmp_fd = _open_dir(data_dir.tmp, data_dir.device)
     temp = f"export-{secrets.token_hex(8)}.tmp"
+    created = False
     try:
         exports_fd = _open_dir(data_dir.root / EXPORTS, data_dir.device)
         try:
-            _write_and_link(tmp_fd, temp, exports_fd, name, data, data_dir.device)
+            _write_temp(tmp_fd, temp, data, data_dir.device)
+            created = True
+            _place(tmp_fd, temp, exports_fd, name)
         finally:
             os.close(exports_fd)
     finally:
-        try:
-            os.unlink(temp, dir_fd=tmp_fd)
-        except FileNotFoundError:
-            pass  # never created
-        except OSError:
-            pass  # left in <data>/tmp, which start-up and shutdown clear
+        if created:  # never a file this call didn't make
+            _unlink_temp(temp, tmp_fd)
         os.close(tmp_fd)
     return data_dir.root / EXPORTS / name
 
@@ -215,20 +252,45 @@ def write_export(data_dir: DataDir, name: str, text: str) -> Path:
 _NO_HARD_LINKS: Final = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS})
 _EXISTS: Final = "an export with this name already exists; choose another name"
 _UNWRITTEN: Final = "the export couldn't be written (is the data volume full or read-only?)"
+_LEFT: Final = (
+    "the export couldn't be written, and an incomplete or unsynced file may be left under this name"
+    " in the exports folder; delete it before trying again"
+)
 
 
-def _write_and_link(tmp_fd: int, temp: str, exports_fd: int, name: str, data: bytes, device: int) -> None:  # noqa: PLR0913, PLR0917 - two directories, two names, the bytes and the device
+def _write_temp(tmp_fd: int, temp: str, data: bytes, device: int) -> None:
+    """The export's bytes in a new 0600 file in `<data>/tmp`, never through a link, on the verified
+    device, fsynced. The temp name is random: an EEXIST here isn't the export's name."""
     try:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=tmp_fd)
+    except OSError:
+        raise ExportError(_UNWRITTEN) from None
+    try:
         with os.fdopen(fd, "wb") as f:
             if os.fstat(fd).st_dev != device:
                 raise ExportError(_DIR_REFUSED)
             f.write(data)
             f.flush()
             os.fsync(fd)
-    except OSError:  # the temp name is random: an EEXIST here isn't the export's name
+    except OSError:
+        _unlink_temp(temp, tmp_fd)
         raise ExportError(_UNWRITTEN) from None
-    placed = False
+    except ExportError:
+        _unlink_temp(temp, tmp_fd)
+        raise
+
+
+def _unlink_temp(temp: str, tmp_fd: int) -> None:
+    try:
+        os.unlink(temp, dir_fd=tmp_fd)
+    except OSError:
+        pass  # left in <data>/tmp, which start-up and shutdown clear
+
+
+def _place(tmp_fd: int, temp: str, exports_fd: int, name: str) -> None:
+    """Put the complete temp file at `exports/<name>`, never over an existing file. If anything fails
+    once it is there (the directory's sync), it is removed: a failure leaves no export."""
+    placed: tuple[int, int] | None = None
     try:
         try:
             os.link(temp, name, src_dir_fd=tmp_fd, dst_dir_fd=exports_fd, follow_symlinks=False)
@@ -238,32 +300,57 @@ def _write_and_link(tmp_fd: int, temp: str, exports_fd: int, name: str, data: by
             if e.errno not in _NO_HARD_LINKS:
                 raise
             _claim_and_rename(tmp_fd, temp, exports_fd, name)
-        placed = True
+        placed = _identity(name, exports_fd)
         os.fsync(exports_fd)
     except OSError:
-        if placed:  # the export is in place, but its directory entry may not be durable: remove it
-            _remove(name, exports_fd)
+        if placed is not None and not _remove_if(name, exports_fd, placed):
+            raise ExportError(_LEFT) from None
         raise ExportError(_UNWRITTEN) from None
 
 
 def _claim_and_rename(tmp_fd: int, temp: str, exports_fd: int, name: str) -> None:
-    """Without hard links: claim `name` with an empty file of our own, then rename the complete temp
-    file over it. Neither step can replace a file someone else put there."""
+    """Without hard links: claim `name` with an empty file of our own (`O_EXCL`), then rename the
+    complete temp file over it, if the name still holds our claim. A file swapped in by this same user
+    between that check and the rename would be replaced: the directory is the user's own and private
+    (`_open_dir`), so only the user can do that."""
     try:
-        os.close(
-            os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=exports_fd)
-        )
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=exports_fd)
     except FileExistsError:
         raise ExportError(_EXISTS) from None
     try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    claim = (st.st_dev, st.st_ino)
+    if _identity(name, exports_fd) != claim:
+        raise ExportError(_EXISTS)
+    try:
         os.rename(temp, name, src_dir_fd=tmp_fd, dst_dir_fd=exports_fd)
     except OSError:
-        _remove(name, exports_fd)
+        if not _remove_if(name, exports_fd, claim):
+            raise ExportError(_LEFT) from None
         raise
 
 
-def _remove(name: str, exports_fd: int) -> None:
+def _identity(name: str, exports_fd: int) -> tuple[int, int] | None:
+    try:
+        st = os.stat(name, dir_fd=exports_fd, follow_symlinks=False)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _remove_if(name: str, exports_fd: int, identity: tuple[int, int]) -> bool:
+    """Remove `exports/<name>` only if it is still the file this call made. False if this call's file
+    is still there: the caller must say so, since the user may need to delete it."""
+    if _identity(name, exports_fd) != identity:
+        return True  # gone, or someone else's: never removed
     try:
         os.unlink(name, dir_fd=exports_fd)
     except OSError:
-        pass  # nothing more can be done; the caller reports the failure
+        return False
+    try:
+        os.fsync(exports_fd)
+    except OSError:
+        pass  # the removal is done; only its durability is in doubt
+    return True
