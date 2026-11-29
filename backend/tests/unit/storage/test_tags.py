@@ -288,6 +288,15 @@ def test_the_mixing_flag_is_set_cleared_and_logged(conn: sqlite3.Connection) -> 
         tags.set_mixing(conn, "not a txid", True, at=AT)
 
 
+def test_the_mixing_txids_are_read_at_once(conn: sqlite3.Connection) -> None:
+    other = "cd" * 32
+    assert tags.mixing_txids(conn) == frozenset()
+    tags.set_mixing(conn, TXID, True, at=AT)
+    tags.set_mixing(conn, other, True, at=AT)
+    tags.set_mixing(conn, other, False, at=LATER)  # cleared: not mixing
+    assert tags.mixing_txids(conn) == {TXID}
+
+
 @pytest.mark.parametrize("bad_id", [-1, 0])
 def test_a_db_with_an_id_below_1_from_before_m0008_is_refused_at_the_upgrade_t408(
     tmp_path: Path, bad_id: int
