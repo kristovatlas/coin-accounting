@@ -51,6 +51,12 @@ test("a transaction opens in the graph, and its flag and its output's tag are sa
     const output = page.locator(`#graph-nodes [data-node="out:${txid}:${vout}"]`);
     await expect(output).toHaveCount(1);
 
+    // Co-spend suggestions (PLAN §3, T-504): a coinbase spends nothing recorded, so there are none, and
+    // the panel says what a suggestion is, never applying one by itself.
+    await expect(page.locator("#graph-cospend-note")).toContainText("A suggestion, not a fact");
+    await expect(page.locator("#graph-cospend-none")).toContainText("No suggestions");
+    await expect(page.locator("#graph-cospend-list")).toHaveCount(0);
+
     // The mixing flag is saved and logged.
     await page.locator("#graph-mixing").check();
     await page.locator("#graph-mixing-save").click();
