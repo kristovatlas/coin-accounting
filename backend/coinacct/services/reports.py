@@ -4,9 +4,11 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
 - **Form 8949's sale facts.** Until the user can enter a disposal's form facts (no override or broker
   figures yet), each disposal's `Sale` comes from its account: a self-custody wallet's is on-chain, a
   custodial account's an exchange sale, both with ADR 0011's defaults (`Sale.default`), except that a
-  custodial account that doesn't issue a Form 1099-DA (`issues_1099da`, off by default) reports none
-  of its sales (`reported=False`). So no row is in G/J (basis reported) and none carries an override
-  reason or a broker review flag.
+  custodial account that doesn't issue a Form 1099-DA (`issues_1099da`, set when the account is
+  created, off by default) reports none of its sales (`reported=False`). A spend sent straight from an
+  account that issues one is taken as reported too (ADR 0043 then applies ADR 0011's inputs): a stated
+  default, until the user can say per disposal. So no row is in G/J (basis reported) and none carries
+  an override reason or a broker review flag.
 - **Blocking** (PLAN §7; T-506, T-509): the engine's blocking conditions (unknown basis, missing lots,
   a self-transfer until coin tracing is passed in), as `GET /api/ledger` shows them, and the stored
   events built on a transaction a reorg removed while the review queue holds it (`Reorged`). Not yet

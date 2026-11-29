@@ -132,11 +132,16 @@ class NewTaxAccount(Strict):
     # Only a custodial account's lots are chosen by hand: a self-custody wallet's lots follow the coins it
     # spends (ADR 0041 §2), so a free choice there could store figures the ADR doesn't allow.
     automatic: Annotated[bool, Field(strict=True)] = True
+    # PLAN §2, ADR 0011: whether the exchange issues Form 1099-DA, which sets its sales' Form 8949 box.
+    # Only a custodial account (a broker) issues one.
+    issues_1099da: Annotated[bool, Field(strict=True)] = False
 
     @model_validator(mode="after")
     def _self_custody_is_automatic(self) -> NewTaxAccount:
         if self.kind == "self_custody" and not self.automatic:
             raise ValueError("a self-custody wallet's lots follow its coins (ADR 0041)")
+        if self.kind == "self_custody" and self.issues_1099da:
+            raise ValueError("only a custodial account issues a Form 1099-DA")
         return self
 
 
@@ -398,6 +403,7 @@ def _import_routes(app: FastAPI, imports: Imports, authenticated: list[Any]) -> 
                     "entity_id": a.entity_id,
                     "standing_method": a.standing_method,
                     "automatic": a.automatic,
+                    "issues_1099da": a.issues_1099da,
                 }
                 for a in o.tax_accounts
             ],
@@ -412,7 +418,11 @@ def _import_routes(app: FastAPI, imports: Imports, authenticated: list[Any]) -> 
     def add_tax_account(body: NewTaxAccount) -> dict[str, int]:
         return {
             "id": imports.add_tax_account(
-                body.name, body.kind, entity_id=body.entity_id, automatic=body.automatic
+                body.name,
+                body.kind,
+                entity_id=body.entity_id,
+                automatic=body.automatic,
+                issues_1099da=body.issues_1099da,
             )
         }
 

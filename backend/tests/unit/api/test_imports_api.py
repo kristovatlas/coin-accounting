@@ -148,11 +148,31 @@ def test_accounts_are_listed_and_added(world: World) -> None:
         "entity_id": exchange,
         "standing_method": None,
         "automatic": True,
+        "issues_1099da": False,
     }
     broker = {"name": "Broker", "kind": "custodial", "entity_id": exchange, "automatic": False}
     manual = world.post("/api/tax-accounts", broker).json()["id"]
     (listed,) = [a for a in world.get("/api/accounts").json()["tax_accounts"] if a["id"] == manual]
     assert listed["automatic"] is False
+    # whether the exchange issues Form 1099-DA, which sets its sales' Form 8949 box (PLAN §2, ADR 0011, T-510)
+    reporting = {
+        "name": "Reporting broker",
+        "kind": "custodial",
+        "entity_id": exchange,
+        "issues_1099da": True,
+    }
+    reported = world.post("/api/tax-accounts", reporting).json()["id"]
+    (listed,) = [a for a in world.get("/api/accounts").json()["tax_accounts"] if a["id"] == reported]
+    assert (listed["issues_1099da"], listed["automatic"]) == (True, True)
+    before = world.get("/api/accounts").json()["tax_accounts"]
+    for wrong in (
+        {"name": "Cold", "kind": "self_custody", "issues_1099da": True},  # only a broker issues one
+        {"name": "B", "kind": "custodial", "entity_id": exchange, "issues_1099da": "yes"},
+        {"name": "B", "kind": "custodial", "entity_id": exchange, "issues_1099da": 1},
+    ):
+        refused = world.post("/api/tax-accounts", wrong)
+        assert (refused.status, refused.json()) == (422, {"error": "invalid request"}), wrong
+    assert world.get("/api/accounts").json()["tax_accounts"] == before  # nothing was stored
     # a self-custody wallet's lots follow the coins it spends (ADR 0041 §2): never chosen by hand
     before = world.get("/api/accounts").json()["tax_accounts"]
     refused = world.post("/api/tax-accounts", {"name": "Cold", "kind": "self_custody", "automatic": False})
