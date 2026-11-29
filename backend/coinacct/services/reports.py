@@ -28,19 +28,30 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   dropped (ADR 0044); those whose stored choice automatic mode didn't use (ADR 0021 §1); whether FIFO
   was the account's standing order; and each stored event's txid (T-503). It is blocked as every
   report is.
+- **The envelope** (PLAN §8; T-503, T-507): every report, blocked or not, carries the app version
+  (`domain.version`), the settings that decide its tax treatment (`Settings`: the time zone tax dates
+  are taken in, and each account's kind, standing order, automatic mode and 1099-DA flag), the input
+  hash (`input_hash`) and the situations the app doesn't handle (`UNSUPPORTED`). The settings and the
+  hash come from the same ledger run, so the same snapshot of the user DB, as the report's figures.
 
 An engine refusal, of the run or of a builder, is the fixed message `ledger.refused` gives (T-403).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import date, datetime
+from dataclasses import dataclass, fields, is_dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Final, Literal
 
+from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, refused, run_upto, standing_methods
+from coinacct.storage.accounts import AccountKind
+from coinacct.storage.accounts import Method as StandingOrder
 from coinacct.storage.events import Choice
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
@@ -64,7 +75,9 @@ from coinacct.tax.rules import FIRST_YEAR, LAST_YEAR, y2024
 __all__ = [
     "FIRST_YEAR",
     "LAST_YEAR",
+    "UNSUPPORTED",
     "YEAR_REFUSED",
+    "AccountSettings",
     "Acquisition",
     "AuditTrail",
     "Blocked",
@@ -79,12 +92,15 @@ __all__ = [
     "Reports",
     "Row",
     "Sale",
+    "Settings",
     "Stale",
     "Term",
     "Total",
     "Transfer",
     "YearSummary",
+    "input_hash",
     "sales",
+    "settings",
 ]
 
 YEAR_REFUSED: Final = f"a tax year is a whole number from {FIRST_YEAR} to {LAST_YEAR}"
@@ -114,14 +130,120 @@ class Stale:
         return _WARNING.format(used)
 
 
+# The situations the app doesn't handle, shown on every report so none is silently mis-reported (T-507).
+# Each is out of scope for v1 (PLAN §7, "Out of scope for v1"; T-507's examples), or a tax year without
+# a rule set (T-507: "anything outside the supported rules"; `tax/rules`, which the report routes refuse).
+# The cases that block a report instead (PLAN §7's blocking conditions: ADR 0041 §3, ADR 0043) are listed
+# in `blocked` when they apply, so they aren't repeated here.
+UNSUPPORTED: Final[tuple[str, ...]] = (
+    "lost or stolen coins (PLAN §7)",
+    "forks and airdrops (PLAN §7)",
+    "state taxes: only US federal tax is figured (PLAN §7)",
+    "gift-tax basis adjustments under §1015(d) (PLAN §7)",
+    f"tax years outside {FIRST_YEAR} to {LAST_YEAR}, which have no rule set (tax/rules)",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AccountSettings:
+    """An account's settings that decide its tax treatment: its kind and 1099-DA flag pick a disposal's
+    Form 8949 box (`sales`), its standing order and automatic mode which lots leave (ADR 0021 §1)."""
+
+    id: int
+    kind: AccountKind
+    standing_method: StandingOrder | None  # None: no standing order, so the statutory FIFO fallback
+    automatic: bool
+    issues_1099da: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """The stored settings a report's figures depend on, from the ledger run's snapshot (T-507)."""
+
+    time_zone: str  # the IANA zone an event's tax date is taken in (PLAN §7)
+    accounts: tuple[AccountSettings, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class Report[T]:
-    """A report, or why it can't be built, with every stale choice's warning and automatic mode's
-    unused choices (ADR 0021 §1)."""
+    """A report, or why it can't be built, with every stale choice's warning, automatic mode's unused
+    choices (ADR 0021 §1), and the envelope every report carries (PLAN §8, T-503, T-507)."""
 
     report: T | Blocked
     stale: tuple[Stale, ...]
     automatic: tuple[int, ...]
+    settings: Settings
+    input_hash: str
+    app_version: str = APP_VERSION
+    unsupported: tuple[str, ...] = UNSUPPORTED
+
+
+def settings(run: Run) -> Settings:
+    """The run's tax-affecting settings (see `Settings`), accounts in id order."""
+    return Settings(
+        run.time_zone,
+        tuple(
+            AccountSettings(a.id, a.kind, a.standing_method, a.automatic, a.issues_1099da)
+            for a in sorted(run.tax_accounts, key=lambda a: a.id)
+        ),
+    )
+
+
+# The input hash's format: changed whenever what it covers, or how it is serialized, changes.
+_HASH_FORMAT: Final = 1
+
+
+def _canonical(value: object) -> object:
+    """`value` as plain JSON values, each kind of value one way only. A dataclass (an engine event or
+    pick, or a setting) is its type's name and every field, so a field added later is covered too;
+    anything else, such as a float, is refused rather than serialized loosely."""
+    if value is None or isinstance(value, bool | int | str):
+        return value
+    if isinstance(value, Decimal):
+        return {"decimal": str(value)}
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise TypeError("the input hash takes timezone-aware moments only")
+        return {"at": value.astimezone(UTC).isoformat()}
+    if isinstance(value, date):
+        return {"date": value.isoformat()}
+    if isinstance(value, tuple | list):
+        return [_canonical(v) for v in value]
+    if is_dataclass(value):
+        named = {f.name: _canonical(getattr(value, f.name)) for f in fields(value)}
+        return {"type": type(value).__name__, "fields": named}
+    raise TypeError(f"the input hash can't take a {type(value).__name__}")
+
+
+def input_hash(run: Run) -> str:
+    """SHA-256 (hex) of the canonical JSON of what the run's reports were figured from (PLAN §8, T-503):
+
+    - the engine's input as the ledger built it (`Run.inputs`: every event with its tax date, sats,
+      dollar figures, and the picks and time of each choice the engine applied), and the standing
+      methods passed with it (`standing_methods`)
+    - the tax-affecting settings (`settings`: the time zone and each account's)
+    - every stored choice of lots (`Run.chosen`), the ones set aside as stale or by automatic mode too
+    - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`)
+
+    Not covered yet: price rows (no report reads a price yet); the change-log records of lot links,
+    wallet tracking start dates and the whole-wallet FIFO setting, and wallet transactions' chain data
+    (ADR 0041 §5), which the ledger doesn't pass to the engine yet; the time-zone database's version
+    (#316); and a disposal's form facts, which come from the account settings above until they can be
+    entered. The report's own parameter (its tax year or date), the app version and the rule set are
+    shown beside the hash, not in it. The hash holds no secret and no file path: only the ledger's
+    values, ids and the zone's IANA name.
+    """
+    payload = {
+        "format": _HASH_FORMAT,
+        "settings": _canonical(settings(run)),
+        "methods": sorted(standing_methods(run.tax_accounts).items()),
+        "events": _canonical(run.inputs),
+        "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
+        "txids": sorted(run.txids.items()),
+        "reorged": sorted(run.reorged),
+    }
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def sales(run: Run, tax_year: int) -> dict[str, Sale]:
@@ -217,4 +339,4 @@ class Reports:
             built = build(run, blocking)
         except engine.EngineError as e:
             raise refused(e) from None
-        return Report(built, _stale(run), run.automatic)
+        return Report(built, _stale(run), run.automatic, settings(run), input_hash(run))

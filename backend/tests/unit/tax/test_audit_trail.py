@@ -358,6 +358,15 @@ def test_fifo_says_whether_it_was_the_accounts_standing_order_t508() -> None:
     assert [m.event.id for m in w.movements if m.standing_order] == ["d", "g"]  # s2's choice was used
 
 
+def test_a_stale_choice_in_an_account_with_a_fifo_order_takes_that_order_391() -> None:
+    """#391: s1's choice went stale in x, whose standing order is FIFO, so its entry says FIFO was x's
+    order, not the fallback; w's events keep the fallback."""
+    out = built(EVENTS, stale=["s1"], standing={"x": "fifo"})
+    shown = {m.event.id: (m.method, m.stale, m.standing_order) for m in out.movements}
+    assert shown["s1"] == ("fifo", True, True)
+    assert (shown["d"], shown["g"]) == (("fifo", False, False), ("fifo", False, False))
+
+
 def test_each_event_carries_the_txid_the_caller_gives_t503() -> None:
     """#386: the engine's events carry no txid, so the caller passes each stored event's."""
     txids = {"pay": "ab" * 32, "d": "cd" * 32, "s3": "ef" * 32}

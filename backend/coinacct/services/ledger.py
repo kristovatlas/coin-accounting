@@ -5,8 +5,9 @@ run (THREAT_MODEL T-501, T-507, T-508).
   text, so a lot an acquisition makes is named by that id, and a part of it moved on by `<id>@…`, as the
   stored choices of lots name them (`storage.events`).
 - **Tax dates.** An event's tax date is the date of its moment in the user's time zone (PLAN §7), the
-  `time_zone` setting (`storage.settings`), read in the same snapshot as the events. Events go to the
-  engine in the order of their moments, which keeps their tax dates in order too.
+  `time_zone` setting (`storage.settings`), read in the same snapshot as the events; the run keeps its
+  name (`Run.time_zone`) for the report envelope. Events go to the engine in the order of their
+  moments, which keeps their tax dates in order too.
 - **Fees.** A buy's fee was withheld from the sats bought (ADR 0043): its lot holds the sats credited, the
   sats less the fee, at the full cash paid. A movement's fee is the engine's `fee_sats`.
 - **Choices.** An event's stored choice of lots becomes its picks, with when it was made; an event
@@ -206,6 +207,7 @@ class Run:
     reorged: tuple[int, ...] = ()  # events whose txid a reorg removed, still in the review queue
     chosen: Chosen = field(default_factory=dict)  # every stored choice, a stale one's too: the trail's
     txids: Mapping[int, str] = field(default_factory=dict)  # each stored event's txid, where it has one
+    time_zone: str = settings.DEFAULT_TIME_ZONE  # the zone the tax dates were taken in, same snapshot
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -266,6 +268,7 @@ class Ledger:
                 reorged,
                 chosen,
                 txids,
+                zone.key,
             )
 
 

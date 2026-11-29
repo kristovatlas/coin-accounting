@@ -1,13 +1,13 @@
 """Report builders: pure functions from the engine's result to report rows (PLAN §8; ADR 0011, ADR 0040,
-ADR 0043; T-510). They return values; the CSV writing and the input hash are the caller's. The free text
-in them (`Row.override_reason`, `Row.disposal` and `Row.lot`, `Row.review`, `BrokerFee.description`,
+ADR 0043; T-510). They return values; the CSV writing and the report envelope are the caller's. The
+free text in them (`Row.override_reason`, `Row.disposal` and `Row.lot`, `Row.review`, `BrokerFee.description`,
 `IncomeRow.event` and `IncomeRow.source`, `Holding.lot` and `Holding.account`, every `replay_stopped`,
 the ids in every `late`, every `Movement`'s event, records and dropped picks (an opening allocation's
 stated method among them), and whatever the caller passes as `blocking`) is the user's or an import's: the
-CSV writer must escape it against formula injection (T-702). The caller also adds what every report
-embeds besides the rule set and the stated positions (PLAN §8, T-507): the app version, the settings,
-the unsupported situations it doesn't model, and the input hash. A blocking condition of any year blocks
-every year's report (PLAN §7).
+CSV writer must escape it against formula injection (T-702). What every report embeds besides the rule
+set and the stated positions (PLAN §8, T-503, T-507), the app version, the settings, the unsupported
+situations and the input hash, is the envelope `services.reports` adds, on a blocked report too. A
+blocking condition of any year blocks every year's report (PLAN §7).
 
 **Form 8949** (`form_8949`): one row per allocation of a sale or spend in the tax year, the engine's
 lot-by-lot figures. A gift given never has a row, and neither does a fee: the engine makes no
