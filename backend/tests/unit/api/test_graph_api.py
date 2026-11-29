@@ -23,6 +23,7 @@ from coinacct.services.tags import Tagging
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import tags
+from coinacct.storage.accounts import ME
 from coinacct.storage.datadir import DataDir, open_data_dir
 from coinacct.storage.db import open_reader
 from tests.unit.services.test_graph import MINE, TIP, FakeChain, h, tx
@@ -178,12 +179,15 @@ def wallet_of(conn: sqlite3.Connection) -> int:
     return mine.tax_account_id
 
 
-def test_a_transaction_comes_with_its_co_spend_suggestions_t504(world: World, chain: FakeChain) -> None:
+def test_a_transaction_comes_with_its_co_spend_suggestions_t504(
+    world: World, chain: FakeChain, conn: sqlite3.Connection
+) -> None:
     chain.txs[(h(1), h(490))] = cospent(1)
     body = world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()
     assert body["cospend"]["withheld"] is None
     (s,) = body["cospend"]["suggestions"]
-    assert s["script"] == STRANGER and s["address"] == STRANGER_TEXT and len(s["tax_account_ids"]) == 1
+    assert s["script"] == STRANGER and s["address"] == STRANGER_TEXT
+    assert s["candidates"] == [{"entity_id": ME, "tax_account_ids": [wallet_of(conn)]}]
     chain.txs[(h(2), h(490))] = tx(2)  # the user receives here, spends nothing: nothing co-spent
     assert world.post("/api/graph/tx", {"txid": h(2), "blockhash": h(490)}).json()["cospend"] == {
         "withheld": None,
@@ -215,6 +219,7 @@ def test_a_suggestion_is_accepted_through_the_api_and_logged_as_one_t504(
         "txid": h(1),
         "blockhash": h(490),
         "script": STRANGER,
+        "entity_id": ME,
         "tax_account_id": wallet,
         "label": "co-spent",
     }
@@ -238,9 +243,46 @@ def test_an_address_not_suggested_is_refused_by_the_api_t504(
 ) -> None:
     chain.txs[(h(1), h(490))] = cospent(1)
     tags.set_mixing(conn, h(1), True, at="2026-11-29T12:00:00+00:00")  # flagged: nothing is suggested
-    body = {"txid": h(1), "blockhash": h(490), "script": STRANGER, "tax_account_id": wallet_of(conn)}
+    body = {
+        "txid": h(1),
+        "blockhash": h(490),
+        "script": STRANGER,
+        "entity_id": ME,
+        "tax_account_id": wallet_of(conn),
+    }
     reply = tag_world.post("/api/tags/cospend", body)
     assert reply.status == 422 and reply.json() == {
         "error": "that address isn't suggested for this transaction"
     }
     assert [a.script_hex for a in ac.addresses(conn)] == [MINE]
+
+
+def test_a_suggestion_overtaken_by_an_edit_is_refused_by_the_api_with_a_fixed_message_t504(
+    tag_world: TagWorld, chain: FakeChain, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain.txs[(h(1), h(490))] = cospent(1)
+    wallet = wallet_of(conn)
+    real = Graph.tx
+
+    def then_flagged(self: Graph, txid: str, blockhash: str | None) -> Any:
+        view = real(self, txid, blockhash)
+        tags.set_mixing(conn, txid, True, at="2026-11-29T12:00:00+00:00")  # another tab, meanwhile
+        return view
+
+    monkeypatch.setattr(Graph, "tx", then_flagged)
+    body = {"txid": h(1), "blockhash": h(490), "script": STRANGER, "entity_id": ME, "tax_account_id": wallet}
+    reply = tag_world.post("/api/tags/cospend", body)
+    assert reply.status == 422
+    assert reply.json() == {"error": "what that suggestion rested on changed since: reload the transaction"}
+    assert [a.script_hex for a in ac.addresses(conn)] == [MINE]
+
+
+def test_an_unconfirmed_transaction_suggests_nothing_through_the_api_t506(
+    world: World, chain: FakeChain
+) -> None:
+    pending = dataclasses.replace(cospent(1), blockhash=None, confirmations=0, block_time=None)
+    chain.txs[(h(1), None)] = pending
+    assert world.post("/api/graph/tx", {"txid": h(1)}).json()["cospend"] == {
+        "withheld": "unconfirmed",
+        "suggestions": [],
+    }

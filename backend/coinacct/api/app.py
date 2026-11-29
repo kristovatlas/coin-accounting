@@ -473,7 +473,14 @@ def _cospend_json(c: Any) -> dict[str, Any] | None:
     return {
         "withheld": c.withheld,
         "suggestions": [
-            {"script": s.script_hex, "address": s.address, "tax_account_ids": list(s.tax_account_ids)}
+            {
+                "script": s.script_hex,
+                "address": s.address,
+                "candidates": [
+                    {"entity_id": k.entity_id, "tax_account_ids": list(k.tax_account_ids)}
+                    for k in s.candidates
+                ],
+            }
             for s in c.suggestions
         ],
     }
@@ -544,7 +551,8 @@ class AddressTag(Strict):
 
 class CoSpendAccept(TxQuery):
     script: str = Field(pattern=r"^(?:[0-9a-f]{2}){1,10000}$")
-    tax_account_id: RowId
+    entity_id: RowId
+    tax_account_id: RowId | None = None  # the user's own address only
     label: str = Field(default="", max_length=200)
 
 
@@ -863,9 +871,15 @@ def _flag_count(value: object) -> int:
 def _cospend_routes(app: FastAPI, graph: Graph, tagging: Tagging, authenticated: list[Any]) -> None:
     @app.post("/api/tags/cospend", dependencies=authenticated)
     def accept_cospend(body: CoSpendAccept) -> dict[str, Any]:
-        # the transaction is read again, so only a suggestion the server makes now can be accepted
-        view = graph.tx(body.txid, body.blockhash)
-        new = tagging.accept_cospend(view, body.script, tax_account_id=body.tax_account_id, label=body.label)
+        new = tagging.accept_cospend(
+            graph,
+            body.txid,
+            body.blockhash,
+            body.script,
+            entity_id=body.entity_id,
+            tax_account_id=body.tax_account_id,
+            label=body.label,
+        )
         return {"new": new}
 
 

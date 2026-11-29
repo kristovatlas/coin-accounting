@@ -268,12 +268,13 @@ def _cospend(view: TxView, mixing: bool | None) -> CoSpend:
         CoSpendInput(
             i.script_hex,
             i.address,
+            None if i.owner is None else i.owner.entity_id,
             None if i.owner is None else i.owner.tax_account_id,
-            i.owner is not None,
         )
         for i in view.inputs
     ]
-    return suggest_cospend(inputs, [o.sats for o in view.outputs], mixing)
+    confirmed = view.blockhash is not None and view.confirmations >= 1
+    return suggest_cospend(inputs, [o.sats for o in view.outputs], mixing, confirmed=confirmed)
 
 
 def _owners(conn: Connection) -> dict[str, Owner]:

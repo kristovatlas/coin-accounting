@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 
 from coinacct.domain.addresses import AddressError, parse_address
 from coinacct.domain.keys import refuse_private
-from coinacct.services.graph import TxView
+from coinacct.services.graph import Graph
 from coinacct.services.imports import ImportRefused, Imports, db_errors
 from coinacct.storage import tags
 from coinacct.storage.chain_state import recorded_chain
@@ -70,22 +70,47 @@ class Tagging:
             self._imports.request_sync()
         return new
 
-    def accept_cospend(self, view: TxView, script_hex: str, *, tax_account_id: int, label: str) -> bool:
-        """Accept a co-spend suggestion of `view` (`doxx.cospend`, T-504): `script_hex` becomes the
-        user's, in `tax_account_id`, one of the accounts it was co-spent with. The suggestion is the
-        one the server just computed, never one the client names, so a tag logged as an accepted
-        `suggestion` is always one the heuristic made. Returns True, as the address is new."""
+    def accept_cospend(  # noqa: PLR0913 - the transaction, the address and the user's choice
+        self,
+        graph: Graph,
+        txid: str,
+        blockhash: str | None,
+        script_hex: str,
+        *,
+        entity_id: int,
+        tax_account_id: int | None,
+        label: str,
+    ) -> bool:
+        """Accept a co-spend suggestion (`doxx.cospend`, T-504): `script_hex`, spent in `txid` alongside
+        a recorded input of `entity_id`, becomes that owner's; the user's own goes into
+        `tax_account_id`, one of the accounts it was co-spent with, and anyone else's into none.
+
+        The transaction is read again here and the suggestion computed afresh, so only one the
+        heuristic makes now can be accepted, never one a caller names; the write then checks, in its
+        own transaction, that what it rested on still holds (`storage.tags.SuggestionGuard`). So a
+        tag logged as an accepted `suggestion` is always one the heuristic made. Returns True, as the
+        address is new."""
+        view = graph.tx(txid, blockhash)
         suggested = () if view.cospend is None else view.cospend.suggestions
         found = next((s for s in suggested if s.script_hex == script_hex), None)
         if found is None:
             raise ImportRefused("that address isn't suggested for this transaction")
-        if tax_account_id not in found.tax_account_ids:
+        candidate = next((c for c in found.candidates if c.entity_id == entity_id), None)
+        if candidate is None:
+            raise ImportRefused("that owner isn't one this address was co-spent with")
+        if candidate.tax_account_ids and tax_account_id not in candidate.tax_account_ids:
             raise ImportRefused("that account isn't one this address was co-spent with")
-        entity_id = next(
-            i.owner.entity_id
+        if not candidate.tax_account_ids and tax_account_id is not None:
+            raise ImportRefused("only your own address goes into a tax account")
+        anchors = tuple(
+            (i.script_hex, i.owner.entity_id, i.owner.tax_account_id)
             for i in view.inputs
-            if i.owner is not None and i.owner.tax_account_id == tax_account_id
+            if i.script_hex is not None
+            and i.owner is not None
+            and i.owner.entity_id == entity_id
+            and (tax_account_id is None or i.owner.tax_account_id == tax_account_id)
         )
+        guard = tags.SuggestionGuard(view.txid, view.mixing, anchors)
         with db_errors():
             text = None if found.address is None else self._address_text(script_hex, found.address)
             new = tags.tag_address(
@@ -98,6 +123,7 @@ class Tagging:
                 client_ids=(),
                 at=self._now(),
                 origin="suggestion",
+                guard=guard,
             )
         if new:
             self._imports.request_sync()

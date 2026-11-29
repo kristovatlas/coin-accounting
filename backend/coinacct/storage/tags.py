@@ -33,7 +33,18 @@ from coinacct.storage.db import transaction
 
 
 class TagConflict(AccountsError):
-    """A suggestion accepted for an address that is no longer new (a fixed message)."""
+    """A suggestion accepted after what it rested on changed (a fixed message)."""
+
+
+@dataclass(frozen=True, slots=True)
+class SuggestionGuard:
+    """What a co-spend suggestion rested on (`doxx.cospend`, T-504), checked again inside the write's
+    own transaction: the transaction's mixing flag, and the owner and account of each co-spent input
+    that named the chosen owner, all as they were when the suggestion was computed."""
+
+    txid: str
+    mixing: bool | None
+    anchors: tuple[tuple[str, int, int | None], ...]  # (script, entity id, tax account id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,11 +69,16 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
     client_ids: Sequence[int],
     at: str,
     origin: Literal["user", "suggestion"] = "user",
+    guard: SuggestionGuard | None = None,
 ) -> bool:
     """Set whose `script_hex` is. Returns True if the address was new to the user DB. A change that
     changes nothing is not logged. `origin` "suggestion" is an accepted co-spend suggestion
-    (`doxx.cospend`, T-504): it only ever adds an address new to the user DB, so an address tagged
-    in the meantime is refused, never overwritten by a suggestion made before."""
+    (`doxx.cospend`, T-504), with the `guard` it rested on: it only ever adds an address new to the
+    user DB, and only while the guard still holds, so a suggestion made before an edit (an address
+    tagged since, the transaction flagged as mixing, a co-spent input retagged) is refused, never
+    applied over it."""
+    if origin == "suggestion" and guard is None:
+        raise ValueError("an accepted suggestion needs what it rested on")
     refuse_private(label)  # a backstop: no private key reaches the DB, whoever calls (T-703)
     if text is not None:
         refuse_private(text)
@@ -70,8 +86,12 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
     try:
         with transaction(conn):
             before = address_state(conn, script_hex)
-            if origin == "suggestion" and before is not None:
-                raise TagConflict("that address was tagged since it was suggested: reload the transaction")
+            if origin == "suggestion" and guard is not None:
+                if before is not None:
+                    raise TagConflict(
+                        "that address was tagged since it was suggested: reload the transaction"
+                    )
+                _check(conn, guard)
             after: dict[str, Any] = {
                 "entity_id": entity_id,
                 "tax_account_id": tax_account_id,
@@ -114,6 +134,16 @@ def tag_address(  # noqa: PLR0913 - the address, its owner and account, label, c
             " account, anyone else's none; a descriptor's address changes owner only with its descriptor)"
         ) from None
     return before is None
+
+
+def _check(conn: sqlite3.Connection, guard: SuggestionGuard) -> None:
+    """Refuse unless the guard still holds, read inside the caller's transaction."""
+    if mixing(conn, guard.txid) != guard.mixing:
+        raise TagConflict("what that suggestion rested on changed since: reload the transaction")
+    for script, entity, account in guard.anchors:
+        now = address_state(conn, script)
+        if now is None or (now["entity_id"], now["tax_account_id"]) != (entity, account):
+            raise TagConflict("what that suggestion rested on changed since: reload the transaction")
 
 
 def set_mixing(conn: sqlite3.Connection, txid: str, mixing: bool, *, at: str) -> None:
