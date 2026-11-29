@@ -300,10 +300,41 @@ def test_an_export_is_written_privately_under_exports(dd: DataDir) -> None:
     assert os.listdir(dd.tmp) == []
 
 
-def test_the_exports_directory_is_created_if_missing(dd: DataDir) -> None:
+def test_the_exports_directory_is_created_if_missing(dd: DataDir, monkeypatch: pytest.MonkeyPatch) -> None:
     (dd.root / "exports").rmdir()
+    real, synced = os.fsync, []
+
+    def note(fd: int) -> None:
+        synced.append(os.fstat(fd).st_ino)
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", note)
     write_export(dd, "a.csv", doc("x"))
     assert (dd.root / "exports").stat().st_mode & 0o777 == 0o700
+    assert synced[0] == dd.inode  # the new entry in <data> is synced first
+
+
+def test_a_new_exports_directory_that_cant_be_synced_is_a_failed_write(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (dd.root / "exports").rmdir()
+    real = os.fsync
+
+    def root_fails(fd: int) -> None:
+        if os.fstat(fd).st_ino == dd.inode:
+            raise OSError(5, "I/O error")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", root_fails)
+    with pytest.raises(ExportError, match=r"^the export couldn't be written"):
+        write_export(dd, "a.csv", doc("x"))
+    assert os.listdir(dd.tmp) == []
+
+
+def test_a_data_directory_that_is_gone_is_reported_as_that_t405(dd: DataDir, tmp_path: Path) -> None:
+    dd.root.rename(tmp_path / "moved")  # a dismounted volume looks the same: nothing at the path
+    with pytest.raises(ExportError, match="is the volume still mounted"):
+        write_export(dd, "a.csv", doc("x"))
 
 
 @pytest.mark.parametrize(
@@ -469,10 +500,13 @@ def test_only_renders_output_is_written_t702(dd: DataDir, text: object) -> None:
     assert os.listdir(dd.root / "exports") == []
 
 
-def test_a_rendered_exports_text_cant_be_changed_t702() -> None:
+@pytest.mark.parametrize("attr", ["text", "_text", "other"])
+def test_a_rendered_exports_text_cant_be_changed_t702(attr: str) -> None:
     export = render([Column("t", Kind.TEXT)], [["x"]])
     with pytest.raises(AttributeError):
-        export.text = '"=1+1"\r\n'  # type: ignore[misc]  # the point of the test
+        setattr(export, attr, '"=1+1"\r\n')
+    with pytest.raises(AttributeError):
+        delattr(export, attr)
     assert export.text == '"t"\r\n"x"\r\n'
 
 
@@ -891,3 +925,6 @@ def test_without_hard_links_a_claim_whose_name_cant_be_checked_says_a_file_may_b
     monkeypatch.setattr(os, "rename", lambda *a, **k: pytest.fail("renamed over an unchecked claim"))
     with pytest.raises(ExportError, match="may be left under this name"):
         write_export(dd, "a.csv", doc("x"))
+    monkeypatch.setattr(os, "stat", real_stat)
+    assert os.listdir(dd.tmp) == []
+    assert (dd.root / "exports" / "a.csv").read_bytes() == b""  # the claim is what is left

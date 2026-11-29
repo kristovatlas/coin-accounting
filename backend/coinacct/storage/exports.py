@@ -14,7 +14,7 @@ locale's list separator, or on tabs or lines, without honouring quotes in mid-fi
 starts with a number does that) could otherwise start a new cell there, even one written `""=`, which
 reads as an empty quoted part and then a formula (T-702). Every text cell, the
 header's included, is also quoted, with `"` doubled (RFC 4180); numbers and dates are never quoted,
-so they are read as numbers and dates everywhere. `render` returns a `Rendered`, whose text is read-only and
+so they are read as numbers and dates everywhere. `render` returns a `Rendered`, which can't be changed and is
 the only thing `write_export` takes, so nothing reaches a file without these checks. Newlines inside text are
 kept inside the quotes: a spreadsheet reads them as one cell. Lines end with CRLF (RFC 4180), the
 last one included.
@@ -28,12 +28,14 @@ The file is written in `<data>/tmp` (0600, never through a link, on the verified
 fsynced, then hard-linked into `exports/`. A link never replaces an existing name, so an export
 is never overwritten: the caller picks a new name. A crash leaves at most a temp file, which
 start-up clears; any other failure removes what it made, the linked export included, and only that
-(the export is known by the temp file's identity); if that can't be done, the error says a file may
-be left under the name. On a
-filesystem without hard links (FAT, exFAT), the name is first claimed with an empty file
-(`O_EXCL`), and the complete temp file is renamed over it: an export is still never overwritten or
-seen part-written, but a crash between the two steps can leave an empty file under its
-name, and a file this same user swaps in at the name just before the rename is replaced (#365).
+(the export is known by the temp file's identity, from the descriptor that wrote it); if that can't
+be done, the error says a file may be left under the name. A file this same user swaps in at the name
+between that check and the unlink would be removed: the directory is private to the user (#365). On
+a filesystem without hard links (FAT, exFAT), the name is first claimed with an empty file
+(`O_EXCL`), and the complete temp file is renamed over it: an export is never overwritten or seen
+part-written, but the name holds an empty file until the rename, a crash between the two steps can
+leave it there, and a file this same user swaps in at the name just before the rename is replaced
+(#365).
 Storage never reads the clock, so the caller names the file.
 
 Errors are `ExportError`, with fixed messages: they name a row's index and a column, never a
@@ -102,11 +104,18 @@ class Rendered:
     under `exports/` went through the type checks and the neutralising (T-702)."""
 
     __slots__ = ("_text",)
+    _text: str
 
     def __init__(self, text: str, token: object) -> None:
         if token is not _RENDER:
             raise ExportError("an export's text comes only from render")
-        self._text = text
+        object.__setattr__(self, "_text", text)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("a rendered export can't be changed")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("a rendered export can't be changed")
 
     @property
     def text(self) -> str:  # read-only: no edit after render skips the checks
@@ -216,7 +225,7 @@ def _open_root(data_dir: DataDir) -> int:
     try:
         fd = os.open(data_dir.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as e:
-        raise _dir_error(e) from None
+        raise ExportError(_ROOT_REFUSED if e.errno in _NOT_A_DIR else _UNWRITTEN) from None
     try:
         st = os.fstat(fd)
     except OSError:
@@ -229,13 +238,18 @@ def _open_root(data_dir: DataDir) -> int:
 
 
 def _ensure_exports(root_fd: int) -> None:
-    """Make `exports/` (0700) if it isn't there; `_open_dir` then checks whatever is."""
+    """Make `exports/` (0700) if it isn't there, synced into `<data>`; `_open_dir` then checks whatever
+    is there."""
     try:
         os.mkdir(EXPORTS, 0o700, dir_fd=root_fd)
     except FileExistsError:
-        pass
+        return
     except OSError as e:
         raise _dir_error(e) from None
+    try:
+        os.fsync(root_fd)  # the new entry in <data>: unsynced, a crash could lose it and the export
+    except OSError:
+        raise ExportError(_UNWRITTEN) from None
 
 
 def _open_dir(name: str, root_fd: int, device: int) -> int:
@@ -256,7 +270,10 @@ def _open_dir(name: str, root_fd: int, device: int) -> int:
     return fd
 
 
-_ROOT_REFUSED: Final = "the data directory isn't the one checked at start; restart the app (T-405)"
+_ROOT_REFUSED: Final = (
+    "the data directory isn't the one checked at start (is the volume still mounted?); "
+    "restart the app (T-405)"
+)
 _DIR_REFUSED: Final = (
     "the exports and tmp directories must be your own private directories on the data volume, "
     "not links or mounts (T-401)"
@@ -289,9 +306,9 @@ def write_export(data_dir: DataDir, name: str, export: Rendered) -> Path:
         try:
             exports_fd = _open_dir(EXPORTS, root_fd, data_dir.device)
             try:
-                _write_temp(tmp_fd, temp, data, data_dir.device)
+                made = _write_temp(tmp_fd, temp, data, data_dir.device)
                 created = True
-                _place(tmp_fd, temp, exports_fd, name)
+                _place(tmp_fd, temp, exports_fd, name, made)
             finally:
                 os.close(exports_fd)
         finally:
@@ -312,16 +329,18 @@ _LEFT: Final = (
 )
 
 
-def _write_temp(tmp_fd: int, temp: str, data: bytes, device: int) -> None:
+def _write_temp(tmp_fd: int, temp: str, data: bytes, device: int) -> tuple[int, int]:
     """The export's bytes in a new 0600 file in `<data>/tmp`, never through a link, on the verified
-    device, fsynced. The temp name is random: an EEXIST here isn't the export's name."""
+    device, fsynced; its identity, from the descriptor that wrote it. The temp name is random: an
+    EEXIST here isn't the export's name."""
     try:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=tmp_fd)
     except OSError:
         raise ExportError(_UNWRITTEN) from None
     try:
         with os.fdopen(fd, "wb") as f:
-            if os.fstat(fd).st_dev != device:
+            st = os.fstat(fd)
+            if st.st_dev != device:
                 raise ExportError(_DIR_REFUSED)
             f.write(data)
             f.flush()
@@ -332,6 +351,7 @@ def _write_temp(tmp_fd: int, temp: str, data: bytes, device: int) -> None:
     except ExportError:
         _unlink_temp(temp, tmp_fd)
         raise
+    return (st.st_dev, st.st_ino)
 
 
 def _unlink_temp(temp: str, tmp_fd: int) -> None:
@@ -341,15 +361,10 @@ def _unlink_temp(temp: str, tmp_fd: int) -> None:
         pass  # left in <data>/tmp, which start-up and shutdown clear
 
 
-def _place(tmp_fd: int, temp: str, exports_fd: int, name: str) -> None:
+def _place(tmp_fd: int, temp: str, exports_fd: int, name: str, made: tuple[int, int]) -> None:
     """Put the complete temp file at `exports/<name>`, never over an existing file. If anything fails
-    once it is there (the directory's sync), it is removed: a failure leaves no export."""
-    try:
-        made = _identity(temp, tmp_fd)  # the file this call made: a link or rename keeps its inode
-    except OSError:
-        made = None
-    if made is None:
-        raise ExportError(_UNWRITTEN)
+    once it is there (the directory's sync), it is removed, if it is still this call's file (`made`: a
+    link or a rename keeps the inode): a failure leaves no export, or says one may be left."""
     placed: tuple[int, int] | None = None
     try:
         try:
