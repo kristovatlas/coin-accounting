@@ -461,6 +461,7 @@ def test_a_damaged_stored_choice_is_refused_with_its_remedy_t408(
 WALLET_SCRIPT = "0014" + "11" * 20
 OTHER_SCRIPT = "0014" + "22" * 20  # another of the user's wallets
 STRANGER = "0014" + "33" * 20  # nobody the user records
+OP_RETURN = "6a04" + "44" * 4  # a zero-value data output
 BOUGHT = datetime(2024, 1, 2, 12, tzinfo=UTC)
 SPENT = datetime(2025, 3, 1, 12, tzinfo=UTC)
 
@@ -696,7 +697,7 @@ def test_two_cached_spends_of_one_coin_stop_the_run_t207(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
     """Vins come from the chain, and a coin is spent once: two cached transactions spending the same
-    outpoint (data a reorg left behind) stop the run, as do two events naming one transaction."""
+    outpoint (data a reorg left behind) stop the run."""
     _, ledger = db
     chain.bought()
     chain.spend()
@@ -705,21 +706,30 @@ def test_two_cached_spends_of_one_coin_stop_the_run_t207(
         ledger.run()
 
 
-def test_two_spends_naming_one_transaction_stop_the_run_naming_them(
-    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+@pytest.mark.parametrize("account", ["same", "another"])
+def test_two_spends_naming_one_transaction_block_and_leave_their_wallets_out_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, account: str
 ) -> None:
+    """More than one leaving event for a transaction, from one account or several, blocks (ADR 0041 §3)
+    and leaves their accounts out of coin tracing: the ledger still answers, by FIFO, provisionally.
+    (Until #371's review this stopped the run, naming the events.)"""
     conn, ledger = db
     chain.bought()
     first = chain.spend()
-    second = ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 600, D("30.00"), txid=h(2)), at=AT)
-    with pytest.raises(ImportRefused) as refusal:
-        ledger.run()
-    assert str(refusal.value) == f"events {first} and {second} name one transaction: correct one of them"
+    second_account = chain.wallet if account == "same" else chain.other
+    second = ev.add_event(conn, ev.Event("spend", second_account, SPENT, 1, D("1.00"), txid=h(2)), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(first, "shared_transaction"), Unchecked(second, "shared_transaction"))
+    assert wallet_txs(run) == []
+    assert (str(first), 600) in [(r.disposal, r.sats) for r in run.result.allocations]
 
 
 def test_a_deposits_fee_must_be_its_transactions_adr0043(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
+    """A deposit whose fee isn't its transaction's can't be traced: it blocks (`fee_mismatch`), and its
+    wallet is figured by FIFO, provisionally (until #371's review this stopped the run, naming it).
+    With the fee corrected, it is traced."""
     conn, ledger = db
     exchange = ac.add_entity(conn, "Some exchange", "exchange")
     x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
@@ -737,9 +747,11 @@ def test_a_deposits_fee_must_be_its_transactions_adr0043(
     deposit = ev.add_event(
         conn, ev.Event("deposit", chain.wallet, SPENT, 609, to=x, fee_sats=9, txid=h(2)), at=AT
     )
-    with pytest.raises(ImportRefused) as refusal:
-        ledger.run()
-    assert str(refusal.value) == f"event {deposit}'s fee isn't its transaction's: correct its fee (ADR 0043)"
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(deposit, "fee_mismatch"),)
+    assert wallet_txs(run) == []
+    (moved,) = run.result.moves  # by FIFO, provisionally
+    assert (moved.transfer, moved.to, moved.sats) == (str(deposit), str(x), 600)
     conn.execute("UPDATE event SET sats = 610, fee_sats = 10 WHERE id = ?", (deposit,))
     run = ledger.run()
     (moved,) = run.result.moves
@@ -749,6 +761,159 @@ def test_a_deposits_fee_must_be_its_transactions_adr0043(
         (str(x), "custodial", str(deposit)),  # the exchange's deposit address
         (str(chain.wallet), "self_custody", None),
     ]
+
+
+def test_a_zero_value_output_pays_no_event_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """An OP_RETURN output, say, carries no sats: it pays no event and is nobody's, so the spend is
+    traced as without it (`tracing.check_outputs`)."""
+    _, ledger = db
+    buy = chain.bought()
+    chain.tx(
+        h(2),
+        150,
+        SPENT,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash")),),
+        (
+            TxOut(600, STRANGER, "witness_v0_keyhash"),
+            TxOut(0, OP_RETURN, "nulldata"),
+            TxOut(390, WALLET_SCRIPT, "witness_v0_keyhash"),
+        ),
+    )
+    spend = ev.add_event(
+        chain.conn, ev.Event("spend", chain.wallet, SPENT, 600, D("30.00"), txid=h(2)), at=AT
+    )
+    run = ledger.run()
+    (wtx,) = wallet_txs(run)
+    assert [(o.vout, o.value, o.account, o.event) for o in wtx.outputs] == [
+        (0, 600, None, str(spend)),
+        (1, 0, None, None),
+        (2, 390, str(chain.wallet), None),
+    ]
+    assert (run.blocking, run.unchecked) == ((), ())
+    (row,) = run.result.allocations
+    assert (row.disposal, row.lot, row.sats) == (str(spend), str(buy), 600)
+
+
+def test_a_zero_value_output_to_the_destination_pays_no_self_transfer_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A zero-value output to the destination wallet's script is that wallet's, but carries nothing, so
+    it pays no event: the self-transfer is paid by its other output alone."""
+    conn, ledger = db
+    chain.bought()
+    chain.tx(
+        h(2),
+        150,
+        SPENT,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash")),),
+        (
+            TxOut(600, OTHER_SCRIPT, "witness_v0_keyhash"),
+            TxOut(0, OTHER_SCRIPT, "witness_v0_keyhash"),
+            TxOut(390, WALLET_SCRIPT, "witness_v0_keyhash"),
+        ),
+    )
+    move = ev.add_event(
+        conn,
+        ev.Event("self_transfer", chain.wallet, SPENT, 610, to=chain.other, fee_sats=10, txid=h(2)),
+        at=AT,
+    )
+    run = ledger.run()
+    (wtx,) = wallet_txs(run)
+    assert [(o.vout, o.value, o.account, o.event) for o in wtx.outputs] == [
+        (0, 600, str(chain.other), str(move)),
+        (1, 0, str(chain.other), None),
+        (2, 390, str(chain.wallet), None),
+    ]
+    assert (run.blocking, run.unchecked) == ((), ())
+
+
+def test_a_link_to_a_zero_value_output_is_left_out_and_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A zero-value output carries no lots, so a link to one fails the ledger's check (`bad_link`)
+    instead of reaching the engine, which refuses a coin of no value."""
+    conn, ledger = db
+    chain.tx(
+        h(1),
+        100,
+        BOUGHT,
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(0, WALLET_SCRIPT, "witness_v0_keyhash"), TxOut(4_900, STRANGER, "witness_v0_keyhash")),
+    )
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, BOUGHT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(1), 0, 1_000), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(buy, "bad_link"),)
+    (bought,) = [e for e in run.inputs if isinstance(e, Acquisition)]
+    assert bought.coins == ()
+
+
+def test_a_link_to_a_traced_spends_output_is_left_out_and_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A traced spend's outputs hold that spend's lots (ADR 0041 §2.6): an arrival linked to one (here,
+    the spend's change) would lose its lot from the coin without a block, so its links are left out and
+    it blocks (`bad_link`)."""
+    conn, ledger = db
+    chain.bought()
+    chain.spend()
+    late = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 390, D("5.00")), at=AT)
+    tr.add_link(conn, late, tr.Link(h(2), 1, 390), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(late, "bad_link"),)
+    bought = {e.id: e for e in run.inputs if isinstance(e, Acquisition)}
+    assert bought[str(late)].coins == ()
+
+
+def _two_identical_outputs(chain: Chain) -> None:
+    chain.tx(
+        h(1),
+        100,
+        BOUGHT,
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (
+            TxOut(500, WALLET_SCRIPT, "witness_v0_keyhash"),
+            TxOut(500, WALLET_SCRIPT, "witness_v0_keyhash"),
+            TxOut(3_900, STRANGER, "witness_v0_keyhash"),
+        ),
+    )
+
+
+def test_a_withdrawal_linked_to_two_identical_outputs_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Two outputs with the same value and script can't be told apart by the canonical order, and a
+    withdrawal's lots on them may differ (ADR 0041 §3): its links are left out and it blocks."""
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    for days, usd in ((2, "5.00"), (1, "50.00")):  # two lots of different basis: which output gets which?
+        ev.add_event(conn, ev.Event("buy", x, BOUGHT - timedelta(days=days), 500, D(usd)), at=AT)
+    _two_identical_outputs(chain)
+    out = ev.add_event(conn, ev.Event("withdrawal", x, BOUGHT, 1_000, to=chain.wallet), at=AT)
+    tr.add_link(conn, out, tr.Link(h(1), 0, 500), at=AT)
+    tr.add_link(conn, out, tr.Link(h(1), 1, 500), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(out, "identical_outputs"),)
+    (moved,) = [e for e in run.inputs if isinstance(e, Transfer)]
+    assert moved.coins == ()
+
+
+def test_an_acquisition_linked_to_two_identical_outputs_doesnt_block_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """An acquisition is one lot, so two identical outputs get the same lot either way (ADR 0041 §3)."""
+    conn, ledger = db
+    _two_identical_outputs(chain)
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, BOUGHT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(1), 0, 500), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(1), 1, 500), at=AT)
+    run = ledger.run()
+    assert run.unchecked == ()
+    (bought,) = [e for e in run.inputs if isinstance(e, Acquisition)]
+    assert bought.coins == (Coin(f"{h(1)}:0", 500, 500), Coin(f"{h(1)}:1", 500, 500))
 
 
 def test_an_arrivals_links_go_in_the_canonical_order_adr0041(

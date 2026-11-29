@@ -13,12 +13,13 @@ import pytest
 
 from coinacct.api.app import _usd, create_app
 from coinacct.api.session import Sessions
+from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
 from coinacct.services.ledger import Ledger
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
-from coinacct.storage import tracing
-from coinacct.storage.chain_state import record_chain
+from coinacct.storage import chain_cache, tracing
+from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import DbBusy, open_db, open_reader
 from coinacct.tax import engine
@@ -246,6 +247,33 @@ def test_a_self_transfer_blocks_as_untraced_naming_only_the_event_adr0041(world:
         {"kind": "untraced", "event": move, "reason": "no_transaction"},
     ]
     assert "coin-traced" not in reply.body.decode()  # nothing of the engine's detail text
+
+
+def test_two_spends_naming_one_transaction_block_naming_each_event_adr0041(world: World) -> None:
+    """Two leaving events naming one cached transaction block, each named with the ledger's fixed reason
+    (`shared_transaction`, ADR 0041 §3), and the ledger still answers, by FIFO, provisionally."""
+    script = "0014" + "11" * 20  # synthetic
+    ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
+    tip = Tip(f"{200:064x}", 200)
+    set_tip(world.db, tip)
+    tx = Tx(
+        f"{2:064x}",
+        f"{150:064x}",
+        51,
+        int(datetime(2025, 3, 1, 12, tzinfo=UTC).timestamp()),
+        (TxIn(Outpoint(f"{1:064x}", 0), 0xFFFFFFFD, TxOut(1_000, script, "witness_v0_keyhash")),),
+        (TxOut(990, "0014" + "33" * 20, "witness_v0_keyhash"),),
+    )
+    chain_cache.put_tx(world.db, tx, 150, tip)
+    world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    first = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 500, usd="30.00", txid=tx.txid)
+    second = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 490, usd="30.00", txid=tx.txid)
+    reply = world.ledger()
+    assert reply.status == 200
+    assert reply.json()["blocking"] == [
+        {"kind": "untraced", "event": first, "reason": "shared_transaction"},
+        {"kind": "untraced", "event": second, "reason": "shared_transaction"},
+    ]
 
 
 def test_a_gift_without_its_donors_basis_blocks_a_report(world: World) -> None:

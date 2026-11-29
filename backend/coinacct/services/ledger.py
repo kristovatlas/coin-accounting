@@ -33,21 +33,27 @@ run (THREAT_MODEL T-501, T-507, T-508).
     the account that owns its script, and every output. An output of the user's is its owner's (a
     self-transfer's when it is the destination's, else change or unclassified); any other pays the
     event (a deposit's, to its exchange account), so an output no event covers, or sats that don't
-    match, block in the engine (§2, §3). Its stored choice of lots isn't used: the coins identify
-    them (`Run.traced`), whatever the account's mode (#315's note on #293). A deposit's or
-    self-transfer's fee must be the transaction's, or the run stops naming the event. A spend with
-    no txid, or whose transaction isn't cached whole (not synced, or still in the mempool), can't be
-    traced: its account isn't coin-traced in this run, so it is figured by FIFO, provisionally, and
-    blocks (`no_transaction`).
+    match, block in the engine (§2, §3). A zero-value output (an OP_RETURN, say) pays no event and
+    carries no lots. Its stored choice of lots isn't used: the coins identify them (`Run.traced`),
+    whatever the account's mode (#315's note on #293). A spend that can't be traced leaves its
+    account out of this run's coin-traced wallets, so the account is figured by FIFO, provisionally,
+    and the spend blocks: one with no txid, or whose transaction isn't in the chain cache whole
+    (`no_transaction`; the cache holds a transaction once the graph view has opened it, and caching
+    the ones events and links name is #372); two or more leaving events naming one transaction
+    (`shared_transaction`, §3's more than one leaving event, or several accounts); and a deposit or
+    self-transfer whose fee isn't its transaction's (`fee_mismatch`, ADR 0043).
   - **a link** (an arrival's lots on a wallet output, `storage.tracing`) is passed as a `Coin` with
     the output's value, in the canonical order (largest first, then by script, §2.3), only if the
-    output is cached, its script is the arrival wallet's, the event names no other txid, and the lot
-    entered no more than two hours after the output's block time (§1). Otherwise the event's links
-    are left out and it blocks (`bad_link`): its lots stay in the wallet's pool, so spending the
-    coin blocks too (`uncovered`).
+    output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
+    a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
+    the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
+    links are left out and it blocks (`bad_link`): its lots stay in the wallet's pool, so spending
+    the coin blocks too (`uncovered`). So does a withdrawal linked to two outputs with the same value
+    and script (`identical_outputs`, §3): the canonical order can't tell them apart, and the lots
+    they'd get may differ. An acquisition's are one lot, so they get the same.
   - **unconfirmed:** a transaction a spend or link names with fewer than `CONFIRMATIONS` blocks
     (`unconfirmed`, ADR 0041 §5, T-207).
-  - **outpoints** are the chain's: a coin two cached spends name stops the run (T-207).
+  - **outpoints** are the chain's: a coin two traced spends name stops the run (T-207).
 
   Not yet passed: coins received from outside without a link (`Received`, the pool's draws, §4),
   whose chain order is #299's open question, and wallet transactions no stored event names (a
@@ -170,16 +176,22 @@ def refused(error: engine.EngineError) -> ImportRefused:
     )
 
 
-type Check = Literal["bad_link", "unconfirmed", "no_transaction"]
+type Check = Literal[
+    "bad_link", "identical_outputs", "unconfirmed", "no_transaction", "shared_transaction", "fee_mismatch"
+]
 
 
 @dataclass(frozen=True, slots=True)
 class Unchecked:
-    """Blocking: what the ledger's own checks of the chain data found (ADR 0041 §1, §5; T-207), naming
-    the stored event. `bad_link`: its links were left out (`traced_wallets`). `unconfirmed`: the
-    transaction it names has fewer than `CONFIRMATIONS`. `no_transaction`: a spend from a self-custody
-    account whose transaction isn't cached whole, so the account isn't coin-traced in this run and its
-    figures are FIFO's, provisionally."""
+    """Blocking: what the ledger's own checks of the chain data found (ADR 0041 §1, §3, §5; T-207),
+    naming the stored event. `bad_link`: its links were left out (`traced_wallets`).
+    `identical_outputs`: its links were left out, since two of its outputs share value and script (§3).
+    `unconfirmed`: the transaction it names has fewer than `CONFIRMATIONS`. The rest are a spend from a
+    self-custody account that can't be traced, so the account isn't coin-traced in this run and its
+    figures are FIFO's, provisionally: `no_transaction`, its transaction isn't in the chain cache whole
+    (it is cached once the graph view opens it; caching the ones events name is #372);
+    `shared_transaction`, another leaving event names its transaction (§3); `fee_mismatch`, a deposit's
+    or self-transfer's fee isn't its transaction's (ADR 0043)."""
 
     event: int
     reason: Check
@@ -221,13 +233,12 @@ def traced_wallets(
     chain: Chain,
 ) -> Traced:
     """The wallets, links and spends the engine traces, checked against the chain cache (ADR 0041 §1,
-    §5, §6). A spend that can't be traced leaves its account out, blocking (`no_transaction`). Refused,
-    naming the event: a transfer whose fee isn't its transaction's, and two spends naming one
-    transaction; and a coin two cached spends name (T-207)."""
+    §3, §5, §6). A spend that can't be traced leaves its account out, blocking (`_spends`). Refused: a
+    coin two cached spends name (T-207)."""
     unchecked: list[Unchecked] = []
-    spends = _spends(stored, chain, unchecked)
+    spends, left_out = _spends(stored, chain, unchecked)
     by_id = {s.id: s.event for s in stored}
-    left_out = {by_id[u.event].account for u in unchecked if u.reason == "no_transaction"}
+    spent_txs = {tx.txid for tx in spends.values()}
     coins: dict[int, tuple[Coin, ...]] = {}
     for event_id, held in sorted(links.items()):
         e = by_id[event_id]
@@ -235,9 +246,13 @@ def traced_wallets(
         if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
             continue
         tx = _one(chain.txs, held[0].link.txid) if held else None
-        checked = None if tx is None else _coins(e, wallet, held, tx, chain.owners)
+        # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
+        checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
         if tx is None or checked is None:
             unchecked.append(Unchecked(event_id, "bad_link"))
+            continue
+        if e.kind not in ACQUISITIONS and _identical(held, tx):
+            unchecked.append(Unchecked(event_id, "identical_outputs"))
             continue
         coins[event_id] = checked
         if tx.confirmations < CONFIRMATIONS:
@@ -250,11 +265,17 @@ def traced_wallets(
     return Traced(wallets, coins, spends, chain.owners, blocked)
 
 
-def _spends(stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]) -> dict[int, Tx]:
-    """Each spend from a self-custody account whose transaction is cached whole, if every spend from that
-    account's is; the others are listed in `unchecked`, as are the unconfirmed."""
+def _spends(
+    stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]
+) -> tuple[dict[int, Tx], set[int]]:
+    """Each spend from a self-custody account that can be traced, if every spend from that account can,
+    and the accounts left out. A spend can't be traced if its transaction isn't cached whole
+    (`no_transaction`), another leaving event names it (`shared_transaction`, ADR 0041 §3), or it is a
+    deposit's or self-transfer's whose fee isn't the transaction's (`fee_mismatch`, ADR 0043); each is
+    listed in `unchecked`, as is the unconfirmed. Refused: a coin two traced spends name (T-207)."""
     found: dict[int, Tx] = {}
     left_out: set[int] = set()
+    by_id = {s.id: s.event for s in stored}
     for s in sorted(stored, key=lambda s: s.id):
         e = s.event
         if e.account not in chain.self_custody or e.kind in ACQUISITIONS:
@@ -265,34 +286,46 @@ def _spends(stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]) 
             unchecked.append(Unchecked(s.id, "no_transaction"))
         else:
             found[s.id] = tx
-    by_id = {s.id: s.event for s in stored}
+    named: dict[str, list[int]] = {}
+    for i, tx in found.items():
+        named.setdefault(tx.txid, []).append(i)
+    for i, tx in found.items():
+        if len(named[tx.txid]) > 1:  # more than one leaving event, perhaps of several accounts (§3)
+            left_out.add(by_id[i].account)
+            unchecked.append(Unchecked(i, "shared_transaction"))
+        elif by_id[i].kind not in DISPOSALS and by_id[i].fee_sats != _fee(tx):
+            left_out.add(by_id[i].account)
+            unchecked.append(Unchecked(i, "fee_mismatch"))
     spends = {i: tx for i, tx in found.items() if by_id[i].account not in left_out}
-    named: dict[str, int] = {}
     spent: set[str] = set()
     for i, tx in spends.items():
-        if tx.txid in named:
-            raise ImportRefused(f"events {named[tx.txid]} and {i} name one transaction: correct one of them")
-        named[tx.txid] = i
         outpoints = [_outpoint(vin.prevout) for vin in tx.inputs]
         if spent.intersection(outpoints) or len(set(outpoints)) != len(outpoints):
             raise ImportRefused("the chain cache spends one coin twice (T-207): sync again")
         spent.update(outpoints)
-        fee = sum(vin.spent.sats for vin in tx.inputs if vin.spent is not None) - sum(
-            o.sats for o in tx.outputs
-        )
-        if by_id[i].kind not in DISPOSALS and by_id[i].fee_sats != fee:
-            raise ImportRefused(f"event {i}'s fee isn't its transaction's: correct its fee (ADR 0043)")
         if tx.confirmations < CONFIRMATIONS:
             unchecked.append(Unchecked(i, "unconfirmed"))
-    return spends
+    return spends, left_out
+
+
+def _fee(tx: Tx) -> int:
+    """The transaction's fee: its inputs' value less its outputs'."""
+    return sum(vin.spent.sats for vin in tx.inputs if vin.spent is not None) - sum(o.sats for o in tx.outputs)
+
+
+def _identical(held: Sequence[Linked], tx: Tx) -> bool:
+    """Whether two of the outputs an arrival links share value and script (ADR 0041 §3): the canonical
+    order can't tell them apart (§2.3). The caller checked each vout is the transaction's."""
+    named = [tx.outputs[h.link.vout] for h in held]
+    return len({(o.sats, o.script_hex) for o in named}) != len(named)
 
 
 def _coins(
     e: events.Event, wallet: int, held: Sequence[Linked], tx: Tx, owners: Mapping[str, int]
 ) -> tuple[Coin, ...] | None:
     """An arrival's links as the engine's coins, in the canonical order (ADR 0041 §2.3), or None if one
-    names an output that isn't its wallet's, the event names another transaction, or the lot entered
-    more than two hours after the output's block time (§1)."""
+    names an output that isn't its wallet's or has no value, the event names another transaction, or
+    the lot entered more than two hours after the output's block time (§1)."""
     if e.txid not in (None, tx.txid) or tx.block_time is None:
         return None
     if e.at > datetime.fromtimestamp(tx.block_time, UTC) + ALLOWANCE:
@@ -302,6 +335,8 @@ def _coins(
         if h.link.vout >= len(tx.outputs) or owners.get(tx.outputs[h.link.vout].script_hex) != wallet:
             return None
         o = tx.outputs[h.link.vout]
+        if o.sats == 0:  # a zero-value output carries no lots (ADR 0041 §2)
+            return None
         out.append((o, Coin(h.link.outpoint, h.link.sats, o.sats)))
     out.sort(key=lambda p: (-p[0].sats, bytes.fromhex(p[0].script_hex), p[1].outpoint))
     return tuple(c for _, c in out)
@@ -311,7 +346,8 @@ def _wallet_tx(s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced) 
     """A traced wallet's spend as its transaction (ADR 0041 §2, §6): every input, in vin order, with its
     owner among the user's accounts, and every output. An output of the user's is its owner's, and pays
     a self-transfer when it is the destination's; any other output pays the event (a deposit's, to its
-    exchange account); one no event covers blocks in the engine."""
+    exchange account); one no event covers blocks in the engine. A zero-value output (an OP_RETURN, say)
+    pays no event, and is nobody's unless it is the user's."""
     e = s.event
     inputs = tuple(
         Spent(_outpoint(i.prevout), i.spent.sats, _owner(traced.owners, i.spent))
@@ -325,7 +361,9 @@ def _wallet_tx(s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced) 
         pays: str | None = None
         if owner is not None:
             account, kind = str(owner), "self_custody"
-            pays = leaving.id if e.kind == "self_transfer" and owner == e.to else None
+            pays = leaving.id if e.kind == "self_transfer" and owner == e.to and o.sats > 0 else None
+        elif o.sats == 0:  # it carries nothing, so it pays no event (`tracing.check_outputs`)
+            account = None
         elif e.kind in DISPOSALS:
             account, pays = None, leaving.id
         elif e.kind == "deposit":
