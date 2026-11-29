@@ -39,33 +39,40 @@ def db(tmp_path: Path) -> Iterator[tuple[sqlite3.Connection, Ledger]]:
     conn.close()
 
 
-def _sale(conn: sqlite3.Connection, account: int, year: int) -> int:
+def _sale(conn: sqlite3.Connection, account: int, year: int, kind: ev.EventKind = "sell") -> int:
     ev.add_event(conn, ev.Event("buy", account, datetime(year, 1, 2, tzinfo=UTC), 1_000, D("10.00")), at=AT)
     return ev.add_event(
-        conn, ev.Event("sell", account, datetime(year, 6, 1, tzinfo=UTC), 1_000, D("20.00")), at=AT
+        conn, ev.Event(kind, account, datetime(year, 6, 1, tzinfo=UTC), 1_000, D("20.00")), at=AT
     )
 
 
 @pytest.mark.parametrize(
-    ("kind", "issues_1099da", "year", "expected"),
+    ("kind", "issues_1099da", "disposal", "year", "expected"),
     [
-        ("self_custody", False, 2025, Sale("onchain", reported=False)),
-        ("custodial", True, 2025, Sale("exchange", reported=True)),  # H/K (ADR 0011)
-        ("custodial", False, 2025, Sale("exchange", reported=False)),  # no 1099-DA: I/L
-        ("custodial", True, 2024, Sale("exchange", reported=False)),  # no 1099-DA before 2025: C/F
+        ("self_custody", False, "sell", 2025, Sale("onchain", reported=False)),  # I/L
+        ("self_custody", False, "spend", 2024, Sale("onchain", reported=False)),  # C/F
+        # ADR 0011: an exchange sale is H/K by default from 2025, whatever the flag says
+        ("custodial", True, "sell", 2025, Sale("exchange", reported=True)),
+        ("custodial", False, "sell", 2025, Sale("exchange", reported=True)),
+        ("custodial", True, "sell", 2024, Sale("exchange", reported=False)),  # no 1099-DA before 2025: C/F
+        # ADR 0043: a spend sent straight from an exchange is on-chain: I/L unless a 1099-DA reports it
+        ("custodial", True, "spend", 2025, Sale("onchain", reported=True)),  # H/K
+        ("custodial", False, "spend", 2025, Sale("onchain", reported=False)),  # I/L
+        ("custodial", True, "spend", 2024, Sale("onchain", reported=False)),  # C/F
     ],
 )
-def test_a_disposals_sale_facts_come_from_its_account_t510(
+def test_a_disposals_sale_facts_come_from_its_account_t510(  # noqa: PLR0913, PLR0917 - the parametrized facts
     db: tuple[sqlite3.Connection, Ledger],
     kind: ac.AccountKind,
     issues_1099da: bool,
+    disposal: ev.EventKind,
     year: int,
     expected: Sale,
 ) -> None:
     conn, ledger = db
     entity = ac.add_entity(conn, "Some exchange", "exchange") if kind == "custodial" else None
     account = ac.add_tax_account(conn, "Account", kind, entity_id=entity, issues_1099da=issues_1099da)
-    sale = _sale(conn, account, year)
+    sale = _sale(conn, account, year, disposal)
     run = ledger.run()
     assert sales(run, year) == {str(sale): expected}
     assert sales(run, year + 1) == {}  # only the tax year's disposals

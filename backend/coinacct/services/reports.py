@@ -2,13 +2,14 @@
 T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) per report.
 
 - **Form 8949's sale facts.** Until the user can enter a disposal's form facts (no override or broker
-  figures yet), each disposal's `Sale` comes from its account: a self-custody wallet's is on-chain, a
-  custodial account's an exchange sale, both with ADR 0011's defaults (`Sale.default`), except that a
-  custodial account that doesn't issue a Form 1099-DA (`issues_1099da`, set when the account is
-  created, off by default) reports none of its sales (`reported=False`). A spend sent straight from an
-  account that issues one is taken as reported too (ADR 0043 then applies ADR 0011's inputs): a stated
-  default, until the user can say per disposal. So no row is in G/J (basis reported) and none carries
-  an override reason or a broker review flag.
+  figures yet), each disposal's `Sale` comes from its account, with ADR 0011's defaults
+  (`Sale.default`): a self-custody wallet's disposals are on-chain (I/L from 2025), and a custodial
+  account's sales exchange sales (H/K from 2025, C/F before). A spend from a custodial account is sent
+  straight out, so it is on-chain (ADR 0043): I/L, unless the account issues Form 1099-DA
+  (`issues_1099da`, set when the account is created, off by default), which is taken to report it, so
+  H/K from 2025. An exchange that issues no 1099-DA still gets H/K for its sales until a disposal's box
+  can be overridden (#360). So no row is in G/J (basis reported) and none carries an override reason
+  or a broker review flag.
 - **Blocking** (PLAN §7; T-506, T-509): the engine's blocking conditions (unknown basis, missing lots,
   a self-transfer until coin tracing is passed in), as `GET /api/ledger` shows them, and the stored
   events built on a transaction a reorg removed while the review queue holds it (`Reorged`). Not yet
@@ -49,7 +50,7 @@ from coinacct.tax.reports import (
     Total,
     YearSummary,
 )
-from coinacct.tax.rules import FIRST_YEAR, LAST_YEAR
+from coinacct.tax.rules import FIRST_YEAR, LAST_YEAR, y2024
 
 # the builders' result types are re-exported for the API, which imports only services (architecture §2)
 __all__ = [
@@ -120,10 +121,12 @@ def sales(run: Run, tax_year: int) -> dict[str, Sale]:
             continue  # an unknown account leaves the disposal without facts: the builder names it
         if account.kind == "self_custody":
             out[e.id] = Sale.default("onchain", tax_year)
-        elif account.issues_1099da:
-            out[e.id] = Sale.default("exchange", tax_year)
+        elif e.kind != "spend":
+            out[e.id] = Sale.default("exchange", tax_year)  # ADR 0011: H/K from 2025, C/F before
+        elif account.issues_1099da and tax_year > y2024.LAST_YEAR:
+            out[e.id] = Sale("onchain", reported=True)  # ADR 0043: a 1099-DA reports it, so H/K
         else:
-            out[e.id] = Sale("exchange", reported=False)
+            out[e.id] = Sale.default("onchain", tax_year)  # ADR 0043: sent straight out, I/L
     return out
 
 

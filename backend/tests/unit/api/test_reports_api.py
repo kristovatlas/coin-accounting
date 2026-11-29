@@ -85,15 +85,15 @@ def world(tmp_path: Path) -> Iterator[World]:
 
 
 def _sales(w: World) -> dict[str, int]:
-    """A wallet spend, a sale on an exchange that issues a 1099-DA and one on an exchange that doesn't,
-    each in 2025, with lots of both terms."""
+    """A wallet spend, a sale on an exchange that issues a 1099-DA and a spend sent straight from an
+    exchange that doesn't, each in 2025, with lots of both terms."""
     ids = {
         "wa": w.add("buy", w.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00"),
         "wb": w.add("buy", w.wallet, "2025-01-02T12:00:00Z", 1_000, usd="20.00"),
         "xa": w.add("buy", w.exchange, "2024-02-01T12:00:00Z", 1_000, usd="10.00"),
         "xb": w.add("buy", w.exchange, "2025-03-01T12:00:00Z", 1_000, usd="30.00"),
         "na": w.add("buy", w.no_form, "2025-01-05T12:00:00Z", 1_000, usd="10.00"),
-        "nsale": w.add("sell", w.no_form, "2025-02-01T12:00:00Z", 1_000, usd="15.00"),
+        "nsale": w.add("spend", w.no_form, "2025-02-01T12:00:00Z", 1_000, usd="15.00"),
         "spend": w.add("spend", w.wallet, "2025-06-01T12:00:00Z", 1_500, usd="90.00"),
         "xsale": w.add("sell", w.exchange, "2025-07-01T12:00:00Z", 2_000, usd="100.00"),
     }
@@ -106,7 +106,8 @@ def test_the_reports_need_a_session_t104(world: World) -> None:
 
 
 def test_form_8949_takes_each_disposals_box_from_its_account_t510(world: World) -> None:
-    """2025: a wallet's spend is I/L; a 1099-DA exchange's sale H/K; an exchange that issues none, I/L."""
+    """2025: a wallet's spend is I/L; an exchange's sale H/K (ADR 0011); a spend sent straight from an
+    exchange that issues no 1099-DA, I/L (ADR 0043)."""
     ids = _sales(world)
     reply = world.get("/api/reports/8949?year=2025")
     assert reply.status == 200
