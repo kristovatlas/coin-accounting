@@ -2,7 +2,8 @@
 ADR 0043; T-510). They return values; the CSV writing and the input hash are the caller's. The free text
 in them (`Row.override_reason`, `Row.disposal` and `Row.lot`, `Row.review`, `BrokerFee.description`,
 `IncomeRow.event` and `IncomeRow.source`, `Holding.lot` and `Holding.account`, every `replay_stopped`,
-the ids in every `late`, and whatever the caller passes as `blocking`) is the user's or an import's: the
+the ids in every `late`, every `Movement`'s event and records (an opening allocation's stated method
+among them), and whatever the caller passes as `blocking`) is the user's or an import's: the
 CSV writer must escape it against formula injection (T-702). The caller also adds what every report
 embeds besides the rule set and the stated positions (PLAN §8, T-507): the app version, the settings,
 the unsupported situations it doesn't model, and the input hash. A blocking condition of any year blocks
@@ -33,6 +34,18 @@ unrealized gain (a gift's by its dual basis: a gain over the donor's basis, a lo
 gift with the gift date's holding period, none between). Every one of them is blocked as Form 8949 is,
 and carries the rule set, the stated positions, the late warnings and a stopped replay.
 
+**Audit trail** (`audit_trail`; PLAN §8, T-503): every event of the tax year in the engine's order, each
+with the lot movements the engine recorded for it, from `Result` alone (`Movement`): an acquisition's
+lot; a sale's or spend's allocations with the fee sats each carries and the lots they came from (ADR
+0043); a gift's records; a transfer's moved parts, with their fee carries, and a lot it created for
+unrecorded sats (ADR 0009); a received coin's pool draws (ADR 0041 §4); and the lots an opening
+allocation replaced (ADR 0008 §6). A disposal or transfer says how its lots were chosen (FIFO, the
+user's identification, or a wallet transaction's coins), whether the choice was late (ADR 0008 §4,
+with the standing method's figures, ADR 0040), and whether the caller dropped it as stale and FIFO was
+taken (ADR 0044). The trail also carries every late warning, a stopped replay, a late or differing
+opening allocation (T-508), the pool lots left over (ADR 0041 §4), and what `Result` doesn't record
+yet (`NOT_RECORDED`). It is blocked as Form 8949 is, so the blocking items are the `Blocked` reply's.
+
 **Blocked:** a report isn't built while anything blocks (ADR 0009, ADR 0041 §3, ADR 0043; PLAN §7):
 the engine's blocking conditions (unknown basis, missing lots), and those only the caller knows of,
 which it must pass (`blocking`): coin tracing's blocks until the engine traces wallets, unconfirmed
@@ -59,12 +72,25 @@ from typing import Final, Literal
 from coinacct.domain.chain import SATS_PER_BTC
 from coinacct.domain.money import add, signed_usd, subtract, usd, value_of
 from coinacct.tax.engine import (
+    UNRECORDED,
     Acquisition,
     Allocation,
+    Disposal,
+    Drawn,
     EngineError,
     Event,
+    GiftGiven,
     LateIdentification,
+    LateOpening,
+    Lot,
+    Moved,
+    OpeningAllocation,
+    OpeningDiffers,
+    PoolLot,
+    Received,
     Result,
+    Transfer,
+    WalletTx,
     long_term,
 )
 from coinacct.tax.rules import BOXES, RULESET, Box, box, rules_for, y2024
@@ -560,6 +586,133 @@ def _unrealized(value: Decimal, basis: Decimal, loss_basis: Decimal | None) -> D
     if value < loss_basis:
         return subtract(value, loss_basis)
     return ZERO
+
+
+type Method = Literal["fifo", "specific_identification", "coins"]
+
+# What the audit trail can't show yet, because the engine's `Result` doesn't carry it (PLAN §8): every
+# trail lists these, so a reader knows the trail isn't the whole record.
+NOT_RECORDED: Final[tuple[str, ...]] = (
+    "a consolidation's fee carry: which lot's basis joined which coin's lot (ADR 0043, #293)",
+    "a wallet gift's fee basis, which isn't recovered (ADR 0043, #293)",
+    "the basis a fee carry moved, apart from the row's or part's own basis, and, from a gift's lot, which"
+    " of its two bases moved (ADR 0043)",
+    "a transfer's txid: the engine's transfers carry none (PLAN §8)",
+    "the ids of the lots an opening allocation makes (ADR 0008 §6)",
+    "a link edit made after its coin was spent, and a tracking start set after a coin it reclassifies"
+    " arrived (ADR 0041 §5)",
+)
+
+
+@dataclass(frozen=True)
+class Movement:
+    """One event of the tax year, as the engine took it (`event`), with the lot movements it made: a
+    disposal's allocations (fee carries included, `carried_fee` and `carried_from`, ADR 0043) or a
+    gift's records; a transfer's moved parts and the lot it created for unrecorded sats (ADR 0009); a
+    received coin's draws from its wallet's pool (ADR 0041 §4); the lots an opening allocation replaced
+    (ADR 0008 §6). An acquisition's lot is the event itself. A disposal or transfer says how its lots
+    were chosen (`method`): the standing method (FIFO, the engine's only one), the user's specific
+    identification, or the coins a wallet transaction spends (ADR 0041); whether that choice was late
+    (`late`, with the standing method's figures: ADR 0008 §4, ADR 0040); and whether the user's choice
+    went stale and FIFO was taken instead (`stale`, ADR 0044)."""
+
+    event: Event
+    kind: str  # the event's kind, or "wallet_tx", "received" or "opening_allocation"
+    allocations: tuple[Allocation, ...] = ()
+    gifts: tuple[GiftGiven, ...] = ()
+    moves: tuple[Moved, ...] = ()
+    created: tuple[Lot, ...] = ()
+    draws: tuple[Drawn, ...] = ()
+    replaced: tuple[Lot, ...] = ()
+    method: Method | None = None
+    late: LateIdentification | None = None
+    stale: bool = False
+
+
+@dataclass(frozen=True)
+class AuditTrail:
+    tax_year: int
+    movements: tuple[Movement, ...]  # in the engine's order
+    replay_stopped: str | None = None
+    late: tuple[LateIdentification, ...] = ()  # every late warning, as on Form 8949
+    opening_late: tuple[LateOpening, ...] = ()  # opening allocations recorded late (T-508)
+    opening_differs: tuple[OpeningDiffers, ...] = ()  # allocated basis by date not the replaced
+    pool: tuple[PoolLot, ...] = ()  # wallet lots on no coin at the end: probably a duplicate or a sale
+    not_recorded: tuple[str, ...] = NOT_RECORDED
+    ruleset: str = RULESET
+    positions: tuple[str, ...] = POSITIONS
+
+
+def audit_trail(
+    events: Sequence[Event],
+    result: Result,
+    tax_year: int,
+    *,
+    blocking: Sequence[object],
+    stale: Sequence[str] = (),
+) -> AuditTrail | Blocked:
+    """The tax year's events in the engine's order, each with the lot movements the engine recorded for
+    it (`Movement`), and the run's warnings: every late choice, a stopped replay (ADR 0040), a late or
+    differing opening allocation, and leftover pool lots (ADR 0041 §4); or why it can't be built (the
+    engine's blocking conditions of any year and the caller's, as for `form_8949`). `result` is the
+    engine's run of every event (`events`, checked). `stale` names the disposals and transfers whose
+    stored choice the caller dropped as stale, so the engine took FIFO for them (ADR 0044)."""
+    rules_for(tax_year)
+    _check_blocking(blocking)
+    _check_run(result, events)
+    choosing = {e.id: e for e in result.events if isinstance(e, Disposal | Transfer)}
+    if not isinstance(stale, tuple | list) or not all(isinstance(s, str) for s in stale):
+        raise EngineError("stale is a list or tuple of event ids")
+    for s in stale:
+        if s not in choosing or choosing[s].picks is not None:
+            raise EngineError(f"event {s!r}: a stale choice is a disposal's or transfer's, taking FIFO")
+    if result.blocking or blocking:
+        return Blocked((*result.blocking, *blocking))
+    late = {w.disposal: w for w in result.late}
+    dropped = set(stale)
+    movements = tuple(_movement(e, result, late, dropped) for e in result.events if e.on.year == tax_year)
+    return AuditTrail(
+        tax_year,
+        movements,
+        result.replay_stopped,
+        tuple(result.late),
+        result.opening_late,
+        result.opening_differs,
+        result.pool,
+    )
+
+
+def _movement(e: Event, result: Result, late: Mapping[str, LateIdentification], stale: set[str]) -> Movement:
+    if isinstance(e, Acquisition):
+        return Movement(e, e.kind)
+    if isinstance(e, OpeningAllocation):
+        return Movement(e, "opening_allocation", replaced=_of(result.replaced, e.account))
+    if isinstance(e, Received):
+        return Movement(e, "received", draws=tuple(d for d in result.draws if d.received == e.id))
+    if isinstance(e, WalletTx):
+        leaving = {x.id for x in (e.leaving, *e.also) if x is not None}
+        return Movement(e, "wallet_tx", *_parts(result, leaving), method="coins")
+    allocations, gifts, moves = _parts(result, {e.id})
+    created = tuple(lot for lot in result.created if lot.id == f"{e.id}{UNRECORDED}")
+    method: Method = "fifo" if e.picks is None else "specific_identification"
+    return Movement(
+        e, e.kind, allocations, gifts, moves, created, method=method, late=late.get(e.id), stale=e.id in stale
+    )
+
+
+def _parts(
+    result: Result, ids: set[str]
+) -> tuple[tuple[Allocation, ...], tuple[GiftGiven, ...], tuple[Moved, ...]]:
+    return (
+        tuple(a for a in result.allocations if a.disposal in ids),
+        tuple(g for g in result.gifts if g.disposal in ids),
+        tuple(m for m in result.moves if m.transfer in ids),
+    )
+
+
+def _of(lots: tuple[Lot, ...], account: str) -> tuple[Lot, ...]:
+    """An account's lots: an account has one opening allocation at most (the engine refuses a second)."""
+    return tuple(lot for lot in lots if lot.account == account)
 
 
 def _check_run(result: Result, events: Sequence[Event]) -> None:
