@@ -2,7 +2,7 @@
 status: proposed
 date: 2026-11-29
 deciders: repository owner (human), drafted by Claude Code
-architecture_sha256: d27a6f3c5ad66208f0e3d77714742220597b839b27b13274d63524c76c001620
+architecture_sha256: c0ccf69c4ae2b51cfdf93aa651f8c4df0b4884e13ee15b1840f938e0618d3ba0
 ---
 
 # 0045: The ledger view, the JSON reports and report exports run in a request
@@ -45,14 +45,14 @@ The Form 8949 CSV and the other exports are the same run and the same builders, 
 Option 1.
 
 1. **What runs in a request.** The ledger view, the JSON reports and report exports all run on the request workers. Each one:
-   - reads one snapshot of the user DB, and closes it before the engine runs;
+   - reads one snapshot of the user DB, and closes it before the engine runs. The snapshot holds everything the run uses: events, choices, settings, and any cached prices;
    - runs the engine: one pass, rerun once per stale choice (ADR 0044). Holdings runs it once more, over the events up to its date;
    - then runs the pure builders.
 
    None of them makes a node or network call, or writes the DB. Prices come from the stored cache, and a report never starts a price refresh (F3 stays on the job worker). The exports covered are every report §6 lists: the Form 8949 CSV, income, the summaries and the audit trail.
 2. **Where an export goes.** An export's text (type-aware CSV, T-702) goes to one of §6's two destinations:
    - returned as the browser download's blob;
-   - written under `<data>/exports/` by `storage/`.
+   - written under `<data>/exports/` by `storage/`, under a name the app chooses. `storage/` never writes over an existing file, and never leaves one partly written under the export's name: it writes in `<data>/tmp`, which is cleared at start, and moves the file in when it is complete (#363).
 
    This works offline as well as online.
 3. **Long work** is now named in §3: work whose length grows with the chain or depends on the network. That means scan ranges, activity batches and price refreshes, and it stays on the job worker. ADR 0036's bounded node calls and these report routes are not long work. The job worker's row no longer lists report generation.
@@ -67,8 +67,9 @@ Option 1.
 - **A risk accepted (R-15).**
   - Every report request ties up a request worker for the length of its engine run. That length grows with the number of events and with the number of stale choices (#322).
   - Several requests at once each tie one up, and could hold every request worker, so other synchronous routes would wait.
-  - A run isn't cancelled when the client leaves, and at shutdown one still running is waited for, or abandoned, like a stuck job (§3). It holds no DB connection while the engine runs.
-  - An export to `<data>/exports/` writes one file there through `storage/`, which can fail part-way (a full disk or a dismounted volume). `storage/` writes it atomically, so no partial file is left (T-108, T-407).
+  - A run isn't cancelled when the client leaves, and shutdown doesn't wait for one: §3's shutdown joins only the job worker. A run holds no DB connection while the engine runs. An export that reaches its write after the volume is gone is refused by `storage/`'s device checks (T-401).
+  - An export to `<data>/exports/` writes one file there through `storage/`, and the write can fail (a full disk or a dismounted volume). Decision 2 is the requirement that a failure leaves nothing under the export's name (T-108, T-407).
+  - The framework (FastAPI) encodes a route's JSON reply on the event loop, after the worker returns. A very large ledger or report reply holds the loop, and so every route, while it is encoded. A later change can render the reply in the worker.
   - It takes the bearer session to do this (T-103). There is a single user on localhost, and the SPA makes the requests.
   - A later ADR can add a limit, or move these routes to the job worker, if a real ledger makes this matter.
 - **If the owner rejects this ADR,** the report routes and the ledger route move to the job worker as §3 says now (option 3). The job worker would then need to run offline.
