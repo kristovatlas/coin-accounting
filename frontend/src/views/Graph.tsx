@@ -110,8 +110,9 @@ const WITHHELD: Record<string, string> = {
     "A reorg removed this transaction once, and what was built on it waits for review, so its inputs" +
     " aren't suggested.",
   looks_like_coinjoin:
-    "This looks like a CoinJoin (several outputs of one value), so its other inputs aren't suggested. If" +
-    " it isn't a mix, leave \"A mixing transaction\" unchecked and click Save above.",
+    "This looks like a CoinJoin (several outputs of one value), so its other inputs aren't suggested. Only" +
+    " if you know it isn't a mix: saving it as not a mixing transaction is recorded, and lets its other" +
+    " inputs be suggested as an owner's.",
 };
 
 type Choice = { entity: number; account: number | null };
@@ -217,7 +218,7 @@ function CoSpendPanel(props: {
       {withheld !== null && (
         <p id="graph-cospend-withheld">{Object.hasOwn(WITHHELD, withheld) ? WITHHELD[withheld] : withheld}</p>
       )}
-      {cospend !== null && cospend.candidates.length > 1 && (
+      {cospend !== null && withheld === null && cospend.candidates.length > 1 && (
         <p id="graph-cospend-shared" className="graph-cospend-shared">
           Recorded inputs of more than one owner are spent here, so this is likely a shared spend (a PayJoin or a
           collaborative payment), where the guess that co-spent coins share an owner is often wrong.
@@ -240,6 +241,7 @@ function CoSpendPanel(props: {
                   Perhaps{" "}
                   <select
                     className="graph-cospend-owner"
+                    aria-label={`Owner of ${sug.address ?? sug.script}`}
                     value={chosen[sug.script] ?? ""}
                     onChange={(e) => setChosen((c) => ({ ...c, [sug.script]: e.target.value }))}
                   >
@@ -256,6 +258,7 @@ function CoSpendPanel(props: {
                 Label{" "}
                 <input
                   className="graph-cospend-label"
+                  aria-label={`Label for ${sug.address ?? sug.script}`}
                   maxLength={200}
                   autoComplete="off"
                   spellCheck={false}
@@ -296,6 +299,7 @@ function TxPanel(props: {
   const [historyError, setHistoryError] = useState<string | null>(null);
 
   async function save() {
+    if (saving) return; // one save at a time, so `busy` holds until the last one is done
     setResult(null);
     setSaving(true); // no co-spend suggestion is accepted while the flag it depends on is being saved
     try {
@@ -334,7 +338,7 @@ function TxPanel(props: {
         />{" "}
         A mixing transaction (CoinJoin, PayJoin)
       </label>{" "}
-      <button id="graph-mixing-save" type="button" onClick={save}>
+      <button id="graph-mixing-save" type="button" disabled={saving} onClick={save}>
         Save
       </button>
       {result && <p id="graph-mixing-result">{result}</p>}
