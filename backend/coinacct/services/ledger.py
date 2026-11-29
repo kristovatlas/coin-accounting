@@ -43,7 +43,9 @@ run (THREAT_MODEL T-501, T-507, T-508).
     (`shared_transaction`, §3's more than one leaving event, or several accounts); a deposit or
     self-transfer whose fee isn't its transaction's (`fee_mismatch`, ADR 0043); and one none of whose
     transaction's outputs would pay it (`unpaid_output`: a self-transfer's destination script isn't
-    recorded, say, or the transaction pays only the wallet's own scripts).
+    recorded, say, or the transaction pays only the wallet's own scripts). A wallet whose recorded
+    standing method is `specific` isn't traced at all: coin tracing supports only oldest-first (§3,
+    "Other methods"), so each of its spends blocks (`other_method`) and it uses its own method.
   - **a link** (an arrival's lots on a wallet output, `storage.tracing`) is passed as a `Coin` with
     the output's value, in the canonical order (largest first, then by script, §2.3), only if the
     output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
@@ -187,6 +189,7 @@ type Check = Literal[
     "shared_transaction",
     "fee_mismatch",
     "unpaid_output",
+    "other_method",
 ]
 
 
@@ -203,7 +206,9 @@ class Unchecked:
     (it is cached once the graph view opens it; caching the ones events name is #372);
     `shared_transaction`, another leaving event names its transaction (§3); `fee_mismatch`, a deposit's
     or self-transfer's fee isn't its transaction's (ADR 0043); `unpaid_output`, no output of its
-    transaction would pay it (`_pays`), so the engine would refuse it (§2)."""
+    transaction would pay it (`_pays`), so the engine would refuse it (§2); `other_method`, its wallet's
+    recorded standing method isn't oldest-first (`specific`), which coin tracing doesn't support yet
+    (§3, "Other methods"), so the wallet uses its own method, provisionally."""
 
     event: int
     reason: Check
@@ -231,11 +236,13 @@ def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
 @dataclass(frozen=True, slots=True)
 class Chain:
     """What the run reads besides the events, in their snapshot: the self-custody accounts, each named
-    txid's cached copies, and the self-custody account that owns each of the user's scripts."""
+    txid's cached copies, the self-custody account that owns each of the user's scripts, and the
+    self-custody accounts whose recorded standing method isn't oldest-first (ADR 0041 §3)."""
 
     self_custody: frozenset[int]
     txs: Mapping[str, Sequence[Tx]]
     owners: Mapping[str, int]
+    other_method: frozenset[int] = frozenset()
 
 
 def traced_wallets(
@@ -289,14 +296,19 @@ def _spends(
     (`no_transaction`), another leaving event names it (`shared_transaction`, ADR 0041 §3), it is a
     deposit's or self-transfer's whose fee isn't the transaction's (`fee_mismatch`, ADR 0043), or no
     output of the transaction would pay it (`unpaid_output`, §2: the engine refuses a leaving event on
-    no output); each is listed in `unchecked`, as is the unconfirmed. Refused: a coin two traced spends
-    name (T-207)."""
+    no output); and none of a wallet's spends is traced if its recorded method isn't oldest-first
+    (`other_method`, §3). Each is listed in `unchecked`, as is the unconfirmed. Refused: a coin two
+    traced spends name (T-207)."""
     found: dict[int, Tx] = {}
     left_out: set[int] = set()
     by_id = {s.id: s.event for s in stored}
     for s in sorted(stored, key=lambda s: s.id):
         e = s.event
         if e.account not in chain.self_custody or e.kind in ACQUISITIONS:
+            continue
+        if e.account in chain.other_method:
+            left_out.add(e.account)
+            unchecked.append(Unchecked(s.id, "other_method"))
             continue
         tx = _one(chain.txs, e.txid)
         if tx is None:
@@ -608,6 +620,9 @@ def _read_wallets(
     """The tracking starts, links and chain data `traced_wallets` checks, in the reader's snapshot. A
     damaged record or cached row is refused with its remedy (T-408)."""
     self_custody = frozenset(a.id for a in tax_accounts if a.kind == "self_custody")
+    other_method = frozenset(
+        a.id for a in tax_accounts if a.id in self_custody and a.standing_method == "specific"
+    )
     try:
         starts = tracing.tracking_starts(reader)
         links = tracing.all_links(reader, stored)
@@ -623,4 +638,4 @@ def _read_wallets(
         raise
     except DbError as e:  # the chain cache's fixed messages name the remedy (T-207, T-408)
         raise ImportRefused(str(e)) from None
-    return traced_wallets(stored, links, starts, Chain(self_custody, txs, owners))
+    return traced_wallets(stored, links, starts, Chain(self_custody, txs, owners, other_method))

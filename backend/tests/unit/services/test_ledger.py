@@ -1086,6 +1086,23 @@ def test_a_spend_whose_transaction_pays_only_the_wallets_own_scripts_blocks_adr0
     assert (row.disposal, row.sats) == (str(spend), 600)
 
 
+def test_a_wallet_whose_recorded_method_is_specific_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Coin tracing follows the coins oldest-first, and supports no other recorded method yet (ADR 0041
+    §3, "Other methods"): a wallet whose standing method is `specific` isn't traced, and each of its
+    spends blocks (`other_method`), rather than its coins silently overriding the user's method."""
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.wallet,))
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(spend, "other_method"),)
+    assert wallet_txs(run) == []
+    (row,) = run.result.allocations  # by the wallet's own method, provisionally
+    assert (row.disposal, row.sats) == (str(spend), 600)
+
+
 def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
