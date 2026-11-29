@@ -2,50 +2,67 @@
 status: proposed
 date: 2026-11-28
 deciders: repository owner (human), drafted by Claude Code
-amends: 0008
+amends: 0008, 0040
 ---
 
-# 0044: A stale choice of lots takes the standing method, with a warning
+# 0044: A stored choice of lots the engine can't apply takes FIFO or the standing order, with a warning
 
-_This ADR adds one exception to decision 4 of [ADR 0008](0008-per-account-basis-and-identification.md): the app uses the user's selection. The rest of ADR 0008 stays in force._
+_This ADR adds one exception to the rule that the app uses the user's selection: [ADR 0008](0008-per-account-basis-and-identification.md) decisions 3 and 4, as amended by [ADR 0021](0021-standing-method-automatic.md) and [ADR 0040](0040-late-choices-judged-against-a-full-replay.md). The exception holds whether or not the selection was late. The rest of those ADRs stays in force._
 
 ## Context and Problem Statement
 
-- **What a stored choice is:** a choice of lots for a sale, spend, gift given or movement (ADR 0008 §2), stored with the event (`storage/events.py`) and given to the lot engine as that event's picks (`services/ledger.py`).
-- **What ADR 0008 §4 says:** a late choice is warned about, and the app still uses it.
-- **What it doesn't cover:** a choice the engine *can't* apply. Storage checks a choice when it is made, but an edit to another event can change the lots that exist when the choice's event is reached. Then the choice may:
-  - name a lot the run no longer makes;
-  - name more sats than that lot still holds;
-  - name lots in an account the run leaves without any (a withdrawal's choice).
+- **What a stored choice is:** the user's choice of lots for a sale, spend, gift given or movement, with when it was made (ADR 0008 decision 3). It is stored with the event (`storage/events.py`) and given to the lot engine as that event's picks (`services/ledger.py`).
+- **What ADR 0008 and ADR 0040 say:** a late choice is warned about, judged against a replay without the late choices, and the app still uses it.
+- **What they don't cover:** a choice the engine *can't* apply. It can be one that:
+  - names a lot the run doesn't make;
+  - names more sats than that lot holds;
+  - names lots in an account the run leaves without any (a withdrawal's choice).
+- **How a choice gets there:**
+  - **An edit elsewhere,** which changes the lots that exist when the choice's event is reached.
+  - **From the moment it is saved,** because storage doesn't check a choice against what the run holds. When a choice is saved, storage checks only that:
+    - the chosen sats cover the event's sats;
+    - each lot is named once;
+    - the stored event each lot starts from exists.
 
-  Until a choice is checked against its account when it is made (#313), it can also name another account's lot.
+    So a choice that never named a real lot, or that names another account's lot, is accepted when written, and can't be applied from the start. Checking a choice against what its account holds when it is made is #313.
 - **What happens without a rule:** the engine refuses such a choice (`EngineError`), and every report stops until the user chooses again.
-- **The owner's decision (2026-11-28,** on PR #315's stale-choice question; recorded in PR #315's and #321's hand-offs): take the standing method for that event, and warn.
+- **The owner's decision:** the question was raised in PR #315's and #321's hand-offs and on #323. The owner decided on 2026-11-28 to take the standing method for that event, with a warning, rather than block reports (recorded on #323). The owner confirmed it when PR #321 merged.
 
 ## Considered Options
 
-1. **Stop.** The run refuses, naming the event, until the user chooses again. Nothing is figured from a choice the user didn't make, but one edit elsewhere can stop every report.
-2. **Take the standing method, with a warning.** The run uses the account's standing method (FIFO if there is none) for that event, lists it as stale, and every report shows the warning.
+1. **Stop.** The run refuses, naming the event, until the user chooses again. Nothing is figured from a choice the user didn't make, but one bad choice stops every report.
+2. **Take the method the account would use with no choice, with a warning.** The run lists the event as stale, and every report shows the warning.
 
 ## Decision Outcome
 
 Chosen option: 2, the owner's decision of 2026-11-28.
 
-- **A stale choice** is one the engine refuses for one of the reasons above: a lot the run doesn't make, more sats than that lot holds, or an account the run leaves without lots. The ledger recognises it by the engine's refusal for that event (`_STALE` in `services/ledger.py`). It drops that event's choice and runs again.
-- **Only stored choices are dropped.** A refusal that is not of these kinds, or that names an event without a stored choice, still stops the run with a fixed message naming the event (T-403).
-- **Still a refusal:** a movement's choice that leaves too few other sats for its fee. Its lots are still held, and taking the standing method for the whole movement would move lots other than the user's (ADR 0043). The run stops, naming the event.
+- **A stale choice** is one the engine refuses for one of the reasons above. The ledger recognises it by the engine's refusal for that event (`_STALE` in `services/ledger.py`), drops that event's choice, and runs again. This covers both a choice an edit made stale and one that was never valid (until #313).
+- **The method used instead:**
+  - **The account's standing order, if it is FIFO.**
+  - **FIFO otherwise,** including an account whose standing order is specific identification: the ledger passes only a FIFO standing order to the engine, and FIFO is the statutory fallback (Treas. Reg. §1.1012-1(j)). Today, every stale choice is therefore figured by FIFO.
+  - **The warning names the method used.**
+- **The late-choice rules don't apply to it.** A dropped choice is gone from both the real run and ADR 0040's replay. So a stale choice is never also warned about as late, and its stale warning is the only one.
+- **Only stored choices are dropped, and each one once.** These still stop the run, with a fixed message that names at most the event (T-403):
+  - a refusal that is not of these kinds;
+  - a refusal that names an event without a stored choice;
+  - a second refusal for an event whose choice was already dropped.
+- **Still refusals, on purpose:**
+  - **A movement's choice that leaves too few other sats for its fee.** Its lots are still held, and FIFO for the whole movement would move lots other than the user's (ADR 0043).
+  - **A withdrawal's stored basis for unrecorded sats, in an account that has lots after an edit.** That basis is the event's own data, not a choice.
 - **It is listed apart:** the run keeps stale choices apart from automatic mode's unused ones (ADR 0021 §1), as `GET /api/ledger`'s `stale`.
-- **Every report and export shows each stale event's warning,** as for a late choice: that the user's identification wasn't used, and which method was. This is checked when the report routes are wired (#323).
-- **This is a stated tax position** (like ADR 0008's). The figures for that event are the standing method's, not the user's identification. The user can choose again, or remove the choice.
+- **Every report and export shows each stale event's warning:** that the user's identification wasn't used, and which method was. This is checked when the report routes are wired (#323).
+- **This is a stated tax position** (like ADR 0008's). The figures for that event aren't the user's identification. The user can choose again, or remove the choice.
 
 ### Consequences
 
-- **Good:** one edit elsewhere doesn't stop every report. The warning says which events need a new choice.
-- **Bad:** until the user chooses again, the figures for a stale event aren't the ones the user identified. The warning is what keeps this visible, so a report without it would be wrong (#323).
-- **Bad:** stale detection reads the engine's refusal text. A changed message fails safe, since the run then stops, and tests pin the patterns. A typed engine error would be sturdier.
+- **Good:** one bad or stale choice doesn't stop every report. The warning says which events need a new choice.
+- **Bad:** until the user chooses again, the figures for a stale event aren't the ones the user identified. A choice that was never valid is saved without complaint and only shows up as stale. The warning is what keeps this visible, so a report without it would be wrong (#323), and #313 would refuse such a choice when it is made.
+- **Bad:** stale detection reads the engine's refusal text. A changed message fails safe, because the run then stops, and tests pin the patterns. A typed engine error would be sturdier.
 
 ## References
 
-- ADR 0008 §4; ADR 0021 §1; ADR 0043
+- ADR 0008 decisions 3 and 4; ADR 0021 §1; ADR 0040; ADR 0043
 - THREAT_MODEL T-508
-- #313, #323, #353; PR #315, PR #321
+- Treas. Reg. §1.1012-1(j)
+- #313, #322, #323 (the owner's decision), #353; PR #315, PR #321
