@@ -66,7 +66,7 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from coinacct.api.placeholder import APP_JS, INDEX_HTML
 from coinacct.api.security import MAX_BODY_BYTES, SecurityMiddleware
@@ -119,6 +119,16 @@ class NewTaxAccount(Strict):
     name: str = Field(min_length=1, max_length=200)
     kind: Literal["self_custody", "custodial"]
     entity_id: int | None = None
+    # ADR 0021 §1: whether the standing method selects the account's lots (the default), or the user does.
+    # Only a custodial account's lots are chosen by hand: a self-custody wallet's lots follow the coins it
+    # spends (ADR 0041 §2), so a free choice there could store figures the ADR doesn't allow.
+    automatic: Annotated[bool, Field(strict=True)] = True
+
+    @model_validator(mode="after")
+    def _self_custody_is_automatic(self) -> NewTaxAccount:
+        if self.kind == "self_custody" and not self.automatic:
+            raise ValueError("a self-custody wallet's lots follow its coins (ADR 0041)")
+        return self
 
 
 class NewClient(Strict):
@@ -369,7 +379,15 @@ def _import_routes(app: FastAPI, imports: Imports, authenticated: list[Any]) -> 
                 for e in o.entities
             ],
             "tax_accounts": [
-                {"id": a.id, "name": a.name, "kind": a.kind, "entity_id": a.entity_id} for a in o.tax_accounts
+                {
+                    "id": a.id,
+                    "name": a.name,
+                    "kind": a.kind,
+                    "entity_id": a.entity_id,
+                    "standing_method": a.standing_method,
+                    "automatic": a.automatic,
+                }
+                for a in o.tax_accounts
             ],
             "clients": [{"id": c.id, "name": c.name, "kind": c.kind} for c in o.clients],
         }
@@ -380,7 +398,11 @@ def _import_routes(app: FastAPI, imports: Imports, authenticated: list[Any]) -> 
 
     @app.post("/api/tax-accounts", status_code=201, dependencies=authenticated)
     def add_tax_account(body: NewTaxAccount) -> dict[str, int]:
-        return {"id": imports.add_tax_account(body.name, body.kind, entity_id=body.entity_id)}
+        return {
+            "id": imports.add_tax_account(
+                body.name, body.kind, entity_id=body.entity_id, automatic=body.automatic
+            )
+        }
 
     @app.post("/api/clients", status_code=201, dependencies=authenticated)
     def add_client(body: NewClient) -> dict[str, int]:
@@ -681,6 +703,10 @@ def _part(part: Any) -> dict[str, Any]:
             "rule": part.rule,
             "lot_basis": _maybe_usd(part.lot_basis),
             "lot_loss_basis": _maybe_usd(part.lot_loss_basis),
+            "inherited": part.inherited,  # Form 8949's (b) reads INHERITED
+            "bought": part.bought,  # a buy in the disposal's own account: covered from 2025 (ADR 0011)
+            "carried_fee": part.carried_fee,
+            "carried_from": list(part.carried_from),
         }
     elif isinstance(part, ledger_service.GiftGiven):
         out |= {
@@ -711,7 +737,12 @@ def _blocking(item: Any) -> dict[str, Any]:
         }
     if isinstance(item, ledger_service.UnknownBasis):
         return {"kind": "unknown_basis", "lot": item.lot}
-    raise TypeError("an unknown kind of blocking item")  # pragma: no cover - the engine has no other
+    if isinstance(item, ledger_service.Untraced):
+        # a self-transfer, until the ledger passes coin-traced wallets (ADR 0041, #293): its id and
+        # fixed reason only, never the engine's detail, free text the API doesn't promise (T-403)
+        return {"kind": "untraced", "event": int(item.event), "reason": item.reason}
+    # the ledger passes no opening allocations, so the engine makes no other kind
+    raise TypeError("an unknown kind of blocking item")  # pragma: no cover
 
 
 def _maybe_usd(amount: Decimal | None) -> str | None:
