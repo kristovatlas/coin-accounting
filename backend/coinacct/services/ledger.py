@@ -135,6 +135,13 @@ def refused(error: engine.EngineError) -> ImportRefused:
     )
 
 
+# Every USD amount here (`usd`, `fmv`, `missing_basis`) is storage's, in exact cents at exponent -2 with
+# no negative zero (`storage.events._row`, `_event`), and is passed on unchanged: the report envelope's
+# input hash takes no other spelling and refuses the report otherwise (`services.reports._canonical`;
+# `test_ledger.py` `test_every_usd_amount_from_storage_is_in_exact_cents_395`). When opening allocations
+# and coin tracing's inputs are passed to the engine (#293), each of their amounts must reach it in that
+# form too: pass it through `domain.money.signed_usd` (or `usd`), which quantizes to the cent, refuses
+# anything finer and maps -0.00 to 0.00, or every report over such an input is refused.
 def engine_events(
     stored: Sequence[Stored], chosen: Chosen, zone: ZoneInfo, ignored: frozenset[int] = frozenset()
 ) -> list[Event]:

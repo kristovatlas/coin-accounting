@@ -3,6 +3,7 @@ run. Synthetic data only."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import sqlite3
 from collections.abc import Iterator
@@ -446,3 +447,59 @@ def test_a_damaged_stored_choice_is_refused_with_its_remedy_t408(
     conn.execute("UPDATE identification SET sats = 999")
     with pytest.raises(ImportRefused, match="damaged"):
         ledger.run()
+
+
+def _decimals(value: object) -> list[Decimal]:
+    """Every Decimal in `value`, through dataclass fields, tuples and lists."""
+    if isinstance(value, Decimal):
+        return [value]
+    if isinstance(value, tuple | list):
+        return [d for v in value for d in _decimals(v)]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return [d for f in dataclasses.fields(value) for d in _decimals(getattr(value, f.name))]
+    return []
+
+
+def test_every_usd_amount_from_storage_is_in_exact_cents_395(db: tuple[sqlite3.Connection, Ledger]) -> None:
+    """#395: the input hash takes a USD amount only at exponent -2 without a negative zero, so every
+    Decimal in the engine's input built from storage is in that form, however it was entered: whole
+    dollars, one decimal, three decimals, a negative and a negative zero, on every kind of event."""
+    conn, ledger = db
+    wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    cold = ac.add_tax_account(conn, "Cold", "self_custody")
+    entity = ac.add_entity(conn, "Some exchange", "exchange")
+    exchange = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=entity)
+    other = ac.add_tax_account(conn, "Other exchange", "custodial", entity_id=entity)
+    jan, jun, jul = (datetime(2025, m, 2, 12, tzinfo=UTC) for m in (1, 6, 7))
+    entered = [
+        ev.Event("buy", wallet, jan, 10_000, D("10"), fee_sats=1),
+        ev.Event("p2p_buy", wallet, jan, 10_000, D("7.5")),
+        ev.Event("income", wallet, jan, 10_000, D("0")),
+        ev.Event("gift_in", wallet, jan, 10_000, None, fmv=D("12.300"), donor_acquired=date(2020, 1, 1)),
+        ev.Event("gift_in", wallet, jan, 10_000, D("4"), fmv=D("5.1"), donor_acquired=date(2020, 1, 1)),
+        ev.Event("inherit", wallet, jan, 10_000, D("100.000")),
+        ev.Event("sell", wallet, jun, 1_000, D("-3")),
+        ev.Event("sell", wallet, jun, 1_000, D("-0.00")),
+        ev.Event("spend", wallet, jun, 1_000, D("20.000")),
+        ev.Event("gift_out", wallet, jun, 1_000, D("0")),
+        ev.Event("deposit", wallet, jul, 2_000, to=exchange, fee_sats=10),
+        ev.Event("self_transfer", wallet, jul, 2_000, to=cold, fee_sats=10),
+        ev.Event(
+            "withdrawal", other, jul, 500, to=cold, missing_basis=D("3"), missing_acquired=date(2023, 1, 1)
+        ),
+    ]
+    for e in entered:
+        ev.add_event(conn, e, at=AT)
+    inputs = ledger.run().inputs
+    stored_kinds = [e for e in inputs if isinstance(e, Acquisition | Disposal | Transfer)]
+    assert len(stored_kinds) == len(inputs) == len(entered)
+    assert {e.kind for e in stored_kinds} == ev.ACQUISITIONS | ev.MOVEMENTS | ev.DISPOSALS  # every kind
+    amounts = _decimals(inputs)
+    # each amount entered reaches the engine, at the cent: 5 bases (a 6th unknown), 2 FMVs, 4 proceeds and
+    # a missing basis, `str` showing the exponent and the sign
+    entered_as = ["10.00", "7.50", "0.00", "4.00", "100.00", "12.30", "5.10"]
+    entered_as += ["-3.00", "0.00", "20.00", "0.00", "3.00"]
+    assert sorted(str(a) for a in amounts) == sorted(entered_as)
+    for amount in amounts:
+        assert amount.as_tuple().exponent == -2, amount
+        assert not (amount.is_zero() and amount.is_signed()), amount
