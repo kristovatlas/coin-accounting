@@ -304,9 +304,7 @@ def _spends(
             unchecked.append(Unchecked(s.id, "no_transaction"))
         else:
             found[s.id] = tx
-    named: dict[str, list[int]] = {}
-    for i, tx in found.items():
-        named.setdefault(tx.txid, []).append(i)
+    named = _leaving_events(stored, found)
     for i, tx in found.items():
         if len(named[tx.txid]) > 1:  # more than one leaving event, perhaps of several accounts (§3)
             left_out.add(by_id[i].account)
@@ -409,11 +407,26 @@ def _wallet_tx(s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced) 
     )
 
 
+def _leaving_events(stored: Sequence[Stored], found: Mapping[int, Tx]) -> dict[str, list[int]]:
+    """The leaving events naming each found spend's transaction: the spends themselves, and any other
+    leaving event with that txid, an exchange's sale or withdrawal say (ADR 0041 §3)."""
+    named: dict[str, list[int]] = {}
+    for i, tx in found.items():
+        named.setdefault(tx.txid, []).append(i)
+    for s in stored:
+        txid = s.event.txid
+        if s.id not in found and s.event.kind not in ACQUISITIONS and txid is not None and txid in named:
+            named[txid].append(s.id)
+    return named
+
+
 def _pays(e: events.Event, o: TxOut, owners: Mapping[str, int]) -> bool:
     """Whether output `o` pays leaving event `e` (`_wallet_tx`): a self-transfer's is the destination's,
-    a disposal's or deposit's nobody's the user records; a zero-value output pays none
-    (`tracing.check_outputs`)."""
-    if o.sats == 0:
+    a disposal's or deposit's nobody's the user records. A zero-value output pays none
+    (`tracing.check_outputs`), and nor does a provably unspendable one (an OP_RETURN with value, say):
+    its sats are burned, so they are no sale's, spend's or deposit's, and it blocks as an unclassified
+    output (ADR 0041 §3)."""
+    if o.sats == 0 or o.unspendable:
         return False
     owner = owners.get(o.script_hex)
     if owner is not None:

@@ -796,6 +796,61 @@ def test_a_zero_value_output_pays_no_event_adr0041(
     assert (row.disposal, row.lot, row.sats) == (str(spend), str(buy), 600)
 
 
+def test_a_burned_output_with_value_pays_no_event_and_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """An OP_RETURN output that burns sats is no deposit's (or sale's): it pays no event and is nobody's,
+    so the engine blocks it as an unclassified output (ADR 0041 §3), rather than putting the burned sats
+    in the exchange's holdings."""
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    chain.bought()
+    chain.tx(
+        h(2),
+        150,
+        SPENT,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash")),),
+        (
+            TxOut(600, STRANGER, "witness_v0_keyhash"),
+            TxOut(5, OP_RETURN, "nulldata"),
+            TxOut(385, WALLET_SCRIPT, "witness_v0_keyhash"),
+        ),
+    )
+    deposit = ev.add_event(
+        conn, ev.Event("deposit", chain.wallet, SPENT, 615, to=x, fee_sats=10, txid=h(2)), at=AT
+    )
+    run = ledger.run()
+    (wtx,) = wallet_txs(run)
+    assert [(o.vout, o.account, o.kind, o.event) for o in wtx.outputs] == [
+        (0, str(x), "custodial", str(deposit)),
+        (1, None, None, None),  # burned: nobody's, and no event's
+        (2, str(chain.wallet), "self_custody", None),
+    ]
+    assert run.unchecked == ()
+    (block,) = run.blocking
+    assert isinstance(block, Untraced)
+    assert (block.event, block.reason) == (str(deposit), "unclassified_output")
+
+
+def test_a_custodial_event_naming_a_wallet_spends_transaction_blocks_it_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """An exchange's sale recorded with the txid of a wallet's spend is a second leaving event for that
+    transaction (ADR 0041 §3): the spend blocks as `shared_transaction` and its wallet is left out,
+    rather than both being applied."""
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    ev.add_event(conn, ev.Event("buy", x, datetime(2024, 1, 2, tzinfo=UTC), 1_000, D("10.00")), at=AT)
+    chain.bought()
+    spend = chain.spend()
+    ev.add_event(conn, ev.Event("sell", x, SPENT, 600, D("30.00"), txid=h(2)), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(spend, "shared_transaction"),)
+    assert wallet_txs(run) == []
+
+
 def test_a_zero_value_output_to_the_destination_pays_no_self_transfer_adr0041(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
