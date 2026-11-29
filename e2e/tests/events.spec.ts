@@ -79,6 +79,9 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await page.locator("#event-add").click();
     await expect(rows).toHaveCount(1);
     await expect(rows.first().locator(".btc")).toHaveText("0.00100000");
+    // its lot is named by its event's id, which isn't 1: the wallet's removed events used ids up (AUTOINCREMENT)
+    const buy = (await rows.first().locator(".id").textContent()) ?? "";
+    expect(buy).not.toBe("1");
 
     await page.locator("#event-kind").selectOption("spend");
     await page.locator("#event-at").fill("2025-03-01T10:00");
@@ -116,15 +119,15 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     const spend = rows.filter({ hasText: "Spend" });
     await spend.locator(".choose").click();
     await expect(page.locator("#choose-lots-save")).toBeDisabled(); // nothing chosen, nothing changed
-    await page.locator("#choose-lots-text").fill("1 0.0004");
+    await page.locator("#choose-lots-text").fill(`${buy} 0.0004`);
     await page.locator("#choose-lots-save").click();
-    await expect(spend.locator(".choices")).toContainText("1 0.00040000 (chosen ");
+    await expect(spend.locator(".choices")).toContainText(`${buy} 0.00040000 (chosen `);
 
     // Reopened, the panel shows the saved choice; the same lots typed another way aren't offered for saving
     // again, which would re-date the choice (ADR 0008 §3).
     await spend.locator(".choose").click();
-    await expect(page.locator("#choose-lots-text")).toHaveValue("1 0.00040000");
-    await page.locator("#choose-lots-text").fill("1   0.0004");
+    await expect(page.locator("#choose-lots-text")).toHaveValue(`${buy} 0.00040000`);
+    await page.locator("#choose-lots-text").fill(`${buy}   0.0004`);
     await expect(page.locator("#choose-lots-save")).toBeDisabled();
     await page.locator("#choose-lots-cancel").click();
     await expect(page.locator("#choose-lots")).toHaveCount(0);
