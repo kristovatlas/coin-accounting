@@ -933,3 +933,130 @@ def test_an_arrivals_links_go_in_the_canonical_order_adr0041(
     tr.add_link(conn, buy, tr.Link(h(1), 1, 700), at=AT)
     (bought,) = [e for e in ledger.run().inputs if isinstance(e, Acquisition)]
     assert bought.coins == (Coin(f"{h(1)}:1", 700, 700), Coin(f"{h(1)}:0", 300, 300))
+
+
+def test_two_buys_linked_to_two_identical_outputs_both_block_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Two arrivals' lots on two outputs with the same value and script: the canonical order can't tell
+    which output holds which lot (ADR 0041 §3), so each event's links are left out and it blocks, though
+    each event links only one of them."""
+    conn, ledger = db
+    _two_identical_outputs(chain)
+    first = ev.add_event(conn, ev.Event("buy", chain.wallet, BOUGHT, 500, D("5.00")), at=AT)
+    second = ev.add_event(conn, ev.Event("buy", chain.wallet, BOUGHT, 500, D("50.00")), at=AT)
+    tr.add_link(conn, first, tr.Link(h(1), 0, 500), at=AT)
+    tr.add_link(conn, second, tr.Link(h(1), 1, 500), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(first, "identical_outputs"), Unchecked(second, "identical_outputs"))
+    assert [e.coins for e in run.inputs if isinstance(e, Acquisition)] == [(), ()]
+
+
+def test_two_buys_linked_to_outputs_of_different_values_dont_block_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Only outputs sharing value and script are ambiguous: two buys on outputs of different value are
+    told apart by the canonical order (§2.3), and are passed."""
+    conn, ledger = db
+    chain.tx(
+        h(1),
+        100,
+        BOUGHT,
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(500, WALLET_SCRIPT, "witness_v0_keyhash"), TxOut(400, WALLET_SCRIPT, "witness_v0_keyhash")),
+    )
+    first = ev.add_event(conn, ev.Event("buy", chain.wallet, BOUGHT, 500, D("5.00")), at=AT)
+    second = ev.add_event(conn, ev.Event("buy", chain.wallet, BOUGHT, 400, D("50.00")), at=AT)
+    tr.add_link(conn, first, tr.Link(h(1), 0, 500), at=AT)
+    tr.add_link(conn, second, tr.Link(h(1), 1, 400), at=AT)
+    run = ledger.run()
+    assert run.unchecked == ()
+    assert [e.coins for e in run.inputs if isinstance(e, Acquisition)] == [
+        (Coin(f"{h(1)}:0", 500, 500),),
+        (Coin(f"{h(1)}:1", 400, 400),),
+    ]
+
+
+def _paying(chain: Chain, *outputs: TxOut) -> None:
+    """Tx 2: the wallet's coin from tx 1 (1,000 sats) spent to `outputs`."""
+    chain.tx(
+        h(2), 150, SPENT, ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash")),), outputs
+    )
+
+
+THIRD_SCRIPT = "0014" + "55" * 20  # a third wallet of the user's
+UNRECORDED = "0014" + "66" * 20  # the destination wallet's script, never imported
+
+
+@pytest.mark.parametrize("case", ["unrecorded_destination", "third_wallet"])
+def test_a_self_transfer_paying_no_output_of_its_destination_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, case: str
+) -> None:
+    """A self-transfer is paid by its destination's outputs (`_wallet_tx`). One whose transaction pays
+    none (the destination's script was never imported, or it pays a third wallet of the user's) would be
+    refused by the engine, a leaving event on no output: it blocks (`unpaid_output`) and its wallet is
+    figured by FIFO, provisionally."""
+    conn, ledger = db
+    third = ac.add_tax_account(conn, "Third wallet", "self_custody")
+    ac.add_addresses(conn, [(THIRD_SCRIPT, None)], entity_id=1, tax_account_id=third, source="manual")
+    tr.set_tracking_start(conn, third, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
+    chain.bought()
+    script = UNRECORDED if case == "unrecorded_destination" else THIRD_SCRIPT
+    _paying(chain, TxOut(600, script, "witness_v0_keyhash"), TxOut(390, WALLET_SCRIPT, "witness_v0_keyhash"))
+    move = ev.add_event(
+        conn,
+        ev.Event("self_transfer", chain.wallet, SPENT, 610, to=chain.other, fee_sats=10, txid=h(2)),
+        at=AT,
+    )
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(move, "unpaid_output"),)
+    assert wallet_txs(run) == []
+    (moved,) = run.result.moves  # by FIFO, provisionally
+    assert (moved.transfer, moved.to, moved.sats) == (str(move), str(chain.other), 600)
+
+
+def test_a_spend_whose_transaction_pays_only_the_wallets_own_scripts_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A spend's txid naming a transaction that pays only the wallet itself (a consolidation, say) has no
+    output to pay it: it blocks (`unpaid_output`) rather than stop the run, and is figured by FIFO."""
+    conn, ledger = db
+    chain.bought()
+    _paying(chain, TxOut(990, WALLET_SCRIPT, "witness_v0_keyhash"))
+    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 600, D("30.00"), txid=h(2)), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(spend, "unpaid_output"),)
+    assert wallet_txs(run) == []
+    (row,) = run.result.allocations
+    assert (row.disposal, row.sats) == (str(spend), 600)
+
+
+def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A late withdrawal choice puts the newer buy's 1,000 sats on the wallet's coin; the replay (FIFO)
+    puts 500 of each buy there. A spend of that coin to two identical outputs then traces in the real run
+    (both get the same lot) but blocks in the replay, so the replay stops at the spend's wallet
+    transaction: the run names the stored spend (ADR 0040), as `blocking` does, not the engine's id."""
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange, automatic=False)
+    ev.add_event(conn, ev.Event("buy", x, BOUGHT - timedelta(days=2), 500, D("1.00")), at=AT)
+    newer = ev.add_event(conn, ev.Event("buy", x, BOUGHT - timedelta(days=1), 1_000, D("4.00")), at=AT)
+    chain.tx(
+        h(1),
+        100,
+        BOUGHT,
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash"), TxOut(3_900, STRANGER, "witness_v0_keyhash")),
+    )
+    out = ev.add_event(conn, ev.Event("withdrawal", x, BOUGHT, 1_000, to=chain.wallet), at=AT)
+    tr.add_link(conn, out, tr.Link(h(1), 0, 1_000), at=AT)
+    ev.identify(conn, out, (ev.Choice(str(newer), 1_000),), BOUGHT + timedelta(days=1), at=AT)
+    _paying(chain, TxOut(500, STRANGER, "witness_v0_keyhash"), TxOut(500, STRANGER, "witness_v0_keyhash"))
+    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 1_000, D("30.00"), txid=h(2)), at=AT)
+    run = ledger.run()
+    assert (run.blocking, run.unchecked) == ((), ())
+    assert len(wallet_txs(run)) == 1
+    assert run.result.replay_stopped == f"tx{spend}"  # the engine's wallet transaction
+    assert run.replay_stopped == str(spend)

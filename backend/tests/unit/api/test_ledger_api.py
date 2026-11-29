@@ -419,3 +419,46 @@ def test_a_held_inheritance_is_always_long_and_a_late_gift_shows_the_standing_lo
     assert [(p["event"], p["lot"], p["always_long"], p["unknown_basis"]) for p in late["standing"]] == [
         (gift, str(inherited), True, False)
     ]
+
+
+def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world: World) -> None:
+    """A late withdrawal choice puts the newer buy's lot on the wallet's coin, the replay (FIFO) both
+    buys' lots; a spend of the coin to two identical outputs traces in the real run but blocks in the
+    replay, which stops at the spend's wallet transaction. The reply names the stored spend (ADR 0040),
+    never the engine's id for its wallet transaction (until #371's review, a 500)."""
+    script, stranger = "0014" + "11" * 20, "0014" + "33" * 20  # synthetic
+    ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
+    tip = Tip(f"{200:064x}", 200)
+    set_tip(world.db, tip)
+    keyhash = "witness_v0_keyhash"
+    bought = datetime(2024, 1, 2, 12, tzinfo=UTC)
+    funding = Tx(
+        f"{1:064x}",
+        f"{100:064x}",
+        101,
+        int(bought.timestamp()),
+        (TxIn(Outpoint(f"{99:064x}", 0), 0xFFFFFFFD, TxOut(5_000, stranger, keyhash)),),
+        (TxOut(1_000, script, keyhash), TxOut(3_900, stranger, keyhash)),
+    )
+    spending = Tx(
+        f"{2:064x}",
+        f"{150:064x}",
+        51,
+        int(datetime(2025, 3, 1, 12, tzinfo=UTC).timestamp()),
+        (TxIn(Outpoint(funding.txid, 0), 0xFFFFFFFD, TxOut(1_000, script, keyhash)),),
+        (TxOut(500, stranger, keyhash), TxOut(500, stranger, keyhash)),
+    )
+    chain_cache.put_tx(world.db, funding, 100, tip)
+    chain_cache.put_tx(world.db, spending, 150, tip)
+    exchange = ac.add_entity(world.db, "Another exchange", "exchange")
+    x = ac.add_tax_account(world.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
+    world.add("buy", x, "2023-12-31T12:00:00Z", 500, usd="1.00")
+    newer = world.add("buy", x, "2024-01-01T12:00:00Z", 1_000, usd="4.00")
+    out = world.add("withdrawal", x, "2024-01-02T12:00:00Z", 1_000, to=world.wallet)
+    tracing.add_link(world.db, out, tracing.Link(funding.txid, 0, 1_000), at=NOW)
+    world.identify(out, (newer, 1_000))  # made now: late
+    spend = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 1_000, usd="30.00", txid=spending.txid)
+    reply = world.ledger()
+    assert reply.status == 200
+    body = reply.json()
+    assert (body["blocking"], body["replay_stopped"]) == ([], spend)

@@ -867,7 +867,8 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
             for late in r.late
         ],
         "blocking": [_blocking(b) for b in run.blocking],
-        "replay_stopped": None if r.replay_stopped is None else int(r.replay_stopped),
+        # the stored event the replay stopped at (a wallet transaction's is its leaving event's, ADR 0040)
+        "replay_stopped": None if run.replay_stopped is None else int(run.replay_stopped),
     }
 
 
