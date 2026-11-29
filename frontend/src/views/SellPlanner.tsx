@@ -6,7 +6,16 @@
 // React renders every value as text (T-104); the plan is fetched from the same origin only.
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { btc, type DoxxLink, type DoxxReason, getSellPlan, type Plan, type PlannedCoin, type Point } from "../api/client";
+import {
+  btc,
+  type DoxxGroup,
+  type DoxxLink,
+  type DoxxReason,
+  getSellPlan,
+  type Plan,
+  type PlannedCoin,
+  type Point,
+} from "../api/client";
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : "Something went wrong.";
@@ -56,6 +65,9 @@ function Link({ link, name }: { link: DoxxLink; name: (id: number) => string }) 
       <span className="planner-confidence">{certain ? "Certain" : "Inferred"}</span> {name(link.entity)}:{" "}
       {REASONS[link.reason] ?? link.reason}
       {link.heuristic && <span className="planner-heuristic"> (common-input heuristic: a suggestion, not a fact)</span>}
+      {!certain && !link.heuristic && (
+        <span className="planner-heuristic"> (passed on through a transaction you flagged as mixing)</span>
+      )}
       {link.txid !== null && (
         <>
           {" "}
@@ -72,10 +84,28 @@ function Link({ link, name }: { link: DoxxLink; name: (id: number) => string }) 
   );
 }
 
+/** A group's heading (T-504, T-505): an entity is "known" only where some coin's link to it is certain;
+ * one linked only by inferred links (a heuristic, or through a mixing transaction) "may" know. An empty
+ * set is "no known link", qualified when the plan or one of its coins isn't fully covered. */
+function heading(g: DoxxGroup, complete: boolean, name: (id: number) => string): string {
+  if (g.entities.length === 0) {
+    return complete && g.utxos.every((u) => u.complete)
+      ? "No known link"
+      : "No known link (the plan isn't complete: links may be missing)";
+  }
+  const certain = new Set(g.utxos.flatMap((u) => u.links.filter((l) => l.confidence === "certain").map((l) => l.entity)));
+  const known = g.entities.filter((e) => certain.has(e));
+  const maybe = g.entities.filter((e) => !certain.has(e));
+  const parts = [];
+  if (known.length > 0) parts.push(`Known to: ${known.map(name).join(", ")}`);
+  if (maybe.length > 0) parts.push(`May be known to (inferred only): ${maybe.map(name).join(", ")}`);
+  return parts.join("; ");
+}
+
 function Coin({ coin, name }: { coin: PlannedCoin; name: (id: number) => string }) {
   return (
     <tr>
-      <td className="txid">{point(coin)}</td>
+      <td className="txid planner-outpoint">{point(coin)}</td>
       <td className="address">{coin.address ?? coin.script}</td>
       <td className="sats">{btc(coin.sats)}</td>
       <td>block {coin.height}</td>
@@ -100,12 +130,14 @@ function Coin({ coin, name }: { coin: PlannedCoin; name: (id: number) => string 
 }
 
 function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
-  const incomplete = !plan.complete || plan.incomplete.length > 0;
+  const addresses = new Map(plan.groups.flatMap((g) => g.utxos).map((u) => [u.script, u.address] as const));
   return (
     <ul id="planner-notices">
-      {incomplete && (
+      {(!plan.complete || plan.incomplete.length > 0) && (
         <li id="planner-incomplete" className="planner-notice">
-          This plan doesn't cover every address yet: links may be missing.
+          {plan.incomplete.length > 0
+            ? "This plan doesn't cover every address yet: links may be missing."
+            : "This plan isn't complete yet (see the sync status): links may be missing."}
           {plan.incomplete.length > 0 && (
             <details>
               <summary>
@@ -116,7 +148,7 @@ function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
               <ul>
                 {plan.incomplete.map((s) => (
                   <li key={s} className="txid">
-                    {plan.groups.flatMap((g) => g.utxos).find((u) => u.script === s)?.address ?? s}
+                    {addresses.get(s) ?? s}
                   </li>
                 ))}
               </ul>
@@ -164,10 +196,13 @@ function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
           </ul>
         </li>
       )}
-      <li id="planner-not-yet" className="planner-notice">
-        Not available yet: {plan.not_yet.map((f) => FIELDS[f.field] ?? f.field).join(" and ")}. They need each
-        coin's lots, which come with coin tracing (#{plan.not_yet[0]?.issue ?? 293}), so no figures are shown.
-      </li>
+      {plan.not_yet.length > 0 && (
+        <li id="planner-not-yet" className="planner-notice">
+          Not available yet:{" "}
+          {plan.not_yet.map((f) => `${FIELDS[f.field] ?? f.field} (#${f.issue})`).join(" and ")}. They need each
+          coin's lots, which come with coin tracing, so no figures are shown.
+        </li>
+      )}
     </ul>
   );
 }
@@ -226,12 +261,16 @@ export function SellPlanner({ session }: { session: string }) {
       {plan !== null && (
         <>
           <Notices plan={plan} name={name} />
-          {plan.groups.length === 0 && <p id="planner-empty">No unspent outputs as of the last sync.</p>}
+          {plan.groups.length === 0 && (
+            <p id="planner-empty">
+              {plan.complete
+                ? "No unspent outputs as of the last sync."
+                : "No unspent outputs found so far: this plan doesn't cover everything yet, so there may be some."}
+            </p>
+          )}
           {plan.groups.map((g) => (
             <section key={g.entities.join(",") || "none"} className="planner-group">
-              <h3 className="planner-set">
-                {g.entities.length === 0 ? "No known link" : `Known to: ${g.entities.map(name).join(", ")}`}
-              </h3>
+              <h3 className="planner-set">{heading(g, plan.complete, name)}</h3>
               <p className="planner-group-total">
                 {btc(g.sats)} BTC in {g.utxos.length === 1 ? "1 output" : `${g.utxos.length} outputs`}
               </p>

@@ -92,13 +92,18 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     const linked = groups.filter({ has: page.locator(".planner-set", { hasText: "Known to: An exchange" }) });
     await expect(linked).toHaveCount(1);
     await expect(groups.filter({ has: page.locator(".planner-set", { hasText: "No known link" }) })).toHaveCount(0);
-    const coin = linked.locator(".planner-utxos tbody tr", { hasText: outpoint });
+    // the withdrawn coin's own row (every reuse link names this outpoint as its source)
+    const coin = linked.locator(".planner-utxos tbody tr", {
+      has: page.locator("td.planner-outpoint", { hasText: new RegExp(`^${outpoint}$`) }),
+    });
+    await expect(coin).toHaveCount(1);
     const received = coin.locator(".planner-link", { hasText: "received from them" });
     await expect(received).toHaveCount(1);
     await expect(received).toHaveClass(/planner-certain/);
     await expect(received.locator(".planner-confidence")).toHaveText("Certain");
     await expect(received).toContainText("An exchange");
     await expect(page.locator("#planner-unmatched")).toHaveCount(0); // the withdrawal paid the wallet's coin
+    await expect(page.locator("#sell-planner")).not.toContainText(/private|clean/i); // linked, too (T-505)
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);
