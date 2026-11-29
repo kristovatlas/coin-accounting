@@ -131,6 +131,11 @@ def mixing(conn: sqlite3.Connection, txid: str) -> bool | None:
     return None if row is None else bool(row[0])
 
 
+def mixing_txids(conn: sqlite3.Connection) -> frozenset[str]:
+    """Every txid flagged mixing, in one read (`mixing` reads one)."""
+    return frozenset(str(t) for (t,) in conn.execute("SELECT txid FROM tx_flag WHERE mixing = 1"))
+
+
 def changes(conn: sqlite3.Connection, of: tuple[str, str] | None = None) -> list[Change]:
     """The change log, oldest first; or one `(kind, subject)`'s. The kind matters: a 32-byte script
     and a txid look alike."""

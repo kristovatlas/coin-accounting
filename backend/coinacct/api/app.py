@@ -53,8 +53,11 @@ Routes:
   doxx set (the identity-knowing entities that can link them; empty: no known link), each link with
   its confidence, reason, transaction, source coin and whether it rests on the cluster heuristic; the
   receipts the graph suggests and no event records; recorded receipts the engine couldn't apply; the
-  transactions the cache doesn't hold whole (links through them may be missing); withdrawals that
-  match no output; and the fields it doesn't have yet (`not_yet`: basis and holding period, #293).
+  transactions the cache doesn't hold (`uncached`) or holds without an input's spent coin
+  (`partial`): links through them may be missing; the owned scripts not scanned through `as_of`
+  (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
+  those naming no transaction; and the fields it doesn't have yet (`not_yet`: basis and holding
+  period, #293).
   A refusal is a 422 with a fixed message, a busy DB 503.
 
 FastAPI's docs, OpenAPI schema and default validation errors are off: the docs page loads
@@ -887,6 +890,7 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
     return {
         "as_of": _tip(plan.as_of),
         "catching_up": plan.catching_up,
+        "complete": plan.complete,
         "entities": [{"id": k, "name": name} for k, name in plan.entities.items()],
         "groups": [
             {
@@ -923,7 +927,10 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
         ],
         "unresolved": [{**_point(u.outpoint), "entity": u.entity_id, "why": u.why} for u in plan.unresolved],
         "uncached": list(plan.uncached),
+        "partial": list(plan.partial),
+        "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
         "unmatched_events": list(plan.unmatched),
+        "withdrawals_without_txid": list(plan.withdrawals_without_txid),
         "not_yet": [{"field": name, "issue": 293} for name in doxx_service.NOT_YET],
     }
 

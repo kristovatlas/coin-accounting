@@ -18,7 +18,7 @@ from coinacct.services.startup import NodeStatus
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import DataDir, open_data_dir
 from coinacct.storage.db import DbBusy, open_db, open_reader
-from tests.unit.services.test_doxx import TIP, build, h
+from tests.unit.services.test_doxx import MINE, TIP, build, cover, damage_cached_tx, h
 
 from .asgi import PORT, Reply, call
 
@@ -101,6 +101,9 @@ def test_suggestions_unresolved_and_what_is_missing_come_too(data: DataDir) -> N
     assert body["unresolved"] == [{"txid": h(13), "vout": 0, "entity": ids["y"], "why": "not_identity"}]
     assert body["uncached"] == [h(1), h(3), h(5), h(10), h(13)]
     assert body["unmatched_events"] == [ids["unmatched"]]
+    assert body["partial"] == [] and body["withdrawals_without_txid"] == []
+    assert body["incomplete"] == sorted(MINE.values())  # nothing scanned in this story (T-511)
+    assert (body["complete"], body["catching_up"]) == (False, False)
     assert body["not_yet"] == [{"field": "basis", "issue": 293}, {"field": "holding_period", "issue": 293}]
 
 
@@ -112,6 +115,8 @@ def test_with_nothing_imported_the_reply_is_empty(data: DataDir) -> None:
     body = call(app, "GET", PATH, headers=auth).json()
     assert body["groups"] == [] and body["entities"] == [] and body["suggestions"] == []
     assert (body["as_of"], body["catching_up"], body["uncached"]) == (None, False, [])
+    assert (body["complete"], body["incomplete"], body["partial"]) == (False, [], [])
+    assert (body["unmatched_events"], body["withdrawals_without_txid"]) == ([], [])
     assert [n["field"] for n in body["not_yet"]] == ["basis", "holding_period"]
 
 
@@ -134,6 +139,30 @@ def test_an_engine_refusal_is_a_fixed_422_without_chain_data_t403(
     reply, _ = plan_of(data)
     assert reply.status == 422
     assert reply.json() == {"error": "the cached chain data doesn't form one history; sync again"}
+
+
+def test_a_fully_scanned_plan_is_complete(data: DataDir) -> None:
+    w = build(data)
+    try:
+        cover(w.conn)
+        app, auth = app_with(w.planner)
+        body = call(app, "GET", PATH, headers=auth).json()
+    finally:
+        w.conn.close()
+    assert (body["complete"], body["incomplete"]) == (True, [])
+    assert {u["complete"] for g in body["groups"] for u in g["utxos"]} == {True}
+
+
+def test_a_damaged_cache_is_a_fixed_422_without_chain_data_t403(data: DataDir) -> None:
+    w = build(data)
+    try:
+        damage_cached_tx(w.conn, h(6))
+        app, auth = app_with(w.planner)
+        reply = call(app, "GET", PATH, headers=auth)
+    finally:
+        w.conn.close()
+    assert reply.status == 422
+    assert reply.json() == {"error": "the user DB can't be used right now; see the log"}
 
 
 def test_without_the_service_there_is_no_route(data: DataDir) -> None:

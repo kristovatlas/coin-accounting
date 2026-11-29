@@ -16,7 +16,7 @@ from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.doxx import engine
 from coinacct.services import doxx as service
 from coinacct.services.doxx import Link, Plan, Planner
-from coinacct.services.imports import Busy, ImportRefused
+from coinacct.services.imports import Busy, ImportRefused, subjects
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
@@ -24,7 +24,7 @@ from coinacct.storage import tags
 from coinacct.storage.accounts import ME
 from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import DataDir, open_data_dir
-from coinacct.storage.db import DbBusy, open_db, open_reader
+from coinacct.storage.db import DbBusy, DbError, open_db, open_reader
 
 TIP = Tip(f"{500:064x}", 500)
 AT = "2026-11-29T12:00:00+00:00"
@@ -198,7 +198,7 @@ def test_a_co_spend_doxxes_the_cluster_as_inferred_and_heuristic_t504(world: Wor
     ]  # the co-spend tx6, from A's coin spent in it
 
 
-def test_a_mixing_transaction_passes_its_inputs_sets_on_only_as_inferred(world: World, data: DataDir) -> None:
+def test_a_mixing_transaction_passes_its_inputs_sets_on_only_as_inferred(world: World) -> None:
     _, links = by_coin(world.planner.plan())[op(7, 1)]
     assert {(link.confidence, link.reason, link.txid, link.heuristic) for link in links} == {
         ("inferred", "change_of", h(7), False)
@@ -255,7 +255,8 @@ def test_with_nothing_imported_the_plan_is_empty(data: DataDir) -> None:
         (),
         (),
     )
-    assert (plan.as_of, plan.catching_up, plan.entities) == (None, False, {})
+    assert (plan.partial, plan.incomplete, plan.withdrawals_without_txid) == ((), (), ())
+    assert (plan.as_of, plan.catching_up, plan.complete, plan.entities) == (None, False, False, {})
 
 
 def test_an_engine_refusal_is_a_fixed_refusal_t403(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -305,3 +306,224 @@ def test_only_a_withdrawal_names_a_payer(world: World) -> None:
     plan = world.planner.plan()
     assert plan.unmatched == (world.unmatched,)
     assert by_coin(plan)[op(10, 0)] == ((), ())
+
+
+AHEAD = Tip(h(600), 600)  # a newer tip a catch-up is working towards
+
+
+def cover(conn: sqlite3.Connection, *, short: str | None = None) -> None:
+    """Scan every subject through TIP, except the one holding `short`, scanned only to height 400."""
+    for scan in subjects(conn):
+        stop = 400 if short is not None and f"raw({short})" in scan.scanobjects else TIP.height
+        cc.extend_coverage(conn, cc.Coverage(scan.subject, 0, stop, h(stop)), TIP)
+
+
+def test_an_empty_script_is_an_address_like_any_other(world: World) -> None:
+    """An empty scriptPubKey (valid on chain) in a cached transaction, and spent by another: the engine
+    gets a non-empty key for it, so the plan still builds."""
+    cc.put_activity(
+        world.conn,
+        [receive("N", 30, 1, 190), receive("L", 31, 0, 195)],
+        TIP,
+    )
+    paying = Tx(
+        h(30),
+        h(190),
+        TIP.height - 190 + 1,
+        1_700_000_000,
+        (TxIn(op(903, 0), 0xFFFFFFFD, TxOut(100_000, THEIRS, "witness_v0_keyhash")),),  # fee >= 0
+        (TxOut(1_000, "", "nonstandard"), out(MINE["N"])),
+    )
+    cc.put_tx(world.conn, paying, 190, TIP)
+    spending = Tx(
+        h(31),
+        h(195),
+        TIP.height - 195 + 1,
+        1_700_000_000,
+        (TxIn(op(30, 0), 0xFFFFFFFD, TxOut(1_000, "", "nonstandard")),),
+        (TxOut(900, MINE["L"], "witness_v0_keyhash"),),
+    )
+    cc.put_tx(world.conn, spending, 195, TIP)
+    plan = world.planner.plan()
+    assert by_coin(plan)[op(30, 1)] == ((), ()) and by_coin(plan)[op(31, 0)] == ((), ())
+    assert h(30) not in plan.uncached and h(31) not in plan.uncached
+
+
+def test_owned_scripts_not_scanned_through_as_of_are_listed_t511(world: World) -> None:
+    """Nothing scanned yet: every owned script is incomplete, so are its coins, and so is the plan."""
+    plan = world.planner.plan()
+    assert plan.incomplete == tuple(sorted(MINE.values()))
+    assert plan.complete is False and plan.catching_up is False
+    assert {c.utxo.complete for g in plan.groups for c in g.coins} == {False}
+
+
+def test_a_script_scanned_short_of_as_of_makes_the_plan_incomplete_t511(world: World) -> None:
+    """One subject scanned only part way (a stopped scan, or one just imported at the same tip): its
+    owned scripts are listed, though no catch-up is under way."""
+    cover(world.conn, short=MINE["K"])
+    plan = world.planner.plan()
+    short = next(scan for scan in subjects(world.conn) if f"raw({MINE['K']})" in scan.scanobjects)
+    owned = {f"raw({s})" for s in MINE.values()}
+    assert plan.incomplete == tuple(sorted(o[4:-1] for o in short.scanobjects if o in owned))
+    assert MINE["K"] in plan.incomplete and len(plan.incomplete) < len(MINE)
+    assert (plan.complete, plan.catching_up) == (False, False)
+    assert by_coin(plan)[op(11, 0)] == ((), ())
+    assert next(c.utxo.complete for g in plan.groups for c in g.coins if c.utxo.txid == h(11)) is False
+
+
+def test_with_every_script_scanned_through_as_of_the_plan_is_complete(world: World) -> None:
+    cover(world.conn)
+    plan = world.planner.plan()
+    assert (plan.incomplete, plan.complete, plan.catching_up) == ((), True, False)
+    assert {c.utxo.complete for g in plan.groups for c in g.coins} == {True}
+
+
+def test_a_catch_up_under_way_makes_the_plan_incomplete(world: World) -> None:
+    cover(world.conn)
+    cc.set_scan_target(world.conn, AHEAD)
+    plan = world.planner.plan()
+    assert (plan.incomplete, plan.complete, plan.catching_up) == ((), False, True)
+
+
+def test_a_cached_transaction_missing_a_spent_coin_is_listed_as_partial_t511(world: World) -> None:
+    cc.put_activity(world.conn, [receive("N", 32, 0, 195)], TIP)
+    tx = Tx(
+        h(32),
+        h(195),
+        TIP.height - 195 + 1,
+        1_700_000_000,
+        (TxIn(op(904, 0), 0xFFFFFFFD, None),),  # the coin it spends isn't in the cache
+        (out(MINE["N"]),),
+    )
+    cc.put_tx(world.conn, tx, 195, TIP)
+    plan = world.planner.plan()
+    assert plan.partial == (h(32),)
+    assert h(32) not in plan.uncached
+
+
+def test_the_world_has_no_partial_transactions(world: World) -> None:
+    assert world.planner.plan().partial == ()
+
+
+def test_activity_naming_another_script_than_the_cached_output_is_refused_t408(world: World) -> None:
+    cc.put_activity(world.conn, [receive("N", 33, 0, 195)], TIP)
+    cc.put_tx(world.conn, cached(33, 195, [(op(905, 0), THEIRS)], [THEIRS]), 195, TIP)
+    with pytest.raises(ImportRefused) as refused:
+        world.planner.plan()
+    assert str(refused.value) == service.DAMAGED
+
+
+def test_activity_naming_another_spend_than_the_cached_input_is_refused_t408(world: World) -> None:
+    cc.put_activity(world.conn, [spend("N", 34, 0, 195, op(10, 0))], TIP)
+    cc.put_tx(world.conn, cached(34, 195, [(op(906, 0), MINE["N"])], [THEIRS]), 195, TIP)
+    with pytest.raises(ImportRefused) as refused:
+        world.planner.plan()
+    assert str(refused.value) == service.DAMAGED
+
+
+def test_a_withdrawal_naming_no_transaction_is_listed_t511(world: World) -> None:
+    accounts = {a.name: a.id for a in ac.tax_accounts(world.conn)}
+    moment = datetime(2025, 1, 1, tzinfo=UTC)
+    listed = ev.add_event(
+        world.conn, ev.Event("withdrawal", accounts["At X"], moment, 10_000, to=accounts["Wallet"]), at=AT
+    )
+    ev.add_event(  # into another custodian's account: no owned output to link
+        world.conn, ev.Event("withdrawal", accounts["At X"], moment, 10_000, to=accounts["At Y"]), at=AT
+    )
+    plan = world.planner.plan()
+    assert plan.withdrawals_without_txid == (listed,)
+    assert plan.unmatched == (world.unmatched,)
+
+
+def test_a_payment_to_a_tagged_address_shows_in_an_uncached_transaction_t511(data: DataDir) -> None:
+    """tx2 isn't cached, but the employer's tagged address is scanned too, so its receive there shows
+    the payment: B gets the employer's paid-to link. A tagged address's activity in a transaction that
+    touches none of the user's scripts adds nothing."""
+    w = build(data, cache_payment=False)
+    try:
+        employer_receive = cc.Activity("receive", EMPLOYER, h(2), 0, 10_000, h(110), 110)
+        elsewhere = cc.Activity("receive", EMPLOYER, h(40), 0, 10_000, h(190), 190)
+        cc.put_activity(w.conn, [employer_receive, elsewhere], TIP)
+        plan = w.planner.plan()
+        assert by_coin(plan)[op(2, 1)][0] == tuple(sorted((w.exchange, w.employer)))
+        assert (w.employer, "certain", "change_of") in {
+            (link.entity_id, link.confidence, link.reason) for link in by_coin(plan)[op(2, 1)][1]
+        }
+        assert h(2) in plan.uncached and h(40) not in plan.uncached
+    finally:
+        w.conn.close()
+
+
+def test_an_untagged_payees_activity_isnt_read(data: DataDir) -> None:
+    """A script nobody tagged isn't the user DB's: its rows (if any) aren't read, so the payee stays
+    hidden."""
+    w = build(data, cache_payment=False)
+    try:
+        cc.put_activity(w.conn, [cc.Activity("receive", THEIRS, h(2), 0, 10_000, h(110), 110)], TIP)
+        assert by_coin(w.planner.plan())[op(2, 1)][0] == (w.exchange,)
+    finally:
+        w.conn.close()
+
+
+def test_a_withdrawal_between_custodians_is_never_unmatched(world: World) -> None:
+    accounts = {a.name: a.id for a in ac.tax_accounts(world.conn)}
+    moment = datetime(2025, 1, 1, tzinfo=UTC)
+    event = ev.Event("withdrawal", accounts["At X"], moment, 10_000, to=accounts["At Y"], txid=h(98))
+    ev.add_event(world.conn, event, at=AT)
+    assert world.planner.plan().unmatched == (world.unmatched,)
+
+
+def test_before_a_sync_has_finished_no_withdrawal_is_unmatched(data: DataDir) -> None:
+    conn = open_db(data)
+    try:
+        record_chain(conn, "regtest")
+        wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+        exchange = ac.add_entity(conn, "Exchange X", "exchange")
+        at_x = ac.add_tax_account(conn, "At X", "custodial", entity_id=exchange)
+        moment = datetime(2025, 1, 1, tzinfo=UTC)
+        ev.add_event(conn, ev.Event("withdrawal", at_x, moment, 10_000, to=wallet, txid=h(99)), at=AT)
+        plan = Planner(lambda: open_reader(data)).plan()
+        assert (plan.as_of, plan.unmatched) == (None, ())
+    finally:
+        conn.close()
+
+
+def test_a_withdrawal_the_cache_shows_only_above_as_of_isnt_unmatched(world: World) -> None:
+    """A catch-up has found tx41 above `as_of`: not settled yet, so not unmatched. A withdrawal whose
+    transaction the cache doesn't show at all (no height known) stays listed."""
+    cc.set_scan_target(world.conn, AHEAD)
+    cc.put_activity(world.conn, [receive("N", 41, 0, 550)], AHEAD)
+    accounts = {a.name: a.id for a in ac.tax_accounts(world.conn)}
+    moment = datetime(2025, 1, 1, tzinfo=UTC)
+    event = ev.Event("withdrawal", accounts["At X"], moment, 10_000, to=accounts["Wallet"], txid=h(41))
+    ev.add_event(world.conn, event, at=AT)
+    plan = world.planner.plan()
+    assert plan.catching_up is True
+    assert plan.unmatched == (world.unmatched,)
+
+
+def test_events_the_db_cant_read_are_a_fixed_refusal_t408(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def damaged(conn: sqlite3.Connection) -> list[ev.Stored]:
+        raise ev.EventError("a stored event is damaged (T-408)")
+
+    monkeypatch.setattr(ev, "events", damaged)
+    with pytest.raises(ImportRefused) as refused:
+        world.planner.plan()
+    assert str(refused.value) == "a stored event is damaged (T-408)"
+
+
+def damage_cached_tx(conn: sqlite3.Connection, txid: str) -> None:
+    """What only an edit outside the app could write: a cached transaction the decoder refuses."""
+    conn.execute("UPDATE tx_cache SET data = '{}' WHERE txid = ?", (txid,))
+    conn.commit()
+
+
+def test_a_damaged_cached_transaction_is_a_fixed_refusal_t408(world: World) -> None:
+    damage_cached_tx(world.conn, h(6))
+    with pytest.raises(DbError):
+        cc.get_tx(world.conn, h(6), h(140))
+    with pytest.raises(ImportRefused) as refused:
+        world.planner.plan()
+    assert str(refused.value) == "the user DB can't be used right now; see the log"
