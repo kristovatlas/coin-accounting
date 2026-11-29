@@ -227,9 +227,10 @@ class Traced:
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
-    """The one cached copy of `txid` with every input's spent output, or None."""
+    """The one cached copy of `txid` with every input's spent output (`Tx.whole`), or None. The chain
+    sync's caching step asks again for a txid whose only copy isn't whole (`services.named_txs`)."""
     copies = () if txid is None else txs.get(txid, ())
-    if len(copies) != 1 or any(i.prevout is None or i.spent is None for i in copies[0].inputs):
+    if len(copies) != 1 or not copies[0].whole:
         return None
     return copies[0]
 

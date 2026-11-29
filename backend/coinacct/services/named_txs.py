@@ -6,9 +6,12 @@ cache (`services.ledger`). The graph view caches the transactions the user opens
 of every chain sync (`services.chain_sync.sync`), caches the rest of what the ledger needs:
 
 - **What:** the txid of every stored leaving event of a self-custody account, and of every lot link
-  (`storage.tracing`), read in one snapshot. A txid with a cached copy is skipped: a row is written
-  once (`storage.chain_cache`), so asking again could add nothing.
-- **How:** through `chain/txs`, as the graph view fetches (F1 only, architecture §5): by `txindex`,
+  (`storage.tracing`), read in one snapshot. A txid is skipped once the cache holds a copy the
+  ledger can use (`Tx.whole`, as `services.ledger` reads it), or a coinbase, which never is whole and
+  which the ledger blocks as a link anyway (`bad_link`): asking again could add nothing. A copy
+  missing spent outputs (one an older graph view cached as Core sent it) is asked for again, and
+  the filled-in copy completes its row (`storage.chain_cache.put_tx`).
+- **How:** through `chain/txs`, as the graph view fetches (F2 only, architecture §5): by `txindex`,
   without a block hash, with the inputs' spent outputs filled in where Core left them out
   (`fill_prevouts`), so the copy is whole. Only a confirmed transaction in the active chain is cached;
   one in the mempool never is (T-207), and is asked again at the next sync.
@@ -34,13 +37,13 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final
 
 from coinacct.chain import reorg, txs
 from coinacct.chain.txs import ChainRpc, NodeError
-from coinacct.domain.chain import is_hash
+from coinacct.domain.chain import Tx, is_hash
 from coinacct.storage import accounts, chain_cache, events, tracing
 from coinacct.storage.chain_state import Tip
 from coinacct.storage.db import Connection, DbError, hold
@@ -76,9 +79,9 @@ def _never() -> bool:
 
 
 def named_txids(conn: Connection) -> list[str]:
-    """The txids the ledger looks up that the chain cache has no copy of, sorted, in one snapshot (a
-    deferred transaction on the writer, under its lock, architecture §3): every leaving event's of a
-    self-custody account, and every lot link's."""
+    """The txids the ledger looks up that the chain cache has no usable copy of (`_settled`), sorted,
+    in one snapshot (a deferred transaction on the writer, under its lock, architecture §3): every
+    leaving event's of a self-custody account, and every lot link's."""
     with hold(conn):
         conn.execute("BEGIN")
         try:
@@ -92,9 +95,16 @@ def named_txids(conn: Connection) -> list[str]:
                 and s.event.txid is not None
             }
             named |= {h.link.txid for held in tracing.all_links(conn, stored).values() for h in held}
-            return sorted(t for t in named if is_hash(t) and not chain_cache.cached_txs(conn, t))
+            return sorted(t for t in named if is_hash(t) and not _settled(chain_cache.cached_txs(conn, t)))
         finally:
             conn.execute("COMMIT")
+
+
+def _settled(copies: Sequence[Tx]) -> bool:
+    """Whether fetching the transaction again could add nothing: it is cached, and every copy is
+    whole (`Tx.whole`, the ledger's test) or a coinbase, which never is (two copies are only ever
+    BIP30's duplicate coinbases)."""
+    return bool(copies) and all(c.whole or c.coinbase for c in copies)
 
 
 def cache_named(

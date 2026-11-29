@@ -200,6 +200,32 @@ def test_a_transaction_already_cached_isnt_asked_for_again(
     assert chain.fetched() == [SPEND]
 
 
+def test_a_copy_cached_without_spent_outputs_is_asked_for_again_and_completed_t508(
+    conn: sqlite3.Connection,
+) -> None:
+    """A copy the graph view cached as Core sent it, missing a spent output, is one the ledger can't
+    use (`Tx.whole`): the sync asks for it again and completes the row in place (`put_tx`)."""
+    cc.put_tx(conn, tx(LINKED, spent=False), 400, TIP)
+    cc.put_tx(conn, tx(SPEND, height=450), 450, TIP)  # whole: not asked for
+    assert named_txids(conn) == [LINKED]
+    node = TxNode(TIP_HEIGHT, {LINKED: tx(LINKED), SPEND: tx(SPEND, height=450)})
+    result = chain_sync.sync(node, conn, [])
+    assert result.named == NamedTxs(cached=1)
+    assert [p[0] for m, p in node.calls if m == "getrawtransaction"] == [LINKED]
+    assert whole(conn, LINKED) and cc.cached_txs(conn, LINKED) == [tx(LINKED)]
+    assert named_txids(conn) == []
+
+
+def test_a_cached_coinbase_isnt_asked_for_again(conn: sqlite3.Connection) -> None:
+    """A coinbase is never whole, having nothing to spend: asking again could add nothing, so it isn't
+    fetched every sync (the ledger blocks a link to it as `bad_link`)."""
+    t = tx(LINKED)
+    coinbase = Tx(t.txid, t.blockhash, t.confirmations, t.block_time, (TxIn(None, 0xFFFFFFFF),), t.outputs)
+    assert coinbase.coinbase and not coinbase.whole
+    cc.put_tx(conn, coinbase, 400, TIP)
+    assert named_txids(conn) == [SPEND]
+
+
 @pytest.mark.parametrize(
     "tips",
     [

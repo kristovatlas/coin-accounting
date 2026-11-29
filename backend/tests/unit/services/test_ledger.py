@@ -1181,3 +1181,29 @@ def test_after_a_sync_a_wallet_spend_is_traced_not_blocked_t508(
     assert (after.unchecked, after.blocking) == ((), ())
     (wtx,) = wallet_txs(after)
     assert wtx.txid == h(2)
+
+
+def test_a_spend_cached_without_its_spent_outputs_is_completed_by_a_sync_and_traced_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The graph view had cached both transactions as Core sent them, without their spent outputs: the
+    ledger can't use them (`no_transaction`) until a sync asks for them again and completes the rows
+    in place (#372), and the spend is then traced."""
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    known = {txid: cc.cached_txs(conn, txid)[0] for txid in (h(1), h(2))}
+    conn.execute("DELETE FROM tx_cache")
+    for t, height in ((known[h(1)], 100), (known[h(2)], 150)):
+        inputs = tuple(TxIn(i.prevout, i.sequence) for i in t.inputs)
+        partial = Tx(t.txid, t.blockhash, t.confirmations, t.block_time, inputs, t.outputs)
+        cc.put_tx(conn, partial, height, chain.tip)
+    before = ledger.run()
+    assert Unchecked(spend, "no_transaction") in before.unchecked and wallet_txs(before) == []
+    result = chain_sync.sync(ChainNode(known), conn, [])
+    assert result.named is not None and result.named.cached == 2
+    assert [cc.cached_txs(conn, txid) for txid in (h(1), h(2))] == [[known[h(1)]], [known[h(2)]]]
+    after = ledger.run()
+    assert (after.unchecked, after.blocking) == ((), ())
+    (wtx,) = wallet_txs(after)
+    assert wtx.txid == h(2)
