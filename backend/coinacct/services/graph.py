@@ -6,9 +6,10 @@ or from a transaction backward through its inputs to the transactions that creat
 is one call here.
 
 - **A transaction** (`tx`): from the chain cache when it holds it; otherwise, online, from the node
-  (`chain.txs.fetch_tx`, with the block hash for a confirmed transaction: BIP30, T-208). An
-  unconfirmed transaction gets its spent outputs from its parents (`fill_prevouts`) and is never
-  cached: the mempool is ephemeral (T-207).
+  (`chain.txs.fetch_tx`, with the block hash for a confirmed transaction: BIP30, T-208). Spent
+  outputs Core left out (always, for an unconfirmed transaction) come from the parents
+  (`fill_prevouts`). An unconfirmed transaction is never cached: the mempool is ephemeral (T-207);
+  a confirmed one is cached only with every spent output.
 - **What spent an output** (`spender`): an unspendable output (OP_RETURN, or the earlier copy of a
   BIP30 duplicate coinbase, T-208) is terminal without asking the node. Otherwise a confirmed spend
   comes from the cache when it holds one. Online, the node answers everything else
@@ -158,9 +159,11 @@ class Graph:
 
     def _fetch(self, txid: str, blockhash: str | None, *, prevouts: bool = True) -> Tx:
         """The transaction from the cache, or from the node (and cached if confirmed, at a still tip).
-        `prevouts=False` skips fetching an unconfirmed transaction's parents, for callers that only
-        need its outputs (T-205). Without a block hash, a confirmed transaction is the one `txindex`
-        resolves to, which is in the active chain; the tip checks below guard its height."""
+        `prevouts=False` skips fetching the parents of a transaction Core sent without its spent
+        outputs (as a rule, only an unconfirmed one), for callers that only need its outputs (T-205);
+        such a confirmed copy isn't cached, so no cached row lacks them (`storage.chain_cache.put_tx`).
+        Without a block hash, a confirmed transaction is the one `txindex` resolves to, which is in the
+        active chain; the tip checks below guard its height."""
         if blockhash is not None:
             cached = self._read(lambda r: chain_cache.get_tx(r, txid, blockhash))
             if cached is not None:
@@ -174,8 +177,11 @@ class Graph:
                 raise NotFound("the node has no such transaction in its active chain")
             if not tx.confirmed:  # the mempool is never cached (T-207)
                 return txs.fill_prevouts(rpc, tx) if prevouts else tx
+            if prevouts and not tx.prevouts_known:  # Core sends them for a confirmed one, as a rule
+                tx = txs.fill_prevouts(rpc, tx)
             after = reorg.node_tip(rpc)
-        if before == after and tx.blockhash is not None:
+        # Only a copy with every spent output is cached, so the ledger can use it (`Tx.whole`).
+        if before == after and tx.blockhash is not None and tx.prevouts_known:
             height = after.height - tx.confirmations + 1
             self._cache(lambda w: chain_cache.put_tx(w, tx, height, after))
         return tx

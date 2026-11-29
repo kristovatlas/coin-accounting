@@ -38,9 +38,10 @@ run (THREAT_MODEL T-501, T-507, T-508).
     whatever the account's mode (#315's note on #293). A spend that can't be traced leaves its
     account out of this run's coin-traced wallets, so the account is figured by FIFO, provisionally,
     and the spend blocks: one with no txid, or whose transaction isn't in the chain cache whole
-    (`no_transaction`; the cache holds a transaction once the graph view has opened it, and caching
-    the ones events and links name is #372); two or more leaving events naming one transaction
-    (`shared_transaction`, §3's more than one leaving event, or several accounts); a deposit or
+    (`no_transaction`; every chain sync caches the confirmed transactions events and links name, a
+    bounded number per sync, `services.named_txs`, and the graph view those it opens); two or more
+    leaving events naming one transaction (`shared_transaction`, §3's more than one leaving event,
+    or several accounts); a deposit or
     self-transfer whose fee isn't its transaction's (`fee_mismatch`, ADR 0043); and one none of whose
     transaction's outputs would pay it (`unpaid_output`: a self-transfer's destination script isn't
     recorded, say, or the transaction pays only the wallet's own scripts). A wallet whose recorded
@@ -203,7 +204,7 @@ class Unchecked:
     `unconfirmed`: the transaction it names has fewer than `CONFIRMATIONS`. The rest are a spend from a
     self-custody account that can't be traced, so the account isn't coin-traced in this run and its
     figures are FIFO's, provisionally: `no_transaction`, its transaction isn't in the chain cache whole
-    (it is cached once the graph view opens it; caching the ones events name is #372);
+    (the chain sync caches it once it is confirmed and the node has it, `services.named_txs`);
     `shared_transaction`, another leaving event names its transaction (§3); `fee_mismatch`, a deposit's
     or self-transfer's fee isn't its transaction's (ADR 0043); `unpaid_output`, no output of its
     transaction would pay it (`_pays`), so the engine would refuse it (§2); `other_method`, its wallet's
@@ -228,9 +229,10 @@ class Traced:
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
-    """The one cached copy of `txid` with every input's spent output, or None."""
+    """The one cached copy of `txid` with every input's spent output (`Tx.whole`), or None. The chain
+    sync's caching step asks again for a txid whose only copy isn't whole (`services.named_txs`)."""
     copies = () if txid is None else txs.get(txid, ())
-    if len(copies) != 1 or any(i.prevout is None or i.spent is None for i in copies[0].inputs):
+    if len(copies) != 1 or not copies[0].whole:
         return None
     return copies[0]
 

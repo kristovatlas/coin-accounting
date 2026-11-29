@@ -9,11 +9,13 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
+from coinacct.services import chain_sync
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
     CONFIRMATIONS,
@@ -36,6 +38,7 @@ from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
 from coinacct.tax import engine
 from coinacct.tax.engine import Acquisition, Coin, Disposal, Pick, Spent, Transfer, Untraced, WalletTx
+from tests.unit.services.test_named_txs import core_json
 
 AT = "2026-10-14T12:00:00+00:00"
 D = Decimal
@@ -1220,3 +1223,75 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(
     assert len(wallet_txs(run)) == 1
     assert run.result.replay_stopped == f"tx{spend}"  # the engine's wallet transaction
     assert run.replay_stopped == str(spend)
+
+
+class ChainNode:
+    """A node holding `Chain`'s blocks, which answers `getrawtransaction` from `known` (#372)."""
+
+    def __init__(self, known: dict[str, Tx]) -> None:
+        self.known = known
+
+    def call(self, method: str, params: Any = ()) -> Any:
+        if method == "getblockchaininfo":
+            return {"initialblockdownload": False, "blocks": Chain.TIP_HEIGHT, "headers": Chain.TIP_HEIGHT}
+        if method == "getbestblockhash":
+            return h(10_000 + Chain.TIP_HEIGHT)
+        if method == "getblockheader":
+            height = int(params[0], 16) - 10_000
+            prev = {"previousblockhash": h(10_000 + height - 1)} if height else {}
+            return {
+                "hash": params[0],
+                "height": height,
+                "confirmations": Chain.TIP_HEIGHT - height + 1,
+                **prev,
+            }
+        if method == "getrawtransaction":
+            return core_json(self.known[params[0]])
+        raise AssertionError(method)
+
+
+def test_after_a_sync_a_wallet_spend_is_traced_not_blocked_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """With nothing cached by the graph view, the spend blocks (`no_transaction`), leaving its wallet
+    out; the sync caches the transactions the spend and the buy's link name (#372), and the spend is
+    then traced, on the linked coin."""
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    known = {txid: cc.cached_txs(conn, txid)[0] for txid in (h(1), h(2))}
+    conn.execute("DELETE FROM tx_cache")  # as if the graph view had never opened them
+    before = ledger.run()
+    assert Unchecked(spend, "no_transaction") in before.unchecked and wallet_txs(before) == []
+    result = chain_sync.sync(ChainNode(known), conn, [])
+    assert result.named is not None and result.named.cached == 2
+    after = ledger.run()
+    assert (after.unchecked, after.blocking) == ((), ())
+    (wtx,) = wallet_txs(after)
+    assert wtx.txid == h(2)
+
+
+def test_a_spend_cached_without_its_spent_outputs_is_completed_by_a_sync_and_traced_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The graph view had cached both transactions as Core sent them, without their spent outputs: the
+    ledger can't use them (`no_transaction`) until a sync asks for them again and completes the rows
+    in place (#372), and the spend is then traced."""
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    known = {txid: cc.cached_txs(conn, txid)[0] for txid in (h(1), h(2))}
+    conn.execute("DELETE FROM tx_cache")
+    for t, height in ((known[h(1)], 100), (known[h(2)], 150)):
+        inputs = tuple(TxIn(i.prevout, i.sequence) for i in t.inputs)
+        partial = Tx(t.txid, t.blockhash, t.confirmations, t.block_time, inputs, t.outputs)
+        cc.put_tx(conn, partial, height, chain.tip)
+    before = ledger.run()
+    assert Unchecked(spend, "no_transaction") in before.unchecked and wallet_txs(before) == []
+    result = chain_sync.sync(ChainNode(known), conn, [])
+    assert result.named is not None and result.named.cached == 2
+    assert [cc.cached_txs(conn, txid) for txid in (h(1), h(2))] == [[known[h(1)]], [known[h(2)]]]
+    after = ledger.run()
+    assert (after.unchecked, after.blocking) == ((), ())
+    (wtx,) = wallet_txs(after)
+    assert wtx.txid == h(2)
