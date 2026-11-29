@@ -139,8 +139,9 @@ Amounts are integer sats. Fiat is `Decimal`, stored as a string with a currency 
 - `identification`: disposal/withdrawal → lot choices, `identified_at` timestamp, method (`specific | standing_order | fifo_default`), and a `late` flag (warning only).
 - `disposal_allocation`: disposal → lot_id, sats, basis, proceeds share (net of disposal costs), holding period, and the 8949 box plus the reason it was chosen.
 - `doxx_tag`: outpoint or scripthash, entity_id, **confidence** (`certain | inferred`), reason (`paid_to | change_of | co_spent_with | address_reuse | cluster_backward | received_from | manual`), source txid, `manual_override`.
+- `suggestion_rejection` (ADR 0047): a rejected suggestion, per kind (`cospend` for now), address script and rejected entity, with the transaction it was rejected from, `rejected_at` and `withdrawn_at`. At most one holds per kind, script and entity; a withdrawal sets `withdrawn_at`, and nothing is deleted.
 - `price`: UTC date, currency, price, source, method, content hash.
-- `change_log`: append-only record of every edit to events, tags, identifications, overrides, lot links, wallet tracking start dates and the whole-wallet FIFO setting.
+- `change_log`: append-only record of every edit to events, tags, identifications, overrides, lot links, wallet tracking start dates, the whole-wallet FIFO setting, and suggestion rejections and their withdrawals (ADR 0047).
 - `settings`: time zone, proxy, confirmation threshold, etc.
 
 ### 3. Import, discovery, clustering (`services/discovery.py`, `services/tagging.py`)
