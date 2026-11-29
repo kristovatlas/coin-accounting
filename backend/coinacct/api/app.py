@@ -305,28 +305,29 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
         on_quit()
         return {"result": "shutting down"}
 
-    if imports is not None:
-        _import_routes(app, imports, authenticated)
-    if history is not None:
-        _history_routes(app, history, authenticated)
-    if graph is not None:
-        _graph_routes(app, graph, authenticated)
-    if tagging is not None:
-        _tag_routes(app, tagging, authenticated)
+    # Each route group only when its service was handed in, in this order (the co-spend routes need two).
+    groups: list[tuple[Any, Callable[[FastAPI, Any, list[Any]], None]]] = [
+        (imports, _import_routes),
+        (history, _history_routes),
+        (graph, _graph_routes),
+        (tagging, _tag_routes),
+    ]
+    later: list[tuple[Any, Callable[[FastAPI, Any, list[Any]], None]]] = [
+        (events, _event_routes),
+        (ledger, _ledger_routes),
+        (prices, _price_routes),
+        (tracing, _tracing_routes),
+        (settings, _settings_routes),
+        (planner, _planner_routes),
+    ]
+    for service, routes in groups:
+        if service is not None:
+            routes(app, service, authenticated)
     if graph is not None and tagging is not None:
         _cospend_routes(app, graph, tagging, authenticated)
-    if events is not None:
-        _event_routes(app, events, authenticated)
-    if ledger is not None:
-        _ledger_routes(app, ledger, authenticated)
-    if prices is not None:
-        _price_routes(app, prices, authenticated)
-    if tracing is not None:
-        _tracing_routes(app, tracing, authenticated)
-    if settings is not None:
-        _settings_routes(app, settings, authenticated)
-    if planner is not None:
-        _planner_routes(app, planner, authenticated)
+    for service, routes in later:
+        if service is not None:
+            routes(app, service, authenticated)
     return SecurityMiddleware(app, port=port)
 
 
