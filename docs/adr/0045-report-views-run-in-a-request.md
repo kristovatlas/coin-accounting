@@ -2,7 +2,7 @@
 status: proposed
 date: 2026-11-29
 deciders: repository owner (human), drafted by Claude Code
-architecture_sha256: 29c30a677b4d322095779f780de446a45a079658335ee73b44599fdd2ca00c05
+architecture_sha256: d27a6f3c5ad66208f0e3d77714742220597b839b27b13274d63524c76c001620
 ---
 
 # 0045: The ledger view, the JSON reports and report exports run in a request
@@ -27,7 +27,7 @@ It runs only online. The runtime starts neither it nor the tip poller when the n
 
 The engine's run is different from that work:
 - It makes no node or network call: prices come from the stored cache.
-- It makes no write.
+- It makes no write. (Writing an export's file is one `storage/` write after the run.)
 - Its length depends on the user's own records, not on the chain.
 
 The Form 8949 CSV and the other exports are the same run and the same builders, rendered as CSV (T-702). Architecture §6 gives an export two destinations:
@@ -45,11 +45,11 @@ The Form 8949 CSV and the other exports are the same run and the same builders, 
 Option 1.
 
 1. **What runs in a request.** The ledger view, the JSON reports and report exports all run on the request workers. Each one:
-   - reads one snapshot of the user DB;
-   - runs the engine: one pass, rerun once per stale choice (ADR 0044);
+   - reads one snapshot of the user DB, and closes it before the engine runs;
+   - runs the engine: one pass, rerun once per stale choice (ADR 0044). Holdings runs it once more, over the events up to its date;
    - then runs the pure builders.
 
-   None of them makes a node or network call. Prices come from the stored cache, and a report never starts a price refresh (F3 stays on the job worker).
+   None of them makes a node or network call, or writes the DB. Prices come from the stored cache, and a report never starts a price refresh (F3 stays on the job worker). The exports covered are every report §6 lists: the Form 8949 CSV, income, the summaries and the audit trail.
 2. **Where an export goes.** An export's text (type-aware CSV, T-702) goes to one of §6's two destinations:
    - returned as the browser download's blob;
    - written under `<data>/exports/` by `storage/`.
@@ -67,6 +67,8 @@ Option 1.
 - **A risk accepted (R-15).**
   - Every report request ties up a request worker for the length of its engine run. That length grows with the number of events and with the number of stale choices (#322).
   - Several requests at once each tie one up, and could hold every request worker, so other synchronous routes would wait.
+  - A run isn't cancelled when the client leaves, and at shutdown one still running is waited for, or abandoned, like a stuck job (§3). It holds no DB connection while the engine runs.
+  - An export to `<data>/exports/` writes one file there through `storage/`, which can fail part-way (a full disk or a dismounted volume). `storage/` writes it atomically, so no partial file is left (T-108, T-407).
   - It takes the bearer session to do this (T-103). There is a single user on localhost, and the SPA makes the requests.
   - A later ADR can add a limit, or move these routes to the job worker, if a real ledger makes this matter.
 - **If the owner rejects this ADR,** the report routes and the ledger route move to the job worker as §3 says now (option 3). The job worker would then need to run offline.
