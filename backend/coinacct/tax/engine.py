@@ -387,6 +387,8 @@ class Allocation:
     rule: BasisRule = "cost"
     lot_basis: Decimal | None = None  # None: the same as `basis`
     lot_loss_basis: Decimal | None = None  # a gift's FMV basis the lot gave up, when it has one
+    inherited: bool = False  # the user inherited the lot: Form 8949's (b) is "INHERITED"
+    bought: bool = False  # the lot is a `buy` in the disposal's own account, not moved in
     carried_fee: int = 0  # a wallet disposal's fee sats whose basis this row carries (ADR 0043)
     carried_from: tuple[str, ...] = ()  # the lots those fee sats came from
 
@@ -626,6 +628,7 @@ class _Open:
     created: bool = (
         False  # made by the engine for a withdrawal from an account without lots, or moved from one
     )
+    bought: bool = False  # a `buy` in this very account (never a moved part): Form 8949's covered test
 
 
 def long_term(acquired: date, disposed: date) -> bool:
@@ -856,7 +859,7 @@ class _Engine:
                 raise EngineError(f"acquisition {a.id!r}: only a gift's basis can be unknown")
             basis = _usd(a.basis, a.id)
         lot = Lot(a.id, a.account, acquired, a.sats, basis, always_long, loss_basis, loss_from, unknown)
-        entry = _Open(lot, a.sats, basis, loss_basis, a.kind == "gift_in", a.on)
+        entry = _Open(lot, a.sats, basis, loss_basis, a.kind == "gift_in", a.on, bought=a.kind == "buy")
         self._insert(a.account, entry)
         self._recorded.add(a.account)
         self._link(a.id, a.account, [(a.id, a.sats)], a.coins, a.sats)
@@ -1466,7 +1469,9 @@ class _Engine:
         o = self._lots[lot_id]
         basis, loss = self._take(lot_id, sats)
         lot = replace(o.lot, id=new, sats=sats, basis=basis, loss_basis=loss)
-        self._insert(account, _Open(lot, sats, basis, loss, o.gift, o.fifo, created=o.created))
+        self._insert(
+            account, _Open(lot, sats, basis, loss, o.gift, o.fifo, created=o.created, bought=o.bought)
+        )
 
     def _traced_disposal(self, d: Disposal, leave: dict[str, int], fee: dict[str, int]) -> None:
         """A sale's or spend's lots are its outputs' and the fee's (their basis is in it, ADR 0043); a
@@ -1775,7 +1780,22 @@ class _Engine:
         # inherited long-term status tacks only where the donor's basis is used.
         term = (lot.always_long and rule != "fmv_at_gift") or long_term(acquired, d.on)
         lot_basis = None if used == basis else basis
-        return Allocation(d.id, lot.id, sats, used, proceeds, acquired, d.on, term, rule, lot_basis, loss)
+        inherited = lot.always_long and not self._lots[lot.id].gift  # a gift's tacked status isn't
+        return Allocation(
+            d.id,
+            lot.id,
+            sats,
+            used,
+            proceeds,
+            acquired,
+            d.on,
+            term,
+            rule,
+            lot_basis,
+            loss,
+            inherited,
+            self._lots[lot.id].bought,
+        )
 
     def _checked_picks(self, d: Disposal | Transfer, chosen: tuple[Pick, ...]) -> list[Pick]:
         """The user's picks, checked, with repeats of a lot merged (first-seen order)."""
