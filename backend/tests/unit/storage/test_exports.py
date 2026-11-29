@@ -114,6 +114,11 @@ def test_ordinary_text_is_written_unchanged_t702(value: str) -> None:
         ("\n\t =1", "'\n\t' =1"),  # the start and the piece after the tab
         ("a;b\tc\nd", "a;b\tc\nd"),  # nothing to neutralise
         ("1;2-3", "1;2-3"),
+        ('a;"=1+1;b', "a;'\"=1+1;b"),  # `""=1+1` after a split is an empty quoted part, then a formula
+        ('a;" =1', "a;'\" =1"),
+        ('a\t""@x', 'a\t\'""@x'),
+        ('"=1', "'\"=1"),
+        ('a;"b"', 'a;"b"'),  # a quote before ordinary text: unchanged
     ],
 )
 def test_each_piece_after_a_separator_is_neutralised_t702(value: str, written: str) -> None:
@@ -124,7 +129,7 @@ def test_each_piece_after_a_separator_is_neutralised_t702(value: str, written: s
 
 def test_a_row_split_on_separators_has_no_formula_cell_t702() -> None:
     # A row that starts with a number: a `;`-splitting parser reads the opening quote as text.
-    line = text_of(COLUMNS, [["a;=1+1\n@SUM(A1)\tb;-2", 3, Decimal("-1.5"), date(2025, 3, 1)]])
+    line = text_of(COLUMNS, [['a;=1+1\n@SUM(A1)\tb;-2;"=3;""+4', 3, Decimal("-1.5"), date(2025, 3, 1)]])
     for cell in re.split(r"[;,\t\r\n]", line):
         assert not cell.lstrip(' "').startswith(("=", "+", "@")), cell
         assert not re.match(r"^-[^0-9]", cell.lstrip(' "')), cell
@@ -378,10 +383,32 @@ def test_an_exports_directory_others_can_read_is_refused(dd: DataDir) -> None:
     assert os.listdir(dd.root / "exports") == []
 
 
-def test_an_exports_directory_on_another_device_is_refused_t401(dd: DataDir) -> None:
-    other = DataDir(root=dd.root, volume=dd.volume, device=dd.device + 1, inode=dd.inode)
-    with pytest.raises(ExportError, match="not links or mounts"):
+@pytest.mark.parametrize("field", ["device", "inode"])
+def test_a_data_directory_that_isnt_the_verified_one_is_refused_t401(dd: DataDir, field: str) -> None:
+    other = DataDir(
+        root=dd.root,
+        volume=dd.volume,
+        device=dd.device + (field == "device"),
+        inode=dd.inode + (field == "inode"),
+    )
+    with pytest.raises(ExportError, match="isn't the one checked at start"):
         write_export(other, "a.csv", doc("x"))
+    assert not (dd.root / "exports").exists() or os.listdir(dd.root / "exports") == []
+    assert os.listdir(dd.tmp) == []
+
+
+def test_a_data_directory_swapped_in_at_the_path_is_never_written_to_t401(
+    dd: DataDir, tmp_path: Path
+) -> None:
+    # The verified directory is moved away and another private one, with tmp/ and exports/, put at its
+    # path: the subdirectories are opened from the root's descriptor, checked by inode, so it is refused.
+    moved = tmp_path / "moved"
+    dd.root.rename(moved)
+    dd.root.mkdir(mode=0o700)
+    (dd.root / "tmp").mkdir(mode=0o700)
+    (dd.root / "exports").mkdir(mode=0o700)
+    with pytest.raises(ExportError, match="isn't the one checked at start"):
+        write_export(dd, "a.csv", doc("x"))
     assert os.listdir(dd.root / "exports") == []
 
 
@@ -391,15 +418,24 @@ def test_the_open_directory_is_checked_not_just_the_path_t401(
 ) -> None:
     # With the path check skipped, the open directory's own check must still refuse, before any
     # file is created: a directory swapped in after the path check is never written to.
-    monkeypatch.setattr(exports, "ensure_private_subdir", lambda path, device: None)
-
     def never(*args: object) -> None:
         pytest.fail("a file was written into a refused directory")
 
     monkeypatch.setattr(exports, "_write_temp", never)
     target = dd
-    if fault == "device":
-        target = DataDir(root=dd.root, volume=dd.volume, device=dd.device + 1, inode=dd.inode)
+    if fault == "device":  # tmp/'s open descriptor (the second fstat, after the root's) is elsewhere
+        real, calls = os.fstat, []
+
+        def tmp_elsewhere(fd: int) -> os.stat_result:
+            st = real(fd)
+            calls.append(fd)
+            if len(calls) == 2:
+                fields = list(st)
+                fields[stat.ST_DEV] = st.st_dev + 1
+                return os.stat_result(fields)
+            return st
+
+        monkeypatch.setattr(os, "fstat", tmp_elsewhere)
     else:
         (dd.root / "exports").chmod(0o750)
     with pytest.raises(ExportError, match="not links or mounts"):
@@ -431,6 +467,13 @@ def test_only_renders_output_is_written_t702(dd: DataDir, text: object) -> None:
     with pytest.raises(ExportError, match="comes only from render"):
         write_export(dd, "a.csv", text)  # type: ignore[arg-type]  # the point of the test
     assert os.listdir(dd.root / "exports") == []
+
+
+def test_a_rendered_exports_text_cant_be_changed_t702() -> None:
+    export = render([Column("t", Kind.TEXT)], [["x"]])
+    with pytest.raises(AttributeError):
+        export.text = '"=1+1"\r\n'  # type: ignore[misc]  # the point of the test
+    assert export.text == '"t"\r\n"x"\r\n'
 
 
 def test_a_rendered_export_cant_be_made_outside_render_t702() -> None:
@@ -538,15 +581,14 @@ def test_the_exports_directory_descriptor_is_checked_for_its_device_t401(
 ) -> None:
     # tmp is opened and passes; only the exports directory's open descriptor reports another
     # device, so its own check must refuse before any file is made.
-    write_export(dd, "warm.csv", doc("x"))  # makes exports/ first, so only _open_dir's fstat runs
-    monkeypatch.setattr(exports, "ensure_private_subdir", lambda path, device: None)
+    write_export(dd, "warm.csv", doc("x"))  # makes exports/ first
     monkeypatch.setattr(exports, "_write_temp", lambda *a: pytest.fail("wrote into a refused directory"))
     real, calls = os.fstat, []
 
     def other_device(fd: int) -> os.stat_result:
         st = real(fd)
         calls.append(fd)
-        if len(calls) == 2:  # the second directory opened is exports/
+        if len(calls) == 3:  # the root, tmp/, then exports/
             fields = list(st)
             fields[stat.ST_DEV] = st.st_dev + 1
             return os.stat_result(fields)
@@ -555,7 +597,7 @@ def test_the_exports_directory_descriptor_is_checked_for_its_device_t401(
     monkeypatch.setattr(os, "fstat", other_device)
     with pytest.raises(ExportError, match="not links or mounts"):
         write_export(dd, "a.csv", doc("x"))
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_without_hard_links_a_failed_directory_sync_removes_the_export(
@@ -610,7 +652,7 @@ def test_a_temp_on_another_device_is_removed(dd: DataDir, monkeypatch: pytest.Mo
     def temp_elsewhere(fd: int) -> os.stat_result:
         st = real(fd)
         calls.append(fd)
-        if len(calls) == 3:  # tmp/, exports/, then the temp file
+        if len(calls) == 4:  # the root, tmp/, exports/, then the temp file
             fields = list(st)
             fields[stat.ST_DEV] = st.st_dev + 1
             return os.stat_result(fields)
@@ -691,3 +733,161 @@ def test_without_hard_links_a_failed_rename_and_cleanup_says_a_file_may_be_left(
     with pytest.raises(ExportError, match="may be left under this name"):
         write_export(dd, "a.csv", doc("x"))
     assert (dd.root / "exports" / "a.csv").read_bytes() == b""  # the claim
+
+
+@pytest.mark.parametrize(
+    ("errno_", "message"),
+    [
+        (errno.EROFS, "couldn't be written"),
+        (errno.ENOSPC, "couldn't be written"),
+        (errno.EIO, "couldn't be written"),
+        (errno.ELOOP, "not links or mounts"),
+    ],
+)
+def test_a_directory_that_cant_be_made_is_reported_by_its_cause(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch, errno_: int, message: str
+) -> None:
+    # A read-only, full or failing volume isn't a link or mount problem (T-401's message).
+    def fail(*a: object, **k: object) -> None:
+        raise OSError(errno_, os.strerror(errno_))
+
+    monkeypatch.setattr(os, "mkdir", fail)
+    with pytest.raises(ExportError, match=message):
+        write_export(dd, "a.csv", doc("x"))
+
+
+@pytest.mark.parametrize(
+    ("errno_", "message"),
+    [
+        (errno.EACCES, "couldn't be written"),
+        (errno.ELOOP, "not links or mounts"),
+        (errno.ENOTDIR, "not links or mounts"),
+    ],
+)
+def test_a_directory_that_cant_be_opened_is_reported_by_its_cause(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch, errno_: int, message: str
+) -> None:
+    real = os.open
+
+    def tmp_fails(path: object, flags: int, *a: object, **k: object) -> int:
+        if flags & os.O_DIRECTORY and path == "tmp":
+            raise OSError(errno_, os.strerror(errno_))
+        return real(path, flags, *a, **k)  # type: ignore[arg-type]  # passed through unchanged
+
+    monkeypatch.setattr(os, "open", tmp_fails)
+    with pytest.raises(ExportError, match=message):
+        write_export(dd, "a.csv", doc("x"))
+
+
+def test_without_hard_links_a_claim_that_cant_be_checked_says_a_file_may_be_left(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_hard_links(monkeypatch, errno.EPERM)
+    real_open, real_fstat, claims = os.open, os.fstat, []
+
+    def note_claim(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if path == "a.csv":
+            claims.append(fd)
+        return fd
+
+    def claim_fstat_fails(fd: int) -> os.stat_result:
+        if fd in claims:
+            raise OSError(5, "I/O error")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "open", note_claim)
+    monkeypatch.setattr(os, "fstat", claim_fstat_fails)
+    monkeypatch.setattr(os, "rename", lambda *a, **k: pytest.fail("renamed over an unchecked claim"))
+    with pytest.raises(ExportError, match="may be left under this name"):
+        write_export(dd, "a.csv", doc("x"))
+    assert os.listdir(dd.tmp) == []
+
+
+def test_a_file_swapped_in_right_after_the_link_is_never_removed(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The placed file's identity is the temp file's, taken before the link, never read back by name.
+    real_link, real_fsync, calls = os.link, os.fsync, []
+    exports_dir = dd.root / "exports"
+
+    def link_then_swap(*a: object, **k: object) -> None:
+        real_link(*a, **k)  # type: ignore[arg-type]  # passed through unchanged
+        (exports_dir / "a.csv").unlink()
+        (exports_dir / "a.csv").write_bytes(b"theirs")
+
+    def second_fails(fd: int) -> None:
+        calls.append(fd)
+        if len(calls) == 2:
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "link", link_then_swap)
+    monkeypatch.setattr(os, "fsync", second_fails)
+    with pytest.raises(ExportError, match=r"^the export couldn't be written"):
+        write_export(dd, "a.csv", doc("x"))
+    assert (exports_dir / "a.csv").read_bytes() == b"theirs"
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_an_unsynced_removal_says_a_file_may_be_left(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch, hard_links: bool
+) -> None:
+    # The directory's sync fails after placement, the export is unlinked, and that removal's own sync
+    # fails too: a crash could bring the name back, so the caller is told a file may be left.
+    if not hard_links:
+        _no_hard_links(monkeypatch, errno.EPERM)
+    real, calls = os.fsync, []
+
+    def after_first_fails(fd: int) -> None:
+        calls.append(fd)
+        if len(calls) >= 2:
+            raise OSError(5, "I/O error")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", after_first_fails)
+    with pytest.raises(ExportError, match="may be left under this name"):
+        write_export(dd, "a.csv", doc("x"))
+    assert len(calls) == 3
+
+
+def test_a_name_that_cant_be_checked_is_never_taken_for_absent(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # After placement the directory's sync fails, and the export's identity can't be read back (EIO):
+    # the export isn't assumed gone, and the caller is told a file may be left.
+    real_stat, real_fsync, calls = os.stat, os.fsync, []
+
+    def export_stat_fails(path: object, *a: object, **k: object) -> os.stat_result:
+        if path == "a.csv":
+            raise OSError(5, "I/O error")
+        return real_stat(path, *a, **k)  # type: ignore[arg-type]  # passed through unchanged
+
+    def second_fails(fd: int) -> None:
+        calls.append(fd)
+        if len(calls) == 2:
+            raise OSError(5, "I/O error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "stat", export_stat_fails)
+    monkeypatch.setattr(os, "fsync", second_fails)
+    with pytest.raises(ExportError, match="may be left under this name"):
+        write_export(dd, "a.csv", doc("x"))
+    assert (dd.root / "exports" / "a.csv").exists()
+
+
+def test_without_hard_links_a_claim_whose_name_cant_be_checked_says_a_file_may_be_left(
+    dd: DataDir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_hard_links(monkeypatch, errno.EPERM)
+    real_stat = os.stat
+
+    def export_stat_fails(path: object, *a: object, **k: object) -> os.stat_result:
+        if path == "a.csv":
+            raise OSError(13, "Permission denied")
+        return real_stat(path, *a, **k)  # type: ignore[arg-type]  # passed through unchanged
+
+    monkeypatch.setattr(os, "stat", export_stat_fails)
+    monkeypatch.setattr(os, "rename", lambda *a, **k: pytest.fail("renamed over an unchecked claim"))
+    with pytest.raises(ExportError, match="may be left under this name"):
+        write_export(dd, "a.csv", doc("x"))
