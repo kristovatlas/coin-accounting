@@ -260,19 +260,34 @@ def test_a_choice_stale_after_a_movement_without_one_falls_back(
     assert row.lot == f"{a}@{deposit}"
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "event '1': a coin-traced wallet's spends come as its WalletTx",  # not a choice's refusal at all
+        "event '1': lot '9' isn't held in account '1'",  # a stale choice's words, but event 1 stored none
+    ],
+)
 def test_an_engine_refusal_that_isnt_a_stale_choice_still_stops_the_run(
-    db: tuple[sqlite3.Connection, Ledger],
+    db: tuple[sqlite3.Connection, Ledger], monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
+    """Only a stored choice's stale refusal is retried with the standing method; any other refusal
+    stops the run at once. The engine is made to refuse: stored events that would make it refuse are
+    refused by storage first, and wallet self-transfers are now traced (ADR 0041)."""
     conn, ledger = db
     wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
-    cold = ac.add_tax_account(conn, "Cold", "self_custody")
     ev.add_event(conn, ev.Event("buy", wallet, datetime(2024, 1, 2, tzinfo=UTC), 1_000, D("10.00")), at=AT)
-    ev.add_event(
-        conn, ev.Event("self_transfer", wallet, datetime(2024, 3, 2, tzinfo=UTC), 1_000, to=cold), at=AT
-    )
+    runs: list[int] = []
+
+    def refuse(*args: object, **kwargs: object) -> engine.Result:
+        runs.append(1)
+        raise engine.EngineError(refusal)
+
+    monkeypatch.setattr(engine, "run", refuse)
     with pytest.raises(ImportRefused) as refused:
         ledger.run()
-    assert str(refused.value).startswith("the lot engine can't use event ")
+    # the fixed message naming only the event (T-403), after one run: no retry
+    message = "the lot engine can't use event 1 as stored: check it, its accounts and its lots"
+    assert (str(refused.value), runs) == (message, [1])
 
 
 def test_a_damaged_stored_event_keeps_its_remedy(db: tuple[sqlite3.Connection, Ledger]) -> None:
