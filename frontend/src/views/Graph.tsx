@@ -135,9 +135,10 @@ function CoSpendPanel(props: {
   session: string;
   accounts: Accounts | null;
   version: number;
+  busy: boolean; // the mixing flag is being saved
   onTagged: (script: string, owner: GraphOwner, address: string | null) => void;
 }) {
-  const { node, session, accounts, version, onTagged } = props;
+  const { node, session, accounts, version, busy, onTagged } = props;
   const [cospend, setCospend] = useState<CoSpend | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [chosen, setChosen] = useState<Record<string, string>>({});
@@ -150,9 +151,10 @@ function CoSpendPanel(props: {
   useEffect(() => {
     const mine = ++loads.current;
     setError(null);
+    setCospend(null); // nothing from the last answer stays acceptable while the next one loads
     getGraphTx(session, node.txid, node.blockhash).then(
       (tx) => {
-        if (mine === loads.current) setCospend(tx.cospend);
+        if (mine === loads.current) setCospend(tx.cospend ?? { withheld: null, candidates: [], suggestions: [] });
       },
       (e: unknown) => {
         if (mine === loads.current) {
@@ -175,7 +177,7 @@ function CoSpendPanel(props: {
 
   async function accept(sug: CoSpendSuggestion) {
     const choice = picked(sug.script);
-    if (choice === undefined || pending) return;
+    if (choice === undefined || pending || busy) return;
     setResult(null);
     setPending(true);
     const label = labels[sug.script] ?? "";
@@ -195,9 +197,9 @@ function CoSpendPanel(props: {
       setResult(`Recorded ${sug.address ?? "the address"} as ${whose}.${scan}`);
     } catch (e) {
       setResult(message(e));
-    } finally {
-      setPending(false);
     }
+    setCospend(null); // hidden until it's read again, so the accepted one can't be sent twice
+    setPending(false);
     setReloads((n) => n + 1);
   }
 
@@ -264,7 +266,7 @@ function CoSpendPanel(props: {
               <button
                 type="button"
                 className="graph-cospend-accept"
-                disabled={pending || picked(sug.script) === undefined}
+                disabled={pending || busy || picked(sug.script) === undefined}
                 onClick={() => void accept(sug)}
               >
                 Accept
@@ -287,6 +289,7 @@ function TxPanel(props: {
 }) {
   const { node, session, accounts, onMixing, onTagged } = props;
   const [version, setVersion] = useState(0); // a saved mixing flag changes what is suggested
+  const [saving, setSaving] = useState(false);
   const [mixing, setMixingChoice] = useState(node.mixing ?? false);
   const [result, setResult] = useState<string | null>(null);
   const [changes, setChanges] = useState<Change[] | null>(null);
@@ -294,14 +297,16 @@ function TxPanel(props: {
 
   async function save() {
     setResult(null);
+    setSaving(true); // no co-spend suggestion is accepted while the flag it depends on is being saved
     try {
       await setMixing(session, node.txid, mixing);
       onMixing(node.txid, mixing);
-      setVersion((v) => v + 1);
       setResult(mixing ? "Marked as a mixing transaction." : "Marked as not a mixing transaction.");
     } catch (error) {
       setResult(message(error));
     }
+    setSaving(false);
+    setVersion((v) => v + 1); // read the suggestions again, whatever the save's outcome
   }
 
   async function showHistory() {
@@ -338,7 +343,14 @@ function TxPanel(props: {
       </button>
       {historyError && <p id="graph-history-error">{historyError}</p>}
       {changes && <History changes={changes} />}
-      <CoSpendPanel node={node} session={session} accounts={accounts} version={version} onTagged={onTagged} />
+      <CoSpendPanel
+        node={node}
+        session={session}
+        accounts={accounts}
+        version={version}
+        busy={saving}
+        onTagged={onTagged}
+      />
     </>
   );
 }
