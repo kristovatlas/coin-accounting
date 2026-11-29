@@ -210,8 +210,9 @@ class Unchecked:
     `fee_mismatch`, a deposit's or self-transfer's fee isn't its transaction's (ADR 0043);
     `unpaid_output`, no output of its transaction would pay it (`_pays`), so the engine would refuse it
     (§2); `other_method`, its wallet's recorded standing method isn't oldest-first (`specific`), which
-    coin tracing doesn't support yet (§3, "Other methods"), so the wallet uses its own method,
-    provisionally."""
+    coin tracing doesn't support yet (§3, "Other methods"), so the wallet isn't traced and uses its own
+    method, provisionally: each of its spends blocks, and so does each linked arrival into it and each
+    self-transfer into it from a traced wallet, so the wallet blocks whether or not it has spent yet."""
 
     event: int
     reason: Check
@@ -268,6 +269,9 @@ def traced_wallets(
     for event_id, held in sorted(links.items()):
         e = by_id[event_id]
         wallet = e.account if e.kind in ACQUISITIONS else e.to
+        if wallet is not None and wallet in chain.other_method:  # an untraced method: its arrivals block too
+            unchecked.append(Unchecked(event_id, "other_method"))
+            continue
         if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
             continue
         tx = _one(chain.txs, held[0].link.txid) if held else None
@@ -303,10 +307,13 @@ def _spends(
     deposit's or self-transfer's whose fee isn't the transaction's (`fee_mismatch`, ADR 0043), or no
     output of the transaction would pay it (`unpaid_output`, §2: the engine refuses a leaving event on
     no output); and none of a wallet's spends is traced if its recorded method isn't oldest-first
-    (`other_method`, §3). Each is listed in `unchecked`, as is the unconfirmed. Refused: a coin two
-    traced spends name (T-207)."""
+    (`other_method`, §3): such a wallet is left out from the start, and a self-transfer into it from
+    a traced wallet blocks too. Each is listed in `unchecked`, as is the unconfirmed. Refused: a coin
+    two traced spends name (T-207)."""
     found: dict[int, Tx] = {}
-    left_out: set[int] = set()
+    # a wallet whose method isn't oldest-first is never traced, whether or not it has spent yet (§3)
+    left_out: set[int] = set(chain.other_method & chain.self_custody)
+    _into_other_method(stored, chain, unchecked)
     by_id = {s.id: s.event for s in stored}
     for s in sorted(stored, key=lambda s: s.id):
         e = s.event
@@ -345,6 +352,15 @@ def _spends(
     return spends, left_out
 
 
+def _into_other_method(stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]) -> None:
+    """Each self-transfer from a traced wallet into a wallet whose method isn't oldest-first blocks
+    (`other_method`, ADR 0041 §3): its lots go to a wallet coin tracing doesn't follow."""
+    for s in sorted(stored, key=lambda s: s.id):
+        e = s.event
+        if e.kind == "self_transfer" and e.to in chain.other_method and e.account not in chain.other_method:
+            unchecked.append(Unchecked(s.id, "other_method"))
+
+
 def _fee(tx: Tx) -> int:
     """The transaction's fee: its inputs' value less its outputs'."""
     return sum(vin.spent.sats for vin in tx.inputs if vin.spent is not None) - sum(o.sats for o in tx.outputs)
@@ -378,8 +394,8 @@ def _coins(
     e: events.Event, wallet: int, held: Sequence[Linked], tx: Tx, owners: Mapping[str, int]
 ) -> tuple[Coin, ...] | None:
     """An arrival's links as the engine's coins, in the canonical order (ADR 0041 §2.3), or None if one
-    names an output that isn't its wallet's or has no value, the event names another transaction, or
-    the lot entered more than two hours after the output's block time (§1)."""
+    names an output that isn't its wallet's, has no value or is provably unspendable, the event names
+    another transaction, or the lot entered more than two hours after the output's block time (§1)."""
     if e.txid not in (None, tx.txid) or tx.block_time is None:
         return None
     if e.at > datetime.fromtimestamp(tx.block_time, UTC) + ALLOWANCE:
@@ -389,7 +405,7 @@ def _coins(
         if h.link.vout >= len(tx.outputs) or owners.get(tx.outputs[h.link.vout].script_hex) != wallet:
             return None
         o = tx.outputs[h.link.vout]
-        if o.sats == 0:  # a zero-value output carries no lots (ADR 0041 §2)
+        if o.sats == 0 or o.unspendable:  # no lots: none (ADR 0041 §2), or burned ones (§3)
             return None
         out.append((o, Coin(h.link.outpoint, h.link.sats, o.sats)))
     out.sort(key=lambda p: (-p[0].sats, bytes.fromhex(p[0].script_hex), p[1].outpoint))
@@ -401,7 +417,8 @@ def _wallet_tx(s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced) 
     owner among the user's accounts, and every output. An output of the user's is its owner's, and pays
     a self-transfer when it is the destination's; any other output pays the event (a deposit's, to its
     exchange account); one no event covers blocks in the engine. A zero-value output (an OP_RETURN, say)
-    pays no event, and is nobody's unless it is the user's."""
+    pays no event, and is nobody's unless it is the user's. A provably unspendable output with value is
+    nobody's even on the user's script: its sats are burned, so it blocks as an unclassified output."""
     e = s.event
     inputs = tuple(
         Spent(_outpoint(i.prevout), i.spent.sats, _owner(traced.owners, i.spent))
@@ -413,7 +430,7 @@ def _wallet_tx(s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced) 
         owner = traced.owners.get(o.script_hex)
         kind: engine_tracing.AccountKind | None = None
         pays = leaving.id if _pays(e, o, traced.owners) else None
-        if owner is not None:
+        if owner is not None and not o.unspendable:  # burned sats are no coin, even on the user's script
             account, kind = str(owner), "self_custody"
         elif pays is not None and e.kind == "deposit":
             account, kind = str(e.to), "custodial"
