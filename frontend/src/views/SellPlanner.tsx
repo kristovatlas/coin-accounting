@@ -84,21 +84,34 @@ function Link({ link, name }: { link: DoxxLink; name: (id: number) => string }) 
   );
 }
 
-/** A group's heading (T-504, T-505): an entity is "known" only where some coin's link to it is certain;
- * one linked only by inferred links (a heuristic, or through a mixing transaction) "may" know. An empty
- * set is "no known link", qualified when the plan or one of its coins isn't fully covered. */
-function heading(g: DoxxGroup, complete: boolean, name: (id: number) => string): string {
+/** A group's heading (T-504, T-505): an entity is "known" for a coin only where that coin's link to it is
+ * certain. A group can mix certain and inferred coins (it is formed by entity set alone), so a mixed entity
+ * says how many of its coins are certain; one linked only by inferred links (a heuristic, or through a
+ * mixing transaction) "may" know. An empty set is "no known link", qualified whenever the plan says links
+ * may be missing: incomplete coverage, or transactions or withdrawals it couldn't follow (T-511). */
+function heading(g: DoxxGroup, plan: Plan, name: (id: number) => string): string {
   if (g.entities.length === 0) {
-    return complete && g.utxos.every((u) => u.complete)
+    const followed =
+      plan.uncached.length === 0 &&
+      plan.partial.length === 0 &&
+      plan.unmatched_events.length === 0 &&
+      plan.withdrawals_without_txid.length === 0;
+    return plan.complete && followed && g.utxos.every((u) => u.complete)
       ? "No known link"
-      : "No known link (the plan isn't complete: links may be missing)";
+      : "No known link (this plan may be missing links: see the notices above)";
   }
-  const certain = new Set(g.utxos.flatMap((u) => u.links.filter((l) => l.confidence === "certain").map((l) => l.entity)));
-  const known = g.entities.filter((e) => certain.has(e));
-  const maybe = g.entities.filter((e) => !certain.has(e));
-  const parts = [];
-  if (known.length > 0) parts.push(`Known to: ${known.map(name).join(", ")}`);
-  if (maybe.length > 0) parts.push(`May be known to (inferred only): ${maybe.map(name).join(", ")}`);
+  const total = g.utxos.length;
+  const known: string[] = [];
+  const maybe: string[] = [];
+  for (const e of g.entities) {
+    const sure = g.utxos.filter((u) => u.links.some((l) => l.entity === e && l.confidence === "certain")).length;
+    if (sure === total) known.push(name(e));
+    else if (sure > 0) known.push(`${name(e)} (certain for ${sure} of ${total} coins; inferred for the rest)`);
+    else maybe.push(name(e));
+  }
+  const parts: string[] = [];
+  if (known.length > 0) parts.push(`Known to: ${known.join(", ")}`);
+  if (maybe.length > 0) parts.push(`May be known to (inferred only): ${maybe.join(", ")}`);
   return parts.join("; ");
 }
 
@@ -270,7 +283,7 @@ export function SellPlanner({ session }: { session: string }) {
           )}
           {plan.groups.map((g) => (
             <section key={g.entities.join(",") || "none"} className="planner-group">
-              <h3 className="planner-set">{heading(g, plan.complete, name)}</h3>
+              <h3 className="planner-set">{heading(g, plan, name)}</h3>
               <p className="planner-group-total">
                 {btc(g.sats)} BTC in {g.utxos.length === 1 ? "1 output" : `${g.utxos.length} outputs`}
               </p>

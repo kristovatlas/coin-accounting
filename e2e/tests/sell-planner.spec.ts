@@ -43,10 +43,14 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(unlinked.locator(".planner-utxos tbody tr")).toHaveCount(101);
     await expect(unlinked.locator(".planner-group-total")).toHaveText("5050.00000000 BTC in 101 outputs");
     await expect(page.locator("#sell-planner")).not.toContainText(/private|clean/i);
-    await expect(page.locator("#planner-not-yet")).toContainText("Not available yet: basis and holding period.");
-    await expect(page.locator("#planner-not-yet")).toContainText("#293");
+    await expect(page.locator("#planner-not-yet")).toContainText(
+      "Not available yet: basis (#293) and holding period (#293).",
+    );
     // The graph hasn't cached the coinbase transactions, so links through them may be missing (T-511).
     await expect(page.locator("#planner-uncached")).toContainText("links through them may be missing");
+    await expect(unlinked.locator(".planner-set")).toHaveText(
+      "No known link (this plan may be missing links: see the notices above)",
+    );
 
     const outpoint = (await unlinked.locator(".planner-utxos tbody tr .txid").first().textContent())?.trim() ?? "";
     const [txid] = outpoint.split(":");
