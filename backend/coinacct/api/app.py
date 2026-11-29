@@ -281,6 +281,8 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
         _graph_routes(app, graph, authenticated)
     if tagging is not None:
         _tag_routes(app, tagging, authenticated)
+    if graph is not None and tagging is not None:
+        _cospend_routes(app, graph, tagging, authenticated)
     if events is not None:
         _event_routes(app, events, authenticated)
     if ledger is not None:
@@ -464,6 +466,19 @@ def _owner(o: Any) -> dict[str, Any] | None:
     )
 
 
+def _cospend_json(c: Any) -> dict[str, Any] | None:
+    """Co-spend suggestions: only suggestions, which the user accepts or ignores (T-504)."""
+    if c is None:
+        return None
+    return {  # the candidates once per transaction, so the reply stays linear in its size (T-205)
+        "withheld": c.withheld,
+        "candidates": [
+            {"entity_id": k.entity_id, "tax_account_ids": list(k.tax_account_ids)} for k in c.candidates
+        ],
+        "suggestions": [{"script": s.script_hex, "address": s.address} for s in c.suggestions],
+    }
+
+
 # POST, with txids in the body: which transactions the user expands would otherwise sit in URLs the
 # browser may keep, outside the volume (T-105).
 def _graph_routes(app: FastAPI, graph: Graph, authenticated: list[Any]) -> None:
@@ -476,6 +491,7 @@ def _graph_routes(app: FastAPI, graph: Graph, authenticated: list[Any]) -> None:
             "confirmations": found.confirmations,
             "block_time": found.block_time,
             "mixing": found.mixing,
+            "cospend": _cospend_json(found.cospend),
             "inputs": [
                 {
                     "prevout": None
@@ -524,6 +540,13 @@ class AddressTag(Strict):
     tax_account_id: RowId | None = None
     label: str = Field(default="", max_length=200)
     client_ids: list[RowId] = Field(default_factory=list, max_length=100)
+
+
+class CoSpendAccept(TxQuery):
+    script: str = Field(pattern=r"^(?:[0-9a-f]{2}){1,10000}$")
+    entity_id: RowId
+    tax_account_id: RowId | None = None  # the user's own address only
+    label: str = Field(default="", max_length=200)
 
 
 class MixingFlag(Strict):
@@ -836,6 +859,21 @@ def _flag_count(value: object) -> int:
     if isinstance(value, dict) and all(isinstance(v, list) for v in value.values()):
         return sum(len(v) for v in value.values())
     raise TypeError("a review flag of a shape the service didn't check")  # never shown as 0
+
+
+def _cospend_routes(app: FastAPI, graph: Graph, tagging: Tagging, authenticated: list[Any]) -> None:
+    @app.post("/api/tags/cospend", dependencies=authenticated)
+    def accept_cospend(body: CoSpendAccept) -> dict[str, Any]:
+        new = tagging.accept_cospend(
+            graph,
+            body.txid,
+            body.blockhash,
+            body.script,
+            entity_id=body.entity_id,
+            tax_account_id=body.tax_account_id,
+            label=body.label,
+        )
+        return {"new": new}
 
 
 # POST bodies, as for the graph: scripts and txids stay out of URLs (T-105).
