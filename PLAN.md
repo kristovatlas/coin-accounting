@@ -404,7 +404,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
    - gifts and inheritance
    - blocking conditions
    - **self-custody UTXO tracing** (ADR 0008 §2, #243): self-transfers, deposits and spends from a wallet take the lots of the outputs they spend. Until then the engine refuses self-transfers, and deposits and spends from a wallet use the account's order. Blocks release (the owner, 2026-10-09: self-custody transfers are extremely common)
-8. **M7 reports:** 8949 CSV (box selection per tax year), income summary, year summary/holdings, audit trail. Every report shows each stale choice's warning and the method used instead (ADR 0044, #323). Every report prints ADR 0040's position (late choices judged against a full replay) and shows a stopped late-choice replay (`Result.replay_stopped`, the event, and that later warnings used the user's lots: ADR 0040).
+8. **M7 reports:** 8949 CSV (box selection per tax year), income summary, year summary/holdings, audit trail. Every report shows each stale choice's warning and the method used instead (ADR 0044, #323). Every report prints ADR 0040's position (late choices judged against a full replay) and shows a stopped late-choice replay (`Result.replay_stopped`, the event, and that later warnings used the user's lots: ADR 0040). Progress: the type-aware CSV writer (`storage/exports.py`, T-702) is built; the 8949 CSV route is still to come.
 9. Later:
    - exchange CSV import
    - in-app lock (see threat model open questions)
