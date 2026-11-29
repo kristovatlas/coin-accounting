@@ -691,6 +691,10 @@ def _part(part: Any) -> dict[str, Any]:
             "rule": part.rule,
             "lot_basis": _maybe_usd(part.lot_basis),
             "lot_loss_basis": _maybe_usd(part.lot_loss_basis),
+            "inherited": part.inherited,  # Form 8949's (b) reads INHERITED
+            "bought": part.bought,  # a buy in the disposal's own account: covered from 2025 (ADR 0011)
+            "carried_fee": part.carried_fee,
+            "carried_from": list(part.carried_from),
         }
     elif isinstance(part, ledger_service.GiftGiven):
         out |= {
@@ -723,7 +727,7 @@ def _blocking(item: Any) -> dict[str, Any]:
         return {"kind": "unknown_basis", "lot": item.lot}
     if isinstance(item, ledger_service.Untraced):
         # a self-transfer, until the ledger passes coin-traced wallets (ADR 0041, #293): its id and
-        # reason only, never the engine's detail text, which repeats stored account names (T-403)
+        # fixed reason only, never the engine's detail, free text the API doesn't promise (T-403)
         return {"kind": "untraced", "event": int(item.event), "reason": item.reason}
     # the ledger passes no opening allocations, so the engine makes no other kind
     raise TypeError("an unknown kind of blocking item")  # pragma: no cover
