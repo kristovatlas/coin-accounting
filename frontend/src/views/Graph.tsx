@@ -8,8 +8,12 @@ import cytoscape from "cytoscape";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
+  acceptCospend,
   type Accounts,
   btc,
+  type CoSpend,
+  type CoSpendCandidate,
+  type CoSpendSuggestion,
   type Change,
   getAccounts,
   type GraphOwner,
@@ -99,12 +103,163 @@ function History({ changes }: { changes: Change[] }) {
   );
 }
 
+const WITHHELD: Record<string, string> = {
+  mixing_flag: "You marked this as a mixing transaction, so its other inputs aren't suggested.",
+  unconfirmed: "This transaction isn't confirmed yet (it may be replaced), so its inputs aren't suggested.",
+  looks_like_coinjoin:
+    "This looks like a CoinJoin (several outputs of one value), so its other inputs aren't suggested. If" +
+    " it isn't a mix, mark it as not one above.",
+};
+
+type Choice = { entity: number; account: number | null };
+const choiceKey = (c: Choice) => `${c.entity}:${c.account ?? ""}`;
+
+// Each owner the address may belong to: for the user, one choice per account it was co-spent with.
+function choices(candidates: CoSpendCandidate[]): Choice[] {
+  return candidates.flatMap((c) =>
+    c.tax_account_ids.length > 0
+      ? c.tax_account_ids.map((account) => ({ entity: c.entity_id, account }))
+      : [{ entity: c.entity_id, account: null }],
+  );
+}
+
+// Co-spend suggestions (PLAN §3, T-504): addresses spent here together with recorded ones, perhaps the
+// same owner's. Read fresh from the server each time (and after the mixing flag changes): only what it
+// suggests now can be accepted, and nothing is applied until the user accepts one.
+function CoSpendPanel(props: {
+  node: TxNode;
+  session: string;
+  accounts: Accounts | null;
+  version: number;
+  onTagged: (script: string, owner: GraphOwner, address: string | null) => void;
+}) {
+  const { node, session, accounts, version, onTagged } = props;
+  const [cospend, setCospend] = useState<CoSpend | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [chosen, setChosen] = useState<Record<string, string>>({});
+  const [labels, setLabels] = useState<Record<string, string>>({});
+  const [result, setResult] = useState<string | null>(null);
+  const [reloads, setReloads] = useState(0);
+  const loads = useRef(0); // only the latest load's answer is shown
+
+  useEffect(() => {
+    const mine = ++loads.current;
+    setError(null);
+    getGraphTx(session, node.txid, node.blockhash).then(
+      (tx) => {
+        if (mine === loads.current) setCospend(tx.cospend);
+      },
+      (e: unknown) => {
+        if (mine === loads.current) {
+          setCospend(null);
+          setError(message(e));
+        }
+      },
+    );
+  }, [session, node.txid, node.blockhash, version, reloads]);
+
+  const accountName = (id: number) => accounts?.tax_accounts.find((a) => a.id === id)?.name ?? `account ${id}`;
+  const entityName = (id: number) =>
+    id === ME ? "You" : (accounts?.entities.find((e) => e.id === id)?.name ?? `owner ${id}`);
+  const choiceName = (c: Choice) =>
+    c.account === null ? entityName(c.entity) : `${entityName(c.entity)}, in ${accountName(c.account)}`;
+
+  async function accept(sug: CoSpendSuggestion) {
+    setResult(null);
+    const options = choices(sug.candidates);
+    const choice = options.find((c) => choiceKey(c) === chosen[sug.script]) ?? options[0];
+    if (choice === undefined) return;
+    const label = labels[sug.script] ?? "";
+    try {
+      await acceptCospend(session, {
+        txid: node.txid,
+        blockhash: node.blockhash,
+        script: sug.script,
+        entity_id: choice.entity,
+        tax_account_id: choice.account,
+        label,
+      });
+      onTagged(sug.script, { entity_id: choice.entity, tax_account_id: choice.account, label, client_ids: [] }, sug.address);
+      const whose =
+        choice.account === null ? `${entityName(choice.entity)}'s` : `yours, in ${accountName(choice.account)}`;
+      setResult(`Recorded ${sug.address ?? "the address"} as ${whose}.`);
+    } catch (e) {
+      setResult(message(e));
+    }
+    setReloads((n) => n + 1);
+  }
+
+  return (
+    <section id="graph-cospend" className="graph-cospend">
+      <h4>Co-spend suggestions</h4>
+      <p id="graph-cospend-note" className="graph-cospend-note">
+        Addresses spent here together with recorded ones. Wallets usually spend only their own coins together,
+        so each may belong to the same owner, but it may be someone else's (a PayJoin, a CoinJoin, a shared
+        payment). A suggestion, not a fact: nothing changes unless you accept one.
+      </p>
+      {error !== null && <p id="graph-cospend-error">{error}</p>}
+      {cospend === null && error === null && <p>Loading…</p>}
+      {cospend?.withheld != null && (
+        <p id="graph-cospend-withheld">{WITHHELD[cospend.withheld] ?? cospend.withheld}</p>
+      )}
+      {cospend !== null && cospend.withheld === null && cospend.suggestions.length === 0 && (
+        <p id="graph-cospend-none">No suggestions: nothing recorded is spent here, or every other input is.</p>
+      )}
+      {cospend !== null && (cospend.suggestions[0]?.candidates.length ?? 0) > 1 && (
+        <p id="graph-cospend-shared" className="graph-cospend-shared">
+          Recorded inputs of more than one owner are spent here, so this is likely a shared spend (a PayJoin or a
+          collaborative payment), where the guess that co-spent coins share an owner is often wrong.
+        </p>
+      )}
+      {cospend !== null && cospend.suggestions.length > 0 && (
+        <ul id="graph-cospend-list">
+          {cospend.suggestions.map((sug) => (
+            <li key={sug.script} className="graph-cospend-item">
+              <span className="address">{sug.address ?? sug.script}</span>{" "}
+              <label>
+                Perhaps{" "}
+                <select
+                  className="graph-cospend-owner"
+                  value={chosen[sug.script] ?? choiceKey(choices(sug.candidates)[0] ?? { entity: 0, account: null })}
+                  onChange={(e) => setChosen((c) => ({ ...c, [sug.script]: e.target.value }))}
+                >
+                  {choices(sug.candidates).map((c) => (
+                    <option key={choiceKey(c)} value={choiceKey(c)}>
+                      {choiceName(c)}
+                    </option>
+                  ))}
+                </select>
+              </label>{" "}
+              <label>
+                Label{" "}
+                <input
+                  className="graph-cospend-label"
+                  maxLength={200}
+                  value={labels[sug.script] ?? ""}
+                  onChange={(e) => setLabels((l) => ({ ...l, [sug.script]: e.target.value }))}
+                />
+              </label>{" "}
+              <button type="button" className="graph-cospend-accept" onClick={() => void accept(sug)}>
+                Accept
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {result !== null && <p id="graph-cospend-result">{result}</p>}
+    </section>
+  );
+}
+
 function TxPanel(props: {
   node: TxNode;
   session: string;
+  accounts: Accounts | null;
   onMixing: (txid: string, mixing: boolean) => void;
+  onTagged: (script: string, owner: GraphOwner, address: string | null) => void;
 }) {
-  const { node, session, onMixing } = props;
+  const { node, session, accounts, onMixing, onTagged } = props;
+  const [version, setVersion] = useState(0); // a saved mixing flag changes what is suggested
   const [mixing, setMixingChoice] = useState(node.mixing ?? false);
   const [result, setResult] = useState<string | null>(null);
   const [changes, setChanges] = useState<Change[] | null>(null);
@@ -115,6 +270,7 @@ function TxPanel(props: {
     try {
       await setMixing(session, node.txid, mixing);
       onMixing(node.txid, mixing);
+      setVersion((v) => v + 1);
       setResult(mixing ? "Marked as a mixing transaction." : "Marked as not a mixing transaction.");
     } catch (error) {
       setResult(message(error));
@@ -155,6 +311,7 @@ function TxPanel(props: {
       </button>
       {historyError && <p id="graph-history-error">{historyError}</p>}
       {changes && <History changes={changes} />}
+      <CoSpendPanel node={node} session={session} accounts={accounts} version={version} onTagged={onTagged} />
     </>
   );
 }
@@ -492,7 +649,9 @@ export function Graph({ session }: { session: string }) {
               key={node.id}
               node={node}
               session={session}
+              accounts={accounts}
               onMixing={(txid, mixing) => setGraph((g) => setMixingFlag(g, txid, mixing))}
+              onTagged={(script, owner, address) => setGraph((g) => setOwner(g, script, owner, address))}
             />
           )}
           {node?.kind === "output" && (

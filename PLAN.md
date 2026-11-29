@@ -395,7 +395,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
 
    What M3 left open is tracked in the THREAT_MODEL rows' "Pending" notes and the `review-panel` issues #206, #209, #220, #222, #224–#227, #229 (tag provenance per change: done in #232, before M4) and #230 (frontend unit tests).
 5. **M4 clustering suggestions + doxx propagation:** certain and inferred links, plus the sell planner view.
-   - Co-spend suggestions (`doxx/cospend.py`, PLAN §3's common-input heuristic): an unrecorded address spent alongside a recorded one (the user's or a tagged one) is suggested as perhaps that owner's, never applied, and withheld through a flagged or likely mix or an unconfirmed transaction (T-504); the graph returns them and `POST /api/tags/cospend` accepts one. Still to do: their panel in the graph view, and remembering a rejected suggestion.
+   - Co-spend suggestions (`doxx/cospend.py`, PLAN §3's common-input heuristic): an unrecorded address spent alongside a recorded one (the user's or a tagged one) is suggested as perhaps that owner's, never applied, and withheld through a flagged or likely mix or an unconfirmed transaction (T-504); the graph returns them and `POST /api/tags/cospend` accepts one. The graph view's transaction panel lists them, with a shared-spend warning, and accepts one for the owner the user picks. Still to do: remembering a rejected suggestion.
 6. **M5 prices:** USD from Coin Metrics' daily reference rate with Bitstamp as the cross-check (ADR 0039), display FX for all pairs, proxy support.
 7. **M6 lot engine:**
    - events, per-account basis

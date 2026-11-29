@@ -237,8 +237,17 @@ export type GraphTx = {
   confirmations: number;
   block_time: number | null;
   mixing: boolean | null; // the user's flag; null if nobody has set one
+  cospend: CoSpend | null;
   inputs: GraphInput[];
   outputs: GraphOutput[];
+};
+// Co-spend suggestions (doxx/cospend.py, PLAN §3, T-504): an unrecorded address spent alongside a recorded
+// one, perhaps that owner's. Only suggestions: none is applied until the user accepts it.
+export type CoSpendCandidate = { entity_id: number; tax_account_ids: number[] }; // accounts: the user's only
+export type CoSpendSuggestion = { script: string; address: string | null; candidates: CoSpendCandidate[] };
+export type CoSpend = {
+  withheld: "mixing_flag" | "unconfirmed" | "looks_like_coinjoin" | null; // why none are suggested
+  suggestions: CoSpendSuggestion[];
 };
 export type Spender = {
   state: "unspendable" | "unspent" | "spent_unconfirmed" | "spent";
@@ -273,6 +282,19 @@ export type AddressTagBody = {
 
 export const tagAddress = (session: string, tag: AddressTagBody) =>
   call<{ new: boolean }>(session, "POST", "/api/tags/address", tag);
+
+// The server reads the transaction again and accepts only a suggestion it makes now (T-504).
+export const acceptCospend = (
+  session: string,
+  body: {
+    txid: string;
+    blockhash: string | null;
+    script: string;
+    entity_id: number;
+    tax_account_id: number | null; // the user's own address only
+    label: string;
+  },
+) => call<{ new: boolean }>(session, "POST", "/api/tags/cospend", body);
 
 export const setMixing = (session: string, txid: string, mixing: boolean) =>
   call<{ mixing: boolean }>(session, "POST", "/api/tags/mixing", { txid, mixing });
