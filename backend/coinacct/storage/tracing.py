@@ -21,13 +21,17 @@ for every other writer, and it is stored with the row (`entered_at`, `linked_at`
 - A linked event can't be removed, or stop being an arrival into its wallet with sats enough for its
   links, until its links are removed (`storage.events`, and the schema's triggers).
 - **Reads** check each row as a write would (T-408): a damaged one is refused with the remedy, never
-  half-used.
+  half-used. `snapshot` holds a reader's read in one transaction.
+- **SQLite's errors** never pass through raw, since their text can name a value or the file: a busy DB
+  is `DbBusy`, a damaged file the backup remedy (T-408), anything else a fixed `TracingError`; only the
+  error code is logged. `writing` and `snapshot` map them for a caller that groups its own statements.
 
 PLAN §2's whole-wallet FIFO setting isn't built here: the engine doesn't support it yet (ADR 0041 §5).
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -38,7 +42,9 @@ from typing import Any, Final, Literal
 from coinacct.domain.chain import MAX_SATS, is_hash
 from coinacct.storage import events as ev
 from coinacct.storage.change_log import Origin, append
-from coinacct.storage.db import transaction
+from coinacct.storage.db import DbBusy, DbError, transaction
+
+log = logging.getLogger(__name__)
 
 type LinkSource = Literal["record", "user"]
 MAX_VOUT: Final = 2**32 - 1  # an output index is a 32-bit unsigned number in a transaction
@@ -106,10 +112,11 @@ def set_tracking_start(
 
 
 def clear_tracking_start(conn: sqlite3.Connection, account: int, *, at: str, origin: Origin = "user") -> None:
-    """Remove account `account`'s tracking start, logged; nothing to remove logs nothing."""
+    """Remove self-custody account `account`'s tracking start, logged; nothing to remove logs nothing.
+    An unknown account, or one that isn't self-custody, is refused, as `set_tracking_start` refuses it."""
     ev.log_time(at)
     with _refusals(), transaction(conn):
-        _account_id(account)
+        _self_custody(conn, account)
         before = tracking_start(conn, account)
         if before is None:
             return
@@ -327,12 +334,46 @@ def _moment(value: object, what: str) -> str:
 
 
 @contextmanager
+def writing(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """`transaction(conn)` with SQLite's errors mapped, its `COMMIT` included: for a caller that does
+    more inside the write's transaction, such as reading the clock under the writer's lock (T-508)."""
+    with _refusals(), transaction(conn):
+        yield conn
+
+
+@contextmanager
+def snapshot(reader: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """One read transaction on reader `reader`, so every statement of a read sees one snapshot
+    (architecture §3), with SQLite's errors mapped, the body's reads included. The caller closes it."""
+    with _refusals():
+        reader.execute("BEGIN")
+        yield reader
+        reader.execute("COMMIT")
+
+
+@contextmanager
 def _refusals() -> Iterator[None]:
-    """The schema's refusals as a `TracingError` with a fixed message: SQLite's text can carry values."""
+    """The schema's refusals as a `TracingError` with a fixed message, and every other SQLite error as
+    `_sqlite_refusal` maps it: SQLite's text can carry values."""
     try:
         yield
     except sqlite3.IntegrityError:
         raise TracingError("the user DB refused the tracking record: a rule it breaks") from None
+    except sqlite3.Error as e:
+        raise _sqlite_refusal(e) from None
+
+
+def _sqlite_refusal(e: sqlite3.Error) -> DbError | TracingError:
+    """A SQLite error as a fixed message, with only its error code in the log (its text can name the
+    constraint or the file): busy is `DbBusy`; a damaged file names the backup (T-408); anything else
+    (a full disk, an I/O error) says the DB can't be used now."""
+    code = str(getattr(e, "sqlite_errorname", None) or type(e).__name__)
+    log.warning("coin tracing couldn't use the user DB: %s", code)
+    if code.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+        return DbBusy("the user DB is busy; try again in a moment")
+    if code.startswith(("SQLITE_CORRUPT", "SQLITE_NOTADB")):
+        return TracingError(_DAMAGED)
+    return TracingError("the user DB can't be used right now; see the log")
 
 
 @contextmanager
@@ -357,6 +398,8 @@ __all__ = [
     "links",
     "remove_link",
     "set_tracking_start",
+    "snapshot",
     "tracking_start",
     "tracking_starts",
+    "writing",
 ]

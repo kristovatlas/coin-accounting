@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -18,7 +18,7 @@ from coinacct.storage import events as ev
 from coinacct.storage import tracing as tr
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
-from coinacct.storage.db import open_db
+from coinacct.storage.db import DbBusy, open_db
 from coinacct.storage.migrations import STEPS
 
 AT = "2026-10-14T12:00:00+00:00"
@@ -59,6 +59,25 @@ def logged(conn: sqlite3.Connection, kind: str, subject: str) -> list[tuple[Any,
         (kind, subject),
     ).fetchall()
     return [(None if b is None else json.loads(b), json.loads(a), o) for b, a, o in rows]
+
+
+class Failing:
+    """A connection whose statements starting with `prefix` raise SQLite's error `code`, with text that
+    names a path and a value, as SQLite's own can."""
+
+    def __init__(self, conn: sqlite3.Connection, prefix: str, code: str) -> None:
+        self.conn, self.prefix, self.code = conn, prefix, code
+
+    @property
+    def in_transaction(self) -> bool:
+        return self.conn.in_transaction
+
+    def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+        if sql.startswith(self.prefix):
+            e = sqlite3.OperationalError(f"disk I/O error in /secret/user.db near {TXID}")
+            e.sqlite_errorname = self.code
+            raise e
+        return self.conn.execute(sql, params)
 
 
 def refuse_log_rows(conn: sqlite3.Connection) -> None:
@@ -157,6 +176,19 @@ def test_only_a_self_custody_account_has_a_tracking_start(
         tr.set_tracking_start(conn, True, START, at=AT)  # a bool isn't an id
     with pytest.raises(sqlite3.IntegrityError, match="only a self-custody account"):
         conn.execute("INSERT INTO tracking_start VALUES (?, ?, ?)", (exchange, START.isoformat(), AT))
+
+
+def test_clearing_refuses_an_unknown_or_custodial_account_as_setting_does(
+    conn: sqlite3.Connection, accounts: tuple[int, int]
+) -> None:
+    _, exchange = accounts
+    with pytest.raises(tr.TracingError, match="only a self-custody account"):
+        tr.clear_tracking_start(conn, exchange, at=AT)
+    with pytest.raises(tr.TracingError, match="no such account"):
+        tr.clear_tracking_start(conn, 9999, at=AT)
+    with pytest.raises(tr.TracingError, match="an account id"):
+        tr.clear_tracking_start(conn, True, at=AT)
+    assert conn.execute("SELECT count(*) FROM change_log").fetchone()[0] == 0
 
 
 def test_a_tracking_start_is_never_entered_before_the_one_it_replaces_t408(
@@ -541,3 +573,105 @@ def test_a_gift_received_links_its_sats(conn: sqlite3.Connection, accounts: tupl
     )
     tr.add_link(conn, gift, tr.Link(TXID, 0, 10), at=AT)
     assert len(tr.links(conn, gift)) == 1
+
+
+# SQLite's errors
+
+BUSY_OR_REFUSED = [
+    ("SQLITE_BUSY", DbBusy, "busy"),
+    ("SQLITE_LOCKED_SHAREDCACHE", DbBusy, "busy"),
+    ("SQLITE_IOERR_WRITE", tr.TracingError, "the user DB can't be used right now; see the log"),
+    ("SQLITE_FULL", tr.TracingError, "the user DB can't be used right now; see the log"),
+    ("SQLITE_CORRUPT", tr.TracingError, r"damaged \(T-408\): restore the user DB from a backup"),
+    ("SQLITE_NOTADB", tr.TracingError, r"damaged \(T-408\): restore the user DB from a backup"),
+]
+
+
+def refused_without_sqlites_text(
+    caplog: pytest.LogCaptureFixture,
+    raised: pytest.ExceptionInfo[Exception],
+    code: str,
+    *,
+    logged: bool = True,
+) -> None:
+    assert "/secret" not in str(raised.value) and TXID not in str(raised.value)
+    assert "disk I/O" not in str(raised.value)
+    assert "/secret" not in caplog.text and TXID not in caplog.text
+    assert (code in caplog.text) is logged
+
+
+@pytest.mark.parametrize("case", BUSY_OR_REFUSED)
+@pytest.mark.parametrize(
+    "prefix",
+    ["BEGIN", "SELECT t.tax_account_id", "SELECT txid", "SELECT id, kind", "COMMIT"],  # the read's own too
+)
+def test_a_sqlite_error_in_a_snapshot_is_a_fixed_refusal(
+    conn: sqlite3.Connection,
+    accounts: tuple[int, int],
+    caplog: pytest.LogCaptureFixture,
+    prefix: str,
+    case: tuple[str, type[Exception], str],
+) -> None:
+    code, error, message = case
+    wallet, _ = accounts
+    tr.set_tracking_start(conn, wallet, START, at=AT)
+    event = ev.add_event(conn, buy(wallet), at=AT)
+    tr.add_link(conn, event, tr.Link(TXID, 0, 600), at=AT)
+    reader = cast(sqlite3.Connection, Failing(conn, prefix, code))
+    with pytest.raises(error, match=message) as raised:
+        with tr.snapshot(reader):
+            tr.tracking_starts(reader)
+            tr.links(reader, event)
+            tr.all_links(reader)
+    refused_without_sqlites_text(caplog, raised, code)
+
+
+@pytest.mark.parametrize("case", BUSY_OR_REFUSED)
+@pytest.mark.parametrize(
+    "prefix", ["BEGIN IMMEDIATE", "INSERT INTO tracking_start", "INSERT INTO change_log"]
+)
+def test_a_sqlite_error_in_a_write_is_a_fixed_refusal_and_writes_nothing(
+    conn: sqlite3.Connection,
+    accounts: tuple[int, int],
+    caplog: pytest.LogCaptureFixture,
+    prefix: str,
+    case: tuple[str, type[Exception], str],
+) -> None:
+    code, error, message = case
+    wallet, _ = accounts
+    writer = cast(sqlite3.Connection, Failing(conn, prefix, code))
+    with pytest.raises(error, match=message) as raised:
+        tr.set_tracking_start(writer, wallet, START, at=AT)
+    begin_busy = prefix == "BEGIN IMMEDIATE" and error is DbBusy  # `transaction` maps it itself, unlogged
+    refused_without_sqlites_text(caplog, raised, code, logged=not begin_busy)
+    assert tr.tracking_starts(conn) == {}
+    assert conn.execute("SELECT count(*) FROM change_log").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("case", BUSY_OR_REFUSED)
+def test_a_failed_commit_of_a_grouped_write_is_a_fixed_refusal_and_writes_nothing(
+    conn: sqlite3.Connection,
+    accounts: tuple[int, int],
+    caplog: pytest.LogCaptureFixture,
+    case: tuple[str, type[Exception], str],
+) -> None:
+    code, error, message = case
+    wallet, _ = accounts
+    writer = cast(sqlite3.Connection, Failing(conn, "COMMIT", code))
+    with pytest.raises(error, match=message) as raised:
+        with tr.writing(writer):
+            tr.set_tracking_start(writer, wallet, START, at=AT)
+    refused_without_sqlites_text(caplog, raised, code)
+    assert not conn.in_transaction
+    assert tr.tracking_starts(conn) == {}
+    assert conn.execute("SELECT count(*) FROM change_log").fetchone()[0] == 0
+
+
+def test_the_schemas_refusals_keep_their_own_message(
+    conn: sqlite3.Connection, accounts: tuple[int, int]
+) -> None:
+    wallet, _ = accounts
+    refuse_log_rows(conn)
+    with pytest.raises(tr.TracingError, match="refused the tracking record"):
+        with tr.writing(conn):
+            tr.set_tracking_start(conn, wallet, START, at=AT)

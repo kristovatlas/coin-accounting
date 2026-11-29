@@ -25,6 +25,13 @@ Routes:
   (every event with its choice of lots), `POST /api/events` (add), `/api/events/update`,
   `/api/events/remove` and `/api/events/identify` (when, from the app's clock). An unknown event is
   404, a refusal 422 with a fixed message, a busy DB 503.
+- Coin tracing (bearer; ADR 0041 §1, §4, T-105, T-408), through `services.tracing.Tracing`:
+  `GET /api/tracking-starts` (every self-custody account's), `POST /api/tracking-starts` (set or
+  replace one) and `/api/tracking-starts/clear`; `GET /api/events/links?event_id=N` (an event's links
+  to wallet outputs), `POST /api/events/links` (add one, the user's) and `/api/events/links/remove`. A
+  txid is only ever in a body (T-105). An unknown event is 404; an unknown or not self-custody account,
+  set or cleared, is a 422 refusal, as is any other, with a fixed message that never repeats the input
+  (T-403); a busy DB 503. A SQLite error is never a 500: busy is 503, anything else a fixed 422.
 - Ledger (bearer; PLAN §7, ADR 0021 §1, T-507, T-508), through `services.ledger.Ledger`:
   `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and
   each move's, the lots held, the late choices with the standing method's figures, what blocks a
@@ -89,6 +96,7 @@ from coinacct.services import events as event_service
 from coinacct.services import imports as import_service
 from coinacct.services import ledger as ledger_service
 from coinacct.services import price_cache
+from coinacct.services import tracing as tracing_service
 from coinacct.services.graph import Graph, NotFound
 from coinacct.services.history import History
 from coinacct.services.imports import Busy, ImportRefused, Imports, OfflineError, Owner
@@ -205,6 +213,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     events: event_service.Events | None = None,
     ledger: ledger_service.Ledger | None = None,
     prices: price_cache.PriceReader | None = None,
+    tracing: tracing_service.Tracing | None = None,
     planner: doxx_service.Planner | None = None,
 ) -> SecurityMiddleware:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -303,6 +312,8 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
         _ledger_routes(app, ledger, authenticated)
     if prices is not None:
         _price_routes(app, prices, authenticated)
+    if tracing is not None:
+        _tracing_routes(app, tracing, authenticated)
     if planner is not None:
         _planner_routes(app, planner, authenticated)
     return SecurityMiddleware(app, port=port)
@@ -721,6 +732,73 @@ def _event_routes(app: FastAPI, service: event_service.Events, authenticated: li
     def identify(body: Identification) -> dict[str, int]:
         choices = tuple(event_service.Choice(c.lot, c.sats) for c in body.choices)
         service.identify(body.id, choices)
+        return {"id": body.id}
+
+
+class TrackingStartBody(Strict):
+    account: RowId
+    start: Annotated[AwareDatetime, BeforeValidator(_iso_moment)]
+
+
+class AccountRef(Strict):
+    account: RowId
+
+
+class LinkRef(Strict):
+    id: RowId
+    txid: str = Field(pattern=HASH)
+    vout: int = Field(strict=True, ge=0, le=tracing_service.MAX_VOUT)
+
+
+class LinkBody(LinkRef):
+    sats: int = Field(strict=True, ge=1, le=MAX_SATS)
+
+
+def _tracing_routes(app: FastAPI, service: tracing_service.Tracing, authenticated: list[Any]) -> None:
+    @app.get("/api/tracking-starts", dependencies=authenticated)
+    def tracking_starts() -> dict[str, Any]:
+        return {
+            "tracking_starts": [
+                {"account": a, "start": s.start.isoformat(), "entered_at": s.entered_at.isoformat()}
+                for a, s in service.tracking_starts().items()
+            ]
+        }
+
+    @app.post("/api/tracking-starts", dependencies=authenticated)
+    def set_tracking_start(body: TrackingStartBody) -> dict[str, int]:
+        service.set_tracking_start(body.account, body.start)
+        return {"account": body.account}
+
+    @app.post("/api/tracking-starts/clear", dependencies=authenticated)
+    def clear_tracking_start(body: AccountRef) -> dict[str, int]:
+        service.clear_tracking_start(body.account)
+        return {"account": body.account}
+
+    # The event id is opaque, so a query parameter; a txid is only in a body or a response (T-105).
+    @app.get("/api/events/links", dependencies=authenticated)
+    def links(event_id: Annotated[int, Query(ge=1, le=2**63 - 1)]) -> dict[str, Any]:
+        return {
+            "id": event_id,
+            "links": [
+                {
+                    "txid": h.link.txid,
+                    "vout": h.link.vout,
+                    "sats": h.link.sats,
+                    "source": h.link.source,
+                    "linked_at": h.linked_at.isoformat(),
+                }
+                for h in service.links(event_id)
+            ],
+        }
+
+    @app.post("/api/events/links", status_code=201, dependencies=authenticated)
+    def add_link(body: LinkBody) -> dict[str, int]:
+        service.add_link(body.id, body.txid, body.vout, body.sats)
+        return {"id": body.id}
+
+    @app.post("/api/events/links/remove", dependencies=authenticated)
+    def remove_link(body: LinkRef) -> dict[str, int]:
+        service.remove_link(body.id, body.txid, body.vout)
         return {"id": body.id}
 
 
