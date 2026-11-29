@@ -721,7 +721,12 @@ def _blocking(item: Any) -> dict[str, Any]:
         }
     if isinstance(item, ledger_service.UnknownBasis):
         return {"kind": "unknown_basis", "lot": item.lot}
-    raise TypeError("an unknown kind of blocking item")  # pragma: no cover - the engine has no other
+    if isinstance(item, ledger_service.Untraced):
+        # a self-transfer, until the ledger passes coin-traced wallets (ADR 0041, #293): its id and
+        # reason only, never the engine's detail text, which repeats stored account names (T-403)
+        return {"kind": "untraced", "event": int(item.event), "reason": item.reason}
+    # the ledger passes no opening allocations, so the engine makes no other kind
+    raise TypeError("an unknown kind of blocking item")  # pragma: no cover
 
 
 def _maybe_usd(amount: Decimal | None) -> str | None:

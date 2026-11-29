@@ -19,6 +19,7 @@ from coinacct.storage import accounts as ac
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import DbBusy, open_db, open_reader
+from coinacct.tax import engine
 
 from .asgi import PORT, Reply, call
 
@@ -181,15 +182,36 @@ def test_money_is_written_without_an_exponent(amount: str, text: str) -> None:
     assert _usd(Decimal(amount)) == text
 
 
-def test_an_engine_refusal_is_a_422_naming_only_the_event_t403(world: World) -> None:
+def test_an_engine_refusal_is_a_422_naming_only_the_event_t403(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's own text can repeat stored lot ids and account names; the reply names only the
+    event. The engine is made to refuse: stored events that would make it refuse are refused by
+    storage first, and self-transfers now block instead (ADR 0041)."""
     world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
-    cold = ac.add_tax_account(world.db, "Cold wallet", "self_custody")
-    move = world.add("self_transfer", world.wallet, "2024-03-02T12:00:00Z", 1_000, to=cold)  # not traced yet
+
+    def refuse(*args: object, **kwargs: object) -> engine.Result:
+        raise engine.EngineError("event '7': lot 'Cold wallet secret label' can't be used")
+
+    monkeypatch.setattr(engine, "run", refuse)
     reply = world.ledger()
     assert reply.status == 422
     assert reply.json() == {
-        "error": f"the lot engine can't use event {move} as stored: check it, its accounts and its lots"
+        "error": "the lot engine can't use event 7 as stored: check it, its accounts and its lots"
     }
+
+
+def test_a_self_transfer_blocks_as_untraced_naming_only_the_event_adr0041(world: World) -> None:
+    """The ledger doesn't pass coin-traced wallets yet (#293), so the engine blocks a self-transfer,
+    figuring it by FIFO meanwhile. The reply gives the event and the reason, not the engine's detail,
+    which names the account."""
+    world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    cold = ac.add_tax_account(world.db, "Cold wallet", "self_custody")
+    move = world.add("self_transfer", world.wallet, "2024-03-02T12:00:00Z", 1_000, to=cold)
+    reply = world.ledger()
+    assert reply.status == 200
+    assert reply.json()["blocking"] == [{"kind": "untraced", "event": move, "reason": "mixed_transfer"}]
+    assert "Cold wallet" not in reply.body.decode() and "Wallet" not in reply.body.decode()
 
 
 def test_a_gift_without_its_donors_basis_blocks_a_report(world: World) -> None:
