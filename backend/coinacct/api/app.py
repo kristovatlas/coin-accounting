@@ -1103,11 +1103,12 @@ def _pick(p: Any) -> dict[str, Any]:
 def _event(e: Any) -> dict[str, Any]:
     """An event as the engine took it: the ledger passes acquisitions, disposals and transfers, and a
     coin-traced wallet's spend as the transaction its txid names, shown as its leaving event with that
-    txid (ADR 0041 §2): the coins it spends chose its lots."""
+    txid and its kind (`leaving_kind`: a sale, spend, gift, deposit or self-transfer; ADR 0041 §2):
+    the coins it spends chose its lots."""
     if isinstance(e, report_service.WalletTx):
-        if e.leaving is None:  # pragma: no cover - the ledger passes no consolidation yet (#293)
+        if e.leaving is None or e.also:  # pragma: no cover - the ledger passes no consolidation yet (#293)
             raise TypeError("a wallet transaction the ledger doesn't pass")
-        return _event(e.leaving) | {"txid": e.txid}
+        return _event(e.leaving) | {"txid": e.txid, "leaving_kind": e.leaving.kind}
     out: dict[str, Any] = {
         "event": int(e.id),
         "account": int(e.account),
