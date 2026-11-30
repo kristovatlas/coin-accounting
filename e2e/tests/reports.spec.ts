@@ -134,10 +134,9 @@ test("a stale choice of lots is warned about on every report, before its figures
   const app = await startApp();
   try {
     const load = await open(page, app.launchFile, "2025");
-    // As in the API's tests (`_stale`): a wallet's deposit with no choice moves FIFO's oldest lot, the
-    // first purchase's. The exchange's sale chose the second purchase's lot as that deposit would have
-    // moved it, a lot that doesn't exist, so the choice is stale and FIFO is taken (ADR 0044).
-    const wallet = await post(page, "/api/tax-accounts", { name: "Wallet", kind: "self_custody" });
+    // As in the API's tests: on an exchange account in manual mode (a wallet's coins choose its lots,
+    // ADR 0041), an earlier sale with no choice sold the first purchase's lot by FIFO, so the later
+    // sale's choice of that lot is stale and FIFO is taken (ADR 0044).
     const exchange = await post(page, "/api/entities", { name: "An exchange", kind: "exchange" });
     const manual = await post(page, "/api/tax-accounts", {
       name: "Hand-picked",
@@ -145,21 +144,15 @@ test("a stale choice of lots is warned about on every report, before its figures
       entity_id: exchange,
       automatic: false,
     });
-    await post(page, "/api/events", { kind: "buy", account: wallet, at: "2024-01-02T12:00:00Z", sats: 1_000, usd: "10.00" });
-    const second = await post(page, "/api/events", {
+    const first = await post(page, "/api/events", {
       kind: "buy",
-      account: wallet,
-      at: "2024-02-02T12:00:00Z",
+      account: manual,
+      at: "2024-01-02T12:00:00Z",
       sats: 1_000,
-      usd: "20.00",
+      usd: "10.00",
     });
-    const deposit = await post(page, "/api/events", {
-      kind: "deposit",
-      account: wallet,
-      to: manual,
-      at: "2024-03-02T12:00:00Z",
-      sats: 1_000,
-    });
+    await post(page, "/api/events", { kind: "buy", account: manual, at: "2024-02-02T12:00:00Z", sats: 1_000, usd: "20.00" });
+    await post(page, "/api/events", { kind: "sell", account: manual, at: "2024-03-02T12:00:00Z", sats: 1_000, usd: "15.00" });
     const sale = await post(page, "/api/events", {
       kind: "sell",
       account: manual,
@@ -167,7 +160,7 @@ test("a stale choice of lots is warned about on every report, before its figures
       sats: 500,
       usd: "30.00",
     });
-    await post(page, "/api/events/identify", { id: sale, choices: [{ lot: `${second}@${deposit}`, sats: 500 }] });
+    await post(page, "/api/events/identify", { id: sale, choices: [{ lot: `${first}`, sats: 500 }] });
     await load();
 
     for (const id of REPORTS) {
@@ -193,7 +186,7 @@ test("a stale choice of lots is warned about on every report, before its figures
 
     const entry = page.locator(`#report-audit-trail .audit-entry[data-event="${sale}"]`);
     await expect(entry.locator(".audit-stale")).toContainText("FIFO was used");
-    await expect(entry.locator(".audit-stale")).toContainText(`${second}@${deposit}`);
+    await expect(entry.locator(".audit-stale")).toContainText(`${first}`);
 
     expect(await violations()).toEqual([]);
   } finally {

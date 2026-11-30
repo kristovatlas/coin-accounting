@@ -58,3 +58,39 @@
 .report-envelope dd {
   margin: 0 0 0.25rem 1rem;
 }
+
+/* The sell planner (views/SellPlanner.tsx): certain and inferred links look different, not only in
+   words, and its notices stand out (T-505, T-511). */
+.planner-note,
+.planner-notice {
+  border-left: 4px solid #b26b00;
+  padding-left: 0.5rem;
+}
+
+.planner-certain .planner-confidence {
+  font-weight: bold;
+}
+
+.planner-inferred .planner-confidence {
+  font-style: italic;
+}
+
+.planner-no-link {
+  font-style: italic;
+}
+
+/* Co-spend suggestions in the graph's transaction panel (T-504): set apart as suggestions. */
+.graph-cospend {
+  border-top: 1px solid #ccc;
+  margin-top: 1rem;
+  padding-top: 0.5rem;
+}
+.graph-cospend-note {
+  font-style: italic;
+}
+.graph-cospend-item {
+  margin-bottom: 0.5rem;
+}
+.graph-cospend-shared {
+  font-weight: bold;
+}

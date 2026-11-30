@@ -237,8 +237,18 @@ export type GraphTx = {
   confirmations: number;
   block_time: number | null;
   mixing: boolean | null; // the user's flag; null if nobody has set one
+  cospend: CoSpend | null;
   inputs: GraphInput[];
   outputs: GraphOutput[];
+};
+// Co-spend suggestions (doxx/cospend.py, PLAN §3, T-504): an unrecorded address spent alongside a recorded
+// one, perhaps that owner's. Only suggestions: none is applied until the user accepts it.
+export type CoSpendCandidate = { entity_id: number; tax_account_ids: number[] }; // accounts: the user's only
+export type CoSpendSuggestion = { script: string; address: string | null };
+export type CoSpend = {
+  withheld: "mixing_flag" | "unconfirmed" | "queued_for_review" | "looks_like_coinjoin" | null; // why none are suggested
+  candidates: CoSpendCandidate[]; // the recorded inputs' owners: whose each suggestion may be
+  suggestions: CoSpendSuggestion[];
 };
 export type Spender = {
   state: "unspendable" | "unspent" | "spent_unconfirmed" | "spent";
@@ -273,6 +283,19 @@ export type AddressTagBody = {
 
 export const tagAddress = (session: string, tag: AddressTagBody) =>
   call<{ new: boolean }>(session, "POST", "/api/tags/address", tag);
+
+// The server reads the transaction again and accepts only a suggestion it makes now (T-504).
+export const acceptCospend = (
+  session: string,
+  body: {
+    txid: string;
+    blockhash: string | null;
+    script: string;
+    entity_id: number;
+    tax_account_id: number | null; // the user's own address only
+    label: string;
+  },
+) => call<{ new: boolean }>(session, "POST", "/api/tags/cospend", body);
 
 export const setMixing = (session: string, txid: string, mixing: boolean) =>
   call<{ mixing: boolean }>(session, "POST", "/api/tags/mixing", { txid, mixing });
@@ -339,6 +362,46 @@ export function satsOf(text: string): number | null {
   return sats > 0 && sats <= 2_100_000_000_000_000 ? sats : null;
 }
 
+// --- The sell planner (services/doxx; PLAN §5, M4; ADR 0010; T-504, T-505, T-511) ---------------------
+
+export type Point = { txid: string; vout: number };
+export type DoxxReason = "paid_to" | "change_of" | "received_from" | "address_reuse" | "cluster_backward" | "manual";
+export type DoxxLink = {
+  entity: number;
+  confidence: "certain" | "inferred";
+  reason: DoxxReason;
+  txid: string | null;
+  source: Point | null;
+  heuristic: boolean; // rests on the common-input cluster (T-504)
+};
+export type PlannedCoin = Point & {
+  sats: number;
+  script: string;
+  address: string | null;
+  height: number;
+  complete: boolean;
+  links: DoxxLink[];
+};
+/** A doxx set: the identity-knowing entities that can link its coins; empty means no known link (T-505). */
+export type DoxxGroup = { entities: number[]; sats: number; utxos: PlannedCoin[] };
+export type Plan = {
+  as_of: Tip | null;
+  catching_up: boolean;
+  complete: boolean;
+  entities: { id: number; name: string }[];
+  groups: DoxxGroup[];
+  suggestions: (Point & { entity: number; from_txid: string })[];
+  unresolved: (Point & { entity: number; why: string })[];
+  uncached: string[];
+  partial: string[];
+  incomplete: string[]; // script hex
+  unmatched_events: number[];
+  withdrawals_without_txid: number[];
+  not_yet: { field: string; issue: number }[];
+};
+
+export const getSellPlan = (session: string) => call<Plan>(session, "GET", "/api/sell-planner");
+
 // --- Reports (services/reports; PLAN §8, M7, ADR 0040, ADR 0044, T-503, T-507, T-508) -------------------
 // USD amounts are the API's exact-cent text and are shown as given, never parsed into numbers.
 
@@ -366,6 +429,8 @@ export type Envelope = {
 export type Blocking =
   | { kind: "missing_lots"; event: number; sats: number; proceeds: string }
   | { kind: "unknown_basis"; lot: string }
+  // a wallet with no tracking start names its account; every other untraced block, its event (ADR 0041)
+  | { kind: "untraced"; account: number; reason: "no_tracking_start" }
   | { kind: "untraced"; event: number; reason: string }
   | { kind: "reorged"; event: number };
 /** A lot part as the ledger shows it: an allocation, a gift given or a moved part. */

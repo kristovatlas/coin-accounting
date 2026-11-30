@@ -28,6 +28,7 @@ from coinacct.services.ledger import Ledger, Run, run_upto
 from coinacct.services.reports import Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
+from coinacct.storage import tracing
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
@@ -35,6 +36,7 @@ from coinacct.storage.settings import set_time_zone
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
 from coinacct.tax.rules import RULESET
+from coinacct.tax.tracing import Output
 
 AT = "2026-10-14T12:00:00+00:00"
 D = Decimal
@@ -145,6 +147,7 @@ def test_the_prefix_run_takes_the_same_methods_and_a_refusal_is_fixed_t403(
 def test_a_reorged_events_block_is_listed_with_the_engines(db: tuple[sqlite3.Connection, Ledger]) -> None:
     conn, ledger = db
     wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    tracing.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)  # else it blocks
     txid = "ef" * 32
     bought = ev.add_event(
         conn, ev.Event("buy", wallet, datetime(2025, 1, 2, tzinfo=UTC), 1_000, D("10.00"), txid=txid), at=AT
@@ -196,13 +199,27 @@ def _run(**changes: object) -> Run:
         engine.run(_inputs(), {"1": "fifo"}),  # the hash never reads the result
         (),
         (),
-        (WALLET, EXCHANGE),
-        (),
-        {2: ((ev.Choice("1", 500),), CHOSEN_AT)},
-        {1: "ab" * 32},
-        "America/New_York",
+        tax_accounts=(WALLET, EXCHANGE),
+        chosen={2: ((ev.Choice("1", 500),), CHOSEN_AT)},
+        txids={1: "ab" * 32},
+        time_zone="America/New_York",
     )
     return dataclasses.replace(run, **changes)  # type: ignore[arg-type]
+
+
+def _wallet_tx(**changes: object) -> engine.WalletTx:
+    """A coin-traced wallet's spend: a synthetic coin of account 1 out to someone else's script."""
+    tx = engine.WalletTx(
+        "4",
+        "1",
+        date(2025, 8, 1),
+        NOON.replace(month=8),
+        "ef" * 32,
+        (engine.Spent("cd" * 32 + ":0", 1_000, "1"),),
+        (Output(0, 990, bytes.fromhex("0014" + "33" * 20), event="5"),),
+        engine.Disposal("5", "1", date(2025, 8, 1), NOON.replace(month=8), "spend", 990, D("9.90")),
+    )
+    return dataclasses.replace(tx, **changes)
 
 
 def _event(i: int, **changes: object) -> list[engine.Event]:
@@ -213,7 +230,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "14f10f13794c78ec4d472c8c58969f121862d5c05412ad3718336ebdaeda4ed5"
+PINNED = "f33ff235c064fc24d2e9c08dd5fdf3aed5dbeff34cdad7c9bd136e2fbc48ea82"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -275,10 +292,46 @@ def test_the_input_hash_is_stable_across_runs_t503() -> None:
         pytest.param({"txids": {1: "ac" * 32}}, id="txid"),
         pytest.param({"txids": {1: "ab" * 32, 2: "cd" * 32}}, id="txid-added"),
         pytest.param({"reorged": (1,)}, id="reorged"),
+        # coin tracing's input (ADR 0041): a wallet transaction's chain data, and tracking starts
+        pytest.param({"inputs": [*_inputs(), _wallet_tx()]}, id="wallet-tx"),
+        pytest.param({"wallets": {"1": engine.Wallet(NOON)}}, id="tracking-start"),
+        pytest.param({"wallets": {"1": engine.Wallet(None)}}, id="tracking-start-unset"),
     ],
 )
 def test_the_input_hash_changes_when_any_input_changes_t503(changed: dict[str, object]) -> None:
     assert service.input_hash(_run(**changed)) != service.input_hash(_run())
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        pytest.param({"txid": "ee" * 32}, id="txid"),
+        pytest.param({"inputs": (engine.Spent("cd" * 32 + ":1", 1_000, "1"),)}, id="input-outpoint"),
+        pytest.param({"inputs": (engine.Spent("cd" * 32 + ":0", 1_000, None),)}, id="input-owner"),
+        pytest.param(
+            {"outputs": (Output(0, 990, bytes.fromhex("0014" + "44" * 20), event="5"),)}, id="output-script"
+        ),
+        pytest.param({"outputs": (Output(0, 990, bytes.fromhex("0014" + "33" * 20)),)}, id="output-event"),
+    ],
+)
+def test_the_input_hash_covers_a_wallet_transactions_chain_data_adr0041(changed: dict[str, object]) -> None:
+    base = service.input_hash(_run(inputs=[*_inputs(), _wallet_tx()]))
+    assert service.input_hash(_run(inputs=[*_inputs(), _wallet_tx(**changed)])) != base
+
+
+def test_the_input_hash_covers_each_wallets_tracking_start_adr0041() -> None:
+    """The coins received before a wallet's tracking start draw from its pool; after it, they block."""
+    hashes = {
+        service.input_hash(_run(wallets=wallets))
+        for wallets in (
+            {"1": engine.Wallet(NOON)},
+            {"1": engine.Wallet(NOON.replace(day=2))},
+            {"1": engine.Wallet(None)},
+            {"3": engine.Wallet(NOON)},
+            {"1": engine.Wallet(NOON), "3": engine.Wallet(NOON)},
+        )
+    }
+    assert len(hashes) == 5
 
 
 def test_the_input_hash_leaves_out_what_isnt_tax_input() -> None:
@@ -333,6 +386,12 @@ def test_storages_usd_amounts_hash_at_one_exponent_393(db: tuple[sqlite3.Connect
     assert '{"decimal":"0.00"}' in service._payload(_run(inputs=_event(1, proceeds=D("0.00"))))  # a zero
 
 
+def _exchange(conn: sqlite3.Connection) -> int:
+    return ac.add_tax_account(
+        conn, "Exchange", "custodial", entity_id=ac.add_entity(conn, "Exchange", "exchange")
+    )
+
+
 def _five(reports: Reports) -> list[Callable[[], service.Report[Any]]]:
     return [
         lambda: reports.form_8949(2025),
@@ -356,7 +415,7 @@ def test_an_input_the_hash_cant_take_is_the_fixed_refusal_t403(  # noqa: PLR0913
     """#393, #395: an input only the hash reads, and can't take, is the hash's own fixed refusal on every
     report, never the type's or the value's text, and is logged by the value's type name only."""
     conn, ledger = db
-    _sale(conn, ac.add_tax_account(conn, "Wallet", "self_custody"), 2025)
+    _sale(conn, _exchange(conn), 2025)  # an exchange: a wallet's sale needs its transaction (ADR 0041)
     run = ledger.run()
     assert run.stale == ()  # so no builder reads `run.chosen` (the audit trail reads only stale ones)
     # no builder reads the time zone, or a choice that isn't stale; the hash reads both
@@ -392,7 +451,7 @@ def test_a_type_error_elsewhere_is_not_the_hashs_refusal_395(
     """#395: only the hash's own refusal is turned into a fixed message; any other `TypeError` is a bug
     and propagates as itself."""
     conn, ledger = db
-    _sale(conn, ac.add_tax_account(conn, "Wallet", "self_custody"), 2025)
+    _sale(conn, _exchange(conn), 2025)  # an exchange: a wallet's sale needs its transaction (ADR 0041)
 
     def broken(run: Run) -> service.Settings:
         raise TypeError("a bug")
@@ -423,7 +482,7 @@ def test_the_envelopes_rule_set_is_the_built_reports_395(
     """#395: an unblocked report's envelope names the rule set its builder figured it under, not a
     constant beside it."""
     conn, ledger = db
-    _sale(conn, ac.add_tax_account(conn, "Wallet", "self_custody"), 2025)
+    _sale(conn, _exchange(conn), 2025)  # an exchange: a wallet's sale needs its transaction (ADR 0041)
     real = getattr(builders, builder)
     monkeypatch.setattr(
         builders, builder, lambda *a, **k: dataclasses.replace(real(*a, **k), ruleset="1999-01-01")
@@ -517,7 +576,8 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
     wallet = ac.add_tax_account(conn, "Wallet", "self_custody", standing_method="fifo", automatic=False)
     entity = ac.add_entity(conn, "Some exchange", "exchange")
     exchange = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=entity, issues_1099da=True)
-    _sale(conn, wallet, 2025)
+    _sale(conn, exchange, 2025)  # on the exchange: a wallet's sale needs its transaction (ADR 0041)
+    tracing.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)  # else it blocks
     set_time_zone(conn, "Europe/Amsterdam")
     reports = Reports(ledger)
     run = ledger.run()
@@ -542,7 +602,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 1  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 2  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -578,7 +638,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            1,
+            2,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,

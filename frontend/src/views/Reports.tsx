@@ -74,7 +74,9 @@ function blocking(b: Blocking): string {
     case "unknown_basis":
       return `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "untraced":
-      return `Event ${b.event} can't be traced: ${b.reason}`;
+      return "account" in b
+        ? `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`
+        : `Event ${b.event} can't be traced: ${b.reason}`;
     case "reorged":
       return `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
   }
