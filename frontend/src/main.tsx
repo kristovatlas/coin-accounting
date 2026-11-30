@@ -9,6 +9,7 @@ import { Events } from "./views/Events";
 import { Graph } from "./views/Graph";
 import { Holdings } from "./views/Holdings";
 import { Imports } from "./views/Imports";
+import { Reports } from "./views/Reports";
 import { SellPlanner } from "./views/SellPlanner";
 
 // Before anything renders: the token leaves the address bar at once (T-110), and the claim runs
@@ -76,6 +77,7 @@ function App() {
           <Graph session={state.session} />
           <SellPlanner session={state.session} />
           <Imports session={state.session} />
+          <Reports session={state.session} />
         </>
       )}
     </main>

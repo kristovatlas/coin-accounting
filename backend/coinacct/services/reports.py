@@ -25,25 +25,46 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
 - **Income** rows name no source yet.
 - **The audit trail** (`audit_trail`) is the tax year's events with the lot movements the engine
-  recorded for each, and the events whose choice went stale marked as taking FIFO (ADR 0044). It is
-  blocked as every report is.
+  recorded for each, and the events whose choice went stale marked as taking FIFO, with the choice
+  dropped (ADR 0044); those whose stored choice automatic mode didn't use (ADR 0021 §1); whether FIFO
+  was the account's standing order; and each stored event's txid (T-503). It is blocked as every
+  report is.
+- **The envelope** (PLAN §8; T-503, T-507): every report, blocked or not, carries the app version
+  (`domain.version`), the settings that decide its tax treatment (`Settings`: the time zone tax dates
+  are taken in, and each account's kind, standing order, automatic mode and 1099-DA flag), the rule
+  set (the built report's own; `tax.rules.RULESET` for a blocked one, which is every supported year's,
+  so known before the run), the input hash (`input_hash`) and its format (`input_hash_format`), and the
+  situations the app doesn't handle (`UNSUPPORTED`). The settings and the hash come from the same ledger
+  run, so the same snapshot of the user DB, as the report's figures.
 
-An engine refusal, of the run or of a builder, is the fixed message `ledger.refused` gives (T-403).
+An engine refusal, of the run or of a builder, is the fixed message `ledger.refused` gives (T-403). An
+input the hash can't serialize one way (`input_hash`'s `_Unhashable`, and only that) is its own fixed
+message, `HASH_REFUSED` (T-403): the stored rows passed storage's re-read check (T-408), so it is the
+app's fault, not damage a restore would fix. It is logged by the refused value's type name only.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
-from datetime import date
-from typing import Final, Literal
+from dataclasses import dataclass, fields, is_dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Final, Literal, Protocol
 
+from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, named, refused, run_upto, standing_methods
+from coinacct.storage.accounts import AccountKind
+from coinacct.storage.accounts import Method as StandingOrder
+from coinacct.storage.events import Choice
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
-from coinacct.tax.engine import Acquisition, Disposal, Event, LateIdentification, Transfer, WalletTx
+from coinacct.tax.engine import Acquisition, Disposal, Event, LateIdentification, Pick, Transfer, WalletTx
 from coinacct.tax.reports import (
+    POSITIONS,
     AuditTrail,
     Blocked,
     Form8949,
@@ -56,13 +77,17 @@ from coinacct.tax.reports import (
     Total,
     YearSummary,
 )
-from coinacct.tax.rules import FIRST_YEAR, LAST_YEAR, y2024
+from coinacct.tax.rules import FIRST_YEAR, LAST_YEAR, RULESET, y2024
 
 # the builders' result types are re-exported for the API, which imports only services (architecture §2)
 __all__ = [
     "FIRST_YEAR",
+    "HASH_REFUSED",
     "LAST_YEAR",
+    "POSITIONS",
+    "UNSUPPORTED",
     "YEAR_REFUSED",
+    "AccountSettings",
     "Acquisition",
     "AuditTrail",
     "Blocked",
@@ -77,16 +102,23 @@ __all__ = [
     "Reports",
     "Row",
     "Sale",
+    "Settings",
     "Stale",
     "Term",
     "Total",
     "Transfer",
     "WalletTx",
     "YearSummary",
+    "input_hash",
     "sales",
+    "settings",
 ]
 
+log = logging.getLogger(__name__)
+
 YEAR_REFUSED: Final = f"a tax year is a whole number from {FIRST_YEAR} to {LAST_YEAR}"
+# the fixed refusal when the report's input can't be hashed (T-403): a bug to report, not a restore
+HASH_REFUSED: Final = "this report's input can't be recorded in its input hash: please report this as a bug"
 _WARNING: Final = (
     "your choice of lots for this event couldn't be applied, so it wasn't used: {} was used instead"
 )
@@ -113,14 +145,182 @@ class Stale:
         return _WARNING.format(used)
 
 
+# The situations the app doesn't handle, shown on every report so none is silently mis-reported (T-507).
+# Each is out of scope for v1 (PLAN §7, "Out of scope for v1"; T-507's examples), or a tax year without
+# a rule set (T-507: "anything outside the supported rules"; `tax/rules`, which the report routes refuse).
+# The cases that block a report instead (PLAN §7's blocking conditions: ADR 0041 §3, ADR 0043) are listed
+# in `blocked` when they apply, so they aren't repeated here.
+UNSUPPORTED: Final[tuple[str, ...]] = (
+    "lost or stolen coins (PLAN §7)",
+    "forks and airdrops (PLAN §7)",
+    "state taxes: only US federal tax is figured (PLAN §7)",
+    "gift-tax basis adjustments under §1015(d) (PLAN §7)",
+    f"tax years outside {FIRST_YEAR} to {LAST_YEAR}, which have no rule set (tax/rules)",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AccountSettings:
+    """An account's settings that decide its tax treatment: its kind and 1099-DA flag pick a disposal's
+    Form 8949 box (`sales`), its standing order and automatic mode which lots leave (ADR 0021 §1)."""
+
+    id: int
+    kind: AccountKind
+    standing_method: StandingOrder | None  # None: no standing order, so the statutory FIFO fallback
+    automatic: bool
+    issues_1099da: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """The stored settings a report's figures depend on, from the ledger run's snapshot (T-507)."""
+
+    time_zone: str  # the IANA zone an event's tax date is taken in (PLAN §7)
+    confirmations: int  # the threshold below which a wallet transaction blocks (T-207, ADR 0041 §5)
+    accounts: tuple[AccountSettings, ...]
+
+
+# The input hash's format: changed whenever what it covers, or how it is serialized, changes.
+_HASH_FORMAT: Final = 3  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks
+
+
 @dataclass(frozen=True, slots=True)
 class Report[T]:
-    """A report, or why it can't be built, with every stale choice's warning and automatic mode's
-    unused choices (ADR 0021 §1)."""
+    """A report, or why it can't be built, with every stale choice's warning, automatic mode's unused
+    choices (ADR 0021 §1), and the envelope every report carries (PLAN §8, T-503, T-507)."""
 
     report: T | Blocked
     stale: tuple[Stale, ...]
     automatic: tuple[int, ...]
+    settings: Settings
+    input_hash: str
+    input_hash_format: int = _HASH_FORMAT
+    app_version: str = APP_VERSION
+    ruleset: str = RULESET  # the built report's; a blocked one's every supported year's (`_report`)
+    unsupported: tuple[str, ...] = UNSUPPORTED
+
+
+class _Ruled(Protocol):
+    """A built report: each names the rule set it was figured under."""
+
+    @property
+    def ruleset(self) -> str: ...
+
+
+def settings(run: Run) -> Settings:
+    """The run's tax-affecting settings (see `Settings`), accounts in id order."""
+    return Settings(
+        run.time_zone,
+        run.confirmations,
+        tuple(
+            AccountSettings(a.id, a.kind, a.standing_method, a.automatic, a.issues_1099da)
+            for a in sorted(run.tax_accounts, key=lambda a: a.id)
+        ),
+    )
+
+
+class _Unhashable(TypeError):
+    """A value the input hash can't serialize one way: raised by `_canonical` and its helpers only, so
+    `Reports._report` refuses this and lets every other `TypeError` (a bug) propagate. `kind` is the
+    value's type name, never the value."""
+
+    def __init__(self, message: str, kind: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def _canonical(value: object) -> object:
+    """`value` as plain JSON values, each kind of value one way only. A dataclass (an engine event or
+    pick, or a setting) is its type's name and every field, so a field added later is covered too;
+    anything else, such as a float, is refused rather than serialized loosely.
+
+    Every `Decimal` in the engine's input is a USD amount (sats are ints; no BTC amount is a Decimal),
+    and storage gives each one in exact cents at
+    one exponent: an event's `usd`, `fmv` and `missing_basis` are written as `str(signed_usd(...))`,
+    which quantizes to the cent and maps -0.00 to 0.00 (`storage.events._row`), and a stored row is read
+    back only if writing it again gives the same text (`storage.events._event`, T-408), so "10" or
+    "-0.00" is refused as damage; `Decimal("10.00")` keeps exponent -2. The ledger passes them to the
+    engine unchanged (`ledger.engine_events`), so `str` serializes equal amounts alike. A `Decimal` not
+    in that form, two fractional digits and no negative zero, is refused rather than hashed apart from
+    an equal one (no format change for this: every amount it took before it takes the same way).
+    Bytes (a traced output's script) are lowercase hex."""
+    if value is None or isinstance(value, bool | int | str):
+        return value
+    if isinstance(value, Decimal):
+        if value.as_tuple().exponent != -2 or (value.is_zero() and value.is_signed()):
+            raise _Unhashable(
+                "the input hash takes USD amounts in exact cents, written one way, only", "Decimal"
+            )
+        return {"decimal": str(value)}
+    if isinstance(value, bytes):
+        return {"hex": value.hex()}
+    if isinstance(value, date):  # a datetime is a date too
+        return _day_or_moment(value)
+    if isinstance(value, tuple | list):
+        return [_canonical(v) for v in value]
+    if is_dataclass(value):
+        named = {f.name: _canonical(getattr(value, f.name)) for f in fields(value)}
+        return {"type": type(value).__name__, "fields": named}
+    kind = type(value).__name__
+    raise _Unhashable(f"the input hash can't take a {kind}", kind)
+
+
+def _day_or_moment(value: date) -> dict[str, str]:
+    if not isinstance(value, datetime):
+        return {"date": value.isoformat()}
+    if value.tzinfo is None:
+        raise _Unhashable("the input hash takes timezone-aware moments only", "datetime")
+    return {"at": value.astimezone(UTC).isoformat()}
+
+
+def input_hash(run: Run) -> str:
+    """SHA-256 (hex) of the canonical JSON of what the run's reports were figured from (PLAN §8, T-503):
+
+    - the engine's input as the ledger built it (`Run.inputs`: every event with its tax date, sats,
+      dollar figures, and the picks and time of each choice the engine applied), and the standing
+      methods passed with it (`standing_methods`)
+    - the tax-affecting settings (`settings`: the time zone, the confirmation threshold and each
+      account's)
+    - every stored choice of lots (`Run.chosen`), the ones set aside as stale or by automatic mode too
+    - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`)
+    - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
+      inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
+      the chain cache, and the coins received from outside (`Received`)
+    - what the ledger's own chain checks block (`Run.unchecked`: a bad or ambiguous link, an
+      unconfirmed or untraceable transaction), so a blocked run and an unblocked one never share a hash
+
+    Not covered yet: price rows (no report reads a price yet); the change-log records of links and
+    tracking starts, and a wallet transaction's block height, position and raw block time (ADR 0041
+    §5: the ledger doesn't pass them to the engine yet); the time-zone database's version
+    (#316); and a disposal's form facts, which come from the account settings above until they can be
+    entered. The report's own parameter (its tax year or date), the app version and the rule set are
+    shown beside the hash, not in it; its format (`_HASH_FORMAT`) is in it and shown beside it as
+    `input_hash_format`. A blocked report carries all of these too. The hash holds no file path, only
+    the ledger's values, ids and the zone's IANA name, and reveals no input on its own: it can only
+    confirm a guess at the complete input, or a guess at one part of it, given the rest (as the audit
+    trail shows).
+
+    A value it can't serialize one way raises `_Unhashable`, a `TypeError` (see `_canonical`).
+    """
+    return hashlib.sha256(_payload(run).encode("ascii")).hexdigest()
+
+
+def _payload(run: Run) -> str:
+    """The canonical JSON text `input_hash` digests."""
+    payload = {
+        "format": _HASH_FORMAT,
+        "settings": _canonical(settings(run)),
+        "methods": _canonical(sorted(standing_methods(run.tax_accounts).items())),
+        "events": _canonical(run.inputs),
+        "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
+        "txids": _canonical(sorted(run.txids.items())),
+        "reorged": _canonical(sorted(run.reorged)),
+        "unchecked": _canonical(sorted([u.event, u.reason] for u in run.unchecked)),
+        "wallets": None
+        if run.wallets is None
+        else [[account, _canonical(w)] for account, w in sorted(run.wallets.items())],
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def sales(run: Run, tax_year: int) -> dict[str, Sale]:
@@ -156,6 +356,12 @@ def _stale(run: Run) -> tuple[Stale, ...]:
     account = {e.id: e.account for e in run.inputs}
     fifo = standing_methods(run.tax_accounts)
     return tuple(Stale(i, account.get(str(i)) in fifo) for i in run.stale)
+
+
+def _dropped(choice: tuple[tuple[Choice, ...], datetime]) -> builders.Dropped:
+    """A stale event's stored choice, as the engine's picks, for the audit trail (ADR 0044)."""
+    picks, identified_at = choice
+    return tuple(Pick(c.lot, c.sats) for c in picks), identified_at
 
 
 def _checked_year(tax_year: object) -> int:
@@ -198,7 +404,16 @@ class Reports:
         year = _checked_year(tax_year)
         return self._report(
             lambda run, blocking: builders.audit_trail(
-                run.inputs, named(run.result), year, blocking=blocking, stale=[str(i) for i in run.stale]
+                run.inputs,
+                named(run.result),
+                year,
+                blocking=blocking,
+                stale=[str(i) for i in run.stale],
+                dropped={str(i): _dropped(run.chosen[i]) for i in run.stale},
+                automatic=[str(i) for i in run.automatic],
+                standing=standing_methods(run.tax_accounts),
+                # a coin-traced wallet's spend goes in as its transaction, which carries its own txid
+                txids={str(i): txid for i, txid in run.txids.items() if str(i) in {e.id for e in run.inputs}},
             )
         )
 
@@ -211,11 +426,19 @@ class Reports:
             )
         )
 
-    def _report[T](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
+    def _report[T: _Ruled](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()
         blocking: list[object] = [*run.unchecked, *(Reorged(i) for i in run.reorged)]
         try:
             built = build(run, blocking)
         except engine.EngineError as e:
             raise refused(e) from None
-        return Report(built, _stale(run), run.automatic)
+        try:
+            digest = input_hash(run)
+        except _Unhashable as e:  # only the hash's own refusal; any other TypeError is a bug, raised
+            # a fixed line naming only the value's type, never the value (T-403)
+            log.warning("a report was refused: its input hash can't take a %s", e.kind)
+            raise ImportRefused(HASH_REFUSED) from None
+        # one rule set covers every supported year, so a blocked report carries that one (T-503)
+        ruleset = RULESET if isinstance(built, Blocked) else built.ruleset
+        return Report(built, _stale(run), run.automatic, settings(run), digest, ruleset=ruleset)

@@ -119,7 +119,8 @@ function Link({
  * certain. A group can mix certain and inferred coins (it is formed by entity set alone), so a mixed entity
  * says how many of its coins are certain; one linked only by inferred links (a heuristic, or through a
  * mixing transaction) "may" know. An empty set is "no known link", qualified whenever the plan says links
- * may be missing: incomplete coverage, or transactions or withdrawals it couldn't follow (T-511). */
+ * may be missing: incomplete coverage, or transactions or withdrawals it couldn't follow (T-511). Any
+ * group holding a coin the user removed a link from says so (T-511). */
 function heading(g: DoxxGroup, plan: Plan, name: (id: number) => string, removed: Removed): string {
   if (g.entities.length === 0) {
     const followed =
@@ -147,6 +148,8 @@ function heading(g: DoxxGroup, plan: Plan, name: (id: number) => string, removed
   const parts: string[] = [];
   if (known.length > 0) parts.push(`Known to: ${known.join(", ")}`);
   if (maybe.length > 0) parts.push(`May be known to (inferred only): ${maybe.join(", ")}`);
+  // a set that lost an owner to the user's removal reads as the whole set otherwise (T-511)
+  if (g.utxos.some((u) => removed.has(point(u)))) parts.push("after your removals (see each coin)");
   return parts.join("; ");
 }
 
@@ -285,6 +288,13 @@ function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
       {plan.partial.length > 0 && (
         <Listed id="planner-partial" items={plan.partial}>
           Some cached transactions lack a coin one of their inputs spent: links through them may be missing.
+        </Listed>
+      )}
+      {plan.detected_mixes.length > 0 && (
+        <Listed id="planner-detected-mixes" items={plan.detected_mixes}>
+          Some transactions nobody has marked look like CoinJoins (several outputs of one value, and others'
+          coins spent alongside yours). This plan doesn't count them as mixing until you mark one in the graph,
+          so links through them keep their certainty.
         </Listed>
       )}
       {plan.unmatched_events.length > 0 && (

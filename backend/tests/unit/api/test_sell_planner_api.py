@@ -18,7 +18,7 @@ from coinacct.services.startup import NodeStatus
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import DataDir, open_data_dir
 from coinacct.storage.db import DbBusy, open_db, open_reader
-from tests.unit.services.test_doxx import MINE, TIP, build, cover, damage_cached_tx, h
+from tests.unit.services.test_doxx import MINE, TIP, build, cover, damage_cached_tx, equal_payment, h
 
 from .asgi import PORT, Reply, call
 
@@ -105,6 +105,7 @@ def test_suggestions_unresolved_and_what_is_missing_come_too(data: DataDir) -> N
     assert body["uncached"] == [h(1), h(3), h(5), h(10), h(13)]
     assert body["unmatched_events"] == [ids["unmatched"]]
     assert body["partial"] == [] and body["withdrawals_without_txid"] == []
+    assert body["detected_mixes"] == []
     assert body["incomplete"] == sorted(MINE.values())  # nothing scanned in this story (T-511)
     assert (body["complete"], body["catching_up"]) == (False, False)
     assert body["not_yet"] == [{"field": "basis", "issue": 293}, {"field": "holding_period", "issue": 293}]
@@ -177,3 +178,17 @@ def test_without_the_service_there_is_no_route(data: DataDir) -> None:
     )
     session = call(app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
     assert call(app, "GET", PATH, headers={"Authorization": f"Bearer {session}"}).status == 404
+
+
+def test_a_transaction_that_looks_like_a_coinjoin_is_listed_t504(data: DataDir) -> None:
+    w = equal_payment(data)
+    try:
+        app, auth = app_with(w.planner)
+        body = call(app, "GET", PATH, headers=auth).json()
+    finally:
+        w.conn.close()
+    assert body["detected_mixes"] == [h(2)]
+    links = coins(body)[(h(2), 1)]["links"]
+    assert {link["confidence"] for link in links if link["entity"] == w.exchange} == {
+        "certain"
+    }  # suggested only

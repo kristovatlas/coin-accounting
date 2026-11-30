@@ -242,3 +242,28 @@ def test_the_upgrade_from_schema_16_keeps_the_data(tmp_path: Path) -> None:
         assert json.loads(row[0])["id"] == new
     finally:
         conn.close()
+
+
+REFUSE_LOG = (
+    "CREATE TEMP TRIGGER refuse_log BEFORE INSERT ON change_log"
+    " WHEN NEW.kind = 'override' BEGIN SELECT RAISE(ABORT, 'refused'); END"
+)
+
+
+def test_an_override_whose_log_row_is_refused_isnt_stored_or_withdrawn_t408(
+    conn: sqlite3.Connection, exchange: int
+) -> None:
+    """The row and its log entry are one write: a refused log entry leaves neither (T-408)."""
+    conn.execute(REFUSE_LOG)
+    with pytest.raises(AccountsError, match="wasn't stored"):
+        overrides.set_override(conn, TXID, 0, exchange, present=True, at=AT)
+    assert _rows(conn) == []
+    conn.execute("DROP TRIGGER refuse_log")
+    held = overrides.set_override(conn, TXID, 0, exchange, present=True, at=AT)
+    conn.execute(REFUSE_LOG)
+    with pytest.raises(AccountsError, match="wasn't stored"):  # a replacement withdraws nothing either
+        overrides.set_override(conn, TXID, 0, exchange, present=False, at=LATER)
+    with pytest.raises(AccountsError, match="wasn't withdrawn"):
+        overrides.withdraw_override(conn, held, at=LATER)
+    assert _rows(conn) == [(held, TXID, 0, exchange, 1, AT, None)]
+    assert len(tags.changes(conn, ("override", f"{TXID}:0"))) == 1

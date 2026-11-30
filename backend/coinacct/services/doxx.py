@@ -21,7 +21,14 @@ the engine (`doxx.engine`) and lists the user's unspent outputs (`history.own_ut
   missing from other coins too. `complete` is the whole plan's: a finished sync, no catch-up under way
   and no owned script left incomplete.
 - **Entities** are named by their id; `identity` is every entity with `knows_identity`.
-- **Mixing** is the user's flag on a transaction (`storage.tags.mixing_txids`).
+- **Mixing** is the user's flag on a transaction (`storage.tags.flags`); only a flag set to mixing
+  counts. Auto-detection only suggests (ADR 0010: heuristics are never applied automatically): a cached
+  transaction nobody flagged that looks like a CoinJoin is listed in `detected_mixes`, and the engine
+  still treats it as not mixing, so its links keep their confidence until the user flags it (T-504,
+  T-505). It looks like one when it pays three or more outputs of one value
+  (`doxx.cospend.looks_like_coinjoin`) and spends at least two coins, one of them not the user's: a
+  transaction spending only the user's coins (a split into equal coins, a batched payment) is no
+  multi-party mix. An uncached transaction's coins aren't known, so none is listed.
 - **Received from K** comes from a recorded `withdrawal` with a txid, out of a custodial account whose
   custodian is K into a self-custody account: each settled output of that transaction paying the
   account it went to. Once a sync has finished, a withdrawal whose transaction pays none of that
@@ -53,6 +60,7 @@ from dataclasses import dataclass
 
 from coinacct.domain.chain import Outpoint, Tx
 from coinacct.doxx import engine
+from coinacct.doxx.cospend import looks_like_mix
 from coinacct.services.history import Utxo, own_utxos, scanned_to
 from coinacct.services.imports import ImportRefused, db_errors
 from coinacct.storage import accounts, chain_cache, events, overrides, tags
@@ -129,6 +137,7 @@ class Plan:
     unresolved: tuple[Unresolved, ...]
     uncached: tuple[str, ...]  # graph transactions the cache doesn't hold
     partial: tuple[str, ...]  # cached graph transactions missing an input's spent coin
+    detected_mixes: tuple[str, ...]  # unflagged cached transactions that look like a CoinJoin: suggestions
     incomplete: tuple[str, ...]  # the owned scripts not scanned through `as_of`
     unmatched: tuple[int, ...]  # withdrawal events whose transaction pays none of the account's outputs
     withdrawals_without_txid: tuple[int, ...]  # withdrawal events naming no transaction
@@ -161,6 +170,7 @@ class _Graph:
     owned: dict[str, int | None]  # the user's outpoints in the graph, with their script's tax account
     uncached: tuple[str, ...]
     partial: tuple[str, ...]
+    detected: tuple[str, ...]  # cached transactions nobody flagged that look like a CoinJoin: suggestions
 
 
 @dataclass(slots=True)
@@ -258,20 +268,27 @@ def _graph(conn: Connection, owners: dict[str, accounts.Address], act: _Activity
         entity = None if owner is None else str(owner.entity_id)
         return engine.Coin(outpoint, _key(script), owned=False, entity=entity)
 
-    mixing = tags.mixing_txids(conn)
+    flags = tags.flags(conn)
     graph: list[engine.Tx] = []
+    detected: list[str] = []
     for t, tx in cached.items():
         if tx is not None:
             inputs = tuple(coin(_text(i.prevout)) for i in tx.inputs if i.prevout is not None)
         else:
             inputs = tuple(coin(o) for _, o in sorted(spends.get(t, {}).items()))
         outputs = tuple(coin(f"{t}:{n}") for n in range(width.get(t, 0)))
-        graph.append(engine.Tx(t, inputs, outputs, mixing=t in mixing))
+        if (
+            t not in flags
+            and tx is not None
+            and looks_like_mix([o.sats for o in tx.outputs], [c.owned for c in inputs])
+        ):
+            detected.append(t)  # a suggestion only: the engine still takes it as not mixing
+        graph.append(engine.Tx(t, inputs, outputs, mixing=flags.get(t) is True))
     owned = {
         c.outpoint: owners[scripts[c.outpoint]].tax_account_id for tx in graph for c in tx.outputs if c.owned
     }
     uncached = tuple(t for t, tx in cached.items() if tx is None)
-    return _Graph(tuple(graph), owned, uncached, tuple(partial))
+    return _Graph(tuple(graph), owned, uncached, tuple(partial), tuple(detected))
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +380,7 @@ def _read(conn: Connection) -> Plan:
         unresolved,
         graph.uncached,
         graph.partial,
+        graph.detected,
         incomplete,
         tuple(receipts.unmatched),
         tuple(receipts.without_txid),
