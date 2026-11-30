@@ -53,8 +53,8 @@ def spend(name: str, tx: int, n: int, height: int, prev: Outpoint) -> cc.Activit
     return cc.Activity("spend", MINE[name], h(tx), n, 10_000, h(height), height, prev)
 
 
-def out(script: str) -> TxOut:
-    return TxOut(10_000, script, "witness_v0_keyhash")
+def out(script: str, sats: int = 10_000) -> TxOut:
+    return TxOut(sats, script, "witness_v0_keyhash")
 
 
 def cached(tx: int, height: int, ins: list[tuple[Outpoint, str]], outs: list[str]) -> Tx:
@@ -64,7 +64,7 @@ def cached(tx: int, height: int, ins: list[tuple[Outpoint, str]], outs: list[str
         TIP.height - height + 1,
         1_700_000_000,
         tuple(TxIn(p, 0xFFFFFFFD, TxOut(100_000, s, "witness_v0_keyhash")) for p, s in ins),  # fee >= 0
-        tuple(out(s) for s in outs),
+        tuple(out(s, 10_000 + n) for n, s in enumerate(outs)),  # values differ: no CoinJoin look
     )
 
 
@@ -527,3 +527,67 @@ def test_a_damaged_cached_transaction_is_a_fixed_refusal_t408(world: World) -> N
     with pytest.raises(ImportRefused) as refused:
         world.planner.plan()
     assert str(refused.value) == "the user DB can't be used right now; see the log"
+
+
+def equal_payment(data: DataDir) -> World:
+    """The world, with tx2 (the payment to the employer, change to B and D) paying three outputs of one
+    value: it looks like a CoinJoin."""
+    w = build(data, cache_payment=False)
+    tx = cached(2, 110, [(op(1, 0), MINE["A"])], [EMPLOYER, MINE["B"], MINE["D"]])
+    cc.put_tx(
+        w.conn,
+        Tx(
+            tx.txid,
+            tx.blockhash,
+            tx.confirmations,
+            tx.block_time,
+            tx.inputs,
+            tuple(out(o.script_hex) for o in tx.outputs),
+        ),
+        110,
+        TIP,
+    )
+    return w
+
+
+def test_an_unflagged_transaction_that_looks_like_a_coinjoin_counts_as_mixing_t504(data: DataDir) -> None:
+    w = equal_payment(data)
+    plan = w.planner.plan()
+    assert plan.detected_mixes == (h(2),)
+    _, links = by_coin(plan)[op(2, 1)]
+    assert {(link.entity_id, link.confidence) for link in links} == {
+        (w.exchange, "inferred"),  # forward through a mix: only inferred
+        (w.employer, "certain"),  # paid to the employer: its owned outputs stay certain (ADR 0010)
+    }
+    w.conn.close()
+
+
+def test_the_users_flag_overrides_the_coinjoin_detection_t504(data: DataDir) -> None:
+    w = equal_payment(data)
+    tags.set_mixing(w.conn, h(2), False, at=AT)  # the user knows it isn't a mix
+    plan = w.planner.plan()
+    assert plan.detected_mixes == ()
+    exchange = {link.confidence for link in by_coin(plan)[op(2, 1)][1] if link.entity_id == w.exchange}
+    assert exchange == {"certain"}
+    tags.set_mixing(w.conn, h(2), True, at=AT)  # a mix the user flagged isn't listed as detected
+    plan = w.planner.plan()
+    assert plan.detected_mixes == ()
+    exchange = {link.confidence for link in by_coin(plan)[op(2, 1)][1] if link.entity_id == w.exchange}
+    assert exchange == {"inferred"}
+    w.conn.close()
+
+
+def test_two_outputs_of_one_value_dont_look_like_a_coinjoin(data: DataDir) -> None:
+    w = build(data, cache_payment=False)
+    tx = cached(2, 110, [(op(1, 0), MINE["A"])], [EMPLOYER, MINE["B"], MINE["D"]])
+    outs = (out(EMPLOYER, 5_000), out(MINE["B"]), out(MINE["D"]))
+    cc.put_tx(w.conn, Tx(tx.txid, tx.blockhash, tx.confirmations, tx.block_time, tx.inputs, outs), 110, TIP)
+    plan = w.planner.plan()
+    assert plan.detected_mixes == ()
+    assert {link.confidence for link in by_coin(plan)[op(2, 1)][1]} == {"certain"}
+    w.conn.close()
+
+
+def test_the_world_has_no_detected_mixes(world: World) -> None:
+    """tx7 looks like nothing (two outputs) and is flagged; the uncached ones' outputs aren't known."""
+    assert world.planner.plan().detected_mixes == ()

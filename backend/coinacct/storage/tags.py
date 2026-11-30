@@ -188,6 +188,11 @@ def mixing_txids(conn: sqlite3.Connection) -> frozenset[str]:
     return frozenset(str(t) for (t,) in conn.execute("SELECT txid FROM tx_flag WHERE mixing = 1"))
 
 
+def flags(conn: sqlite3.Connection) -> dict[str, bool]:
+    """Every transaction's mixing flag that someone set, in one read: True mixing, False not mixing."""
+    return {str(t): bool(m) for t, m in conn.execute("SELECT txid, mixing FROM tx_flag")}
+
+
 def changes(conn: sqlite3.Connection, of: tuple[str, str] | None = None) -> list[Change]:
     """The change log, oldest first; or one `(kind, subject)`'s. The kind matters: a 32-byte script
     and a txid look alike."""

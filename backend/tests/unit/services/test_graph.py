@@ -218,6 +218,26 @@ def test_a_transaction_carries_the_users_mixing_flag(data: DataDir, conn: sqlite
     assert offline(data, conn).tx(h(1), h(490)).mixing is False
 
 
+def test_a_transaction_nobody_flagged_that_looks_like_a_coinjoin_is_marked_detected_t504(
+    data: DataDir, conn: sqlite3.Connection
+) -> None:
+    equal = tuple(TxOut(10_000, THEIRS, "witness_v0_keyhash") for _ in range(3))
+    cc.put_tx(conn, tx(1, outputs=equal), 490, TIP)
+    found = offline(data, conn).tx(h(1), h(490))
+    assert (found.mixing, found.mixing_detected) == (None, True)
+    tags.set_mixing(conn, h(1), False, at="2026-10-08T12:00:00+00:00")  # the user's flag overrides it
+    found = offline(data, conn).tx(h(1), h(490))
+    assert (found.mixing, found.mixing_detected) == (False, False)
+    tags.set_mixing(conn, h(1), True, at="2026-10-08T12:05:00+00:00")
+    assert offline(data, conn).tx(h(1), h(490)).mixing_detected is False
+
+
+def test_two_outputs_of_one_value_arent_marked_detected(data: DataDir, conn: sqlite3.Connection) -> None:
+    equal = tuple(TxOut(10_000, THEIRS, "witness_v0_keyhash") for _ in range(2))
+    cc.put_tx(conn, tx(1, outputs=equal), 490, TIP)
+    assert offline(data, conn).tx(h(1), h(490)).mixing_detected is False
+
+
 def test_a_cached_transaction_needs_no_node_even_offline(
     data: DataDir, conn: sqlite3.Connection, chain: FakeChain
 ) -> None:

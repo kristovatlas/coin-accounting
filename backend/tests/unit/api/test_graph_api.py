@@ -83,6 +83,7 @@ def test_a_transaction_comes_with_its_owners(world: World, chain: FakeChain) -> 
     assert body["outputs"][1]["owner"] is None
     assert body["inputs"][0]["prevout"] == {"txid": h(1001), "vout": 0}
     assert body["mixing"] is None
+    assert body["mixing_detected"] is False  # two outputs of different values: no CoinJoin look
 
 
 def test_a_transaction_carries_the_users_mixing_flag(

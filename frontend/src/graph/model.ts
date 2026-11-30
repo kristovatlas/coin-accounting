@@ -8,7 +8,14 @@ import { btc, type GraphOwner, type GraphTx } from "../api/client";
 const ME = 1; // the user entity, seeded by the schema
 
 /** A transaction node, or an output node (`txid:n`). */
-export type TxNode = { kind: "tx"; id: string; txid: string; blockhash: string | null; mixing: boolean | null };
+export type TxNode = {
+  kind: "tx";
+  id: string;
+  txid: string;
+  blockhash: string | null;
+  mixing: boolean | null; // the user's flag
+  detected: boolean; // nobody has set the flag, and it looks like a CoinJoin
+};
 export type OutputNode = {
   kind: "output";
   id: string;
@@ -74,7 +81,14 @@ function edge(graph: Graph, source: string, target: string): void {
 export function addTx(graph: Graph, tx: GraphTx): Graph {
   const next: Graph = { nodes: new Map(graph.nodes), edges: new Map(graph.edges) };
   const id = txId(tx.txid);
-  next.nodes.set(id, { kind: "tx", id, txid: tx.txid, blockhash: tx.blockhash, mixing: tx.mixing });
+  next.nodes.set(id, {
+    kind: "tx",
+    id,
+    txid: tx.txid,
+    blockhash: tx.blockhash,
+    mixing: tx.mixing,
+    detected: tx.mixing_detected,
+  });
   for (const input of tx.inputs) {
     if (input.prevout === null) continue; // a coinbase input spends nothing
     const oid = outputId(input.prevout.txid, input.prevout.vout);
@@ -128,7 +142,7 @@ export function setOwner(graph: Graph, script: string, owner: GraphOwner, addres
 export function setMixingFlag(graph: Graph, txid: string, mixing: boolean): Graph {
   const nodes = new Map(graph.nodes);
   const node = nodes.get(txId(txid));
-  if (node?.kind === "tx") nodes.set(node.id, { ...node, mixing });
+  if (node?.kind === "tx") nodes.set(node.id, { ...node, mixing, detected: false }); // the user's flag overrides
   return { nodes, edges: graph.edges };
 }
 

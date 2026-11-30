@@ -81,7 +81,8 @@ Routes:
   its confidence, reason, transaction, source coin and whether it rests on the cluster heuristic; the
   receipts the graph suggests and no event records; recorded receipts the engine couldn't apply; the
   transactions the cache doesn't hold (`uncached`) or holds without an input's spent coin
-  (`partial`): links through them may be missing; the owned scripts not scanned through `as_of`
+  (`partial`): links through them may be missing; the cached transactions nobody flagged that look
+  like a CoinJoin, which count as mixing (`detected_mixes`); the owned scripts not scanned through `as_of`
   (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
   those naming no transaction; and the fields it doesn't have yet (`not_yet`: basis and holding
   period, #293).
@@ -555,6 +556,7 @@ def _graph_routes(app: FastAPI, graph: Graph, authenticated: list[Any]) -> None:
             "confirmations": found.confirmations,
             "block_time": found.block_time,
             "mixing": found.mixing,
+            "mixing_detected": found.mixing_detected,
             "cospend": _cospend_json(found.cospend),
             "inputs": [
                 {
@@ -1304,6 +1306,7 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
         "unresolved": [{**_point(u.outpoint), "entity": u.entity_id, "why": u.why} for u in plan.unresolved],
         "uncached": list(plan.uncached),
         "partial": list(plan.partial),
+        "detected_mixes": list(plan.detected_mixes),
         "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
         "unmatched_events": list(plan.unmatched),
         "withdrawals_without_txid": list(plan.withdrawals_without_txid),
