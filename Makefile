@@ -43,12 +43,13 @@ export PYTEST_DISABLE_PLUGIN_AUTOLOAD := 1
 # The pinned Python's tree is verified file by file, bytecode included; don't write into it.
 export PYTHONDONTWRITEBYTECODE := 1
 
-# PKG/DEV/WORKSPACE/BASE reach recipes only as environment variables and are validated or
+# PKG/DEV/WORKSPACE/BASE/MUTANTS reach recipes only as environment variables and are validated or
 # quoted there, never pasted into shell text (no injection).
 export PKG
 export DEV
 export WORKSPACE
 export BASE
+export MUTANTS
 # A package spec must be name@version (JS) or name==version (Python), nothing else.
 PKG_RE := ^(@[a-z0-9._-]+/)?[A-Za-z0-9._-]+(@|==)[A-Za-z0-9.+_-]+$$
 
@@ -223,9 +224,16 @@ test: require-toolchain ## Run the backend tests with coverage (socket guard on;
 	done
 
 .PHONY: mutation
-mutation: require-toolchain ## Mutation-test tax/ and doxx/ with mutmut (ENGINEERING §3.4; config in pyproject.toml). Limit a run: MUTANTS='coinacct.tax.engine.*'
-	@# Mutated copies go to mutants/ (gitignored); results are kept there, so a rerun resumes.
-	@# `set -f`: MUTANTS holds mutmut name patterns, not file names, so the shell mustn't glob them.
+mutation: require-toolchain ## Mutation-test tax/ and doxx/ with mutmut (ENGINEERING §3.4; config in pyproject.toml). Limit a run: MUTANTS='coinacct.tax.engine.* coinacct.doxx.cospend.*'
+	@[ -x "$(ROOT)/.venv/bin/mutmut" ] || { echo "mutmut isn't installed: run 'make bootstrap' (the dev group; not on Intel Macs, ADR 0049)." >&2; exit 1; }
+	@# MUTANTS is a space-separated list of mutmut name patterns: module-name characters and `*`
+	@# only, so no word can be a mutmut option. Checked here as well as by the agent guard, which
+	@# sees only the make command line (an exported MUTANTS would bypass it).
+	@for w in $$MUTANTS; do case "$$w" in *[!A-Za-z0-9._*]*|"") echo "MUTANTS: each pattern may hold only letters, digits, '.', '_' and '*'" >&2; exit 1;; esac; done
+	@# mutmut re-tests a mutant only when its function changes, not when the tests do, so a kept
+	@# mutants/ could report stale kills or survivors: every run starts fresh (gitignored).
+	rm -rf "$(ROOT)/mutants"
+	@# `set -f`: the patterns are mutant names, not file names, so the shell mustn't glob them.
 	set -f; "$(ROOT)/.venv/bin/mutmut" run $$MUTANTS
 	"$(ROOT)/.venv/bin/mutmut" results
 

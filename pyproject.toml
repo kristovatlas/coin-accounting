@@ -13,7 +13,8 @@ dependencies = [
 dev = [
     "coverage==7.16.1",
     "hypothesis==6.168.1",
-    "mutmut==3.8.1",
+    "libcst==1.8.6",
+    "mutmut==3.7.0",
     "mypy==2.3.1",
     "pytest==9.1.1",
     "ruff==0.16.8",
@@ -59,11 +60,12 @@ pythonpath = ["backend", "e2e"]
 [tool.mutmut]
 # ENGINEERING §3.4: mutation testing of tax/ and doxx/ (#499), run by the Makefile's `mutation`
 # target. The import root is backend/, so mutants are named like
-# `coinacct.tax.engine.x_figure__mutmut_1`, and only tax/ and doxx/ are mutated. The tests are the
-# unit tests: §3.4 allows unit and integration tests, and the integration tests need a regtest
-# bitcoind for every mutant.
+# `coinacct.tax.engine.x_figure__mutmut_1`, and only tax/ and doxx/ are mutated. tax/rules/ is
+# listed too, in case the pattern match stops at a `/` (those are §3.4's box-selection rules).
+# The tests are the unit tests: §3.4 allows unit and integration tests, and the integration tests
+# need a regtest bitcoind for every mutant.
 source_paths = ["backend/"]
-only_mutate = ["backend/coinacct/tax/*", "backend/coinacct/doxx/*"]
+only_mutate = ["backend/coinacct/tax/*", "backend/coinacct/tax/rules/*", "backend/coinacct/doxx/*"]
 pytest_add_cli_args_test_selection = ["backend/tests/unit"]
 # Plugin autoloading is off (Makefile: PYTEST_DISABLE_PLUGIN_AUTOLOAD), so name the one we use.
 pytest_add_cli_args = ["-p", "hypothesis.extra.pytestplugin"]

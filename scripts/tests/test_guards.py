@@ -95,7 +95,8 @@ class AgentGuardTests(unittest.TestCase):
                     "make check BASE=origin/main", "make propose-py PKG='a==1'", "git log --oneline", "make",
                     "make test", "make lint", "make e2e-tools", "make frontend", "make e2e",
                     "make mutation", "make mutation MUTANTS=coinacct.tax.engine.*",
-                    "make mutation 'MUTANTS=coinacct.doxx.*'"):
+                    "make mutation 'MUTANTS=coinacct.doxx.*'",
+                    "make mutation 'MUTANTS=coinacct.tax.engine.* coinacct.doxx.cospend.*'"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.bash(cmd), 0)
 
@@ -107,7 +108,8 @@ class AgentGuardTests(unittest.TestCase):
                     # #499: MUTANTS takes mutmut name patterns only, and only MUTANTS does.
                     "make mutation 'MUTANTS=x;touch /tmp/p'", "make mutation MUTANTS=a/b",
                     "make mutation MUTANTS=", "make mutation 'MUTANTS=$(shell id)'",
-                    "make mutation PKG=a*",
+                    "make mutation PKG=a*", "make mutation 'MUTANTS=a --max-children 4096'",
+                    "make mutation 'MUTANTS=a  b'", "make mutation 'MUTANTS= a'",
                     # Round 2: wrappers, environment prefixes and changing directory first.
                     "env make -f /tmp/x.mk help", "command make -f x help", "(make -f /tmp/x.mk help)",
                     "SYS_PYTHON=true make bootstrap", "MAKEFILES=/tmp/x.mk make help", "PATH=/tmp/evil:$PATH make help",
@@ -190,6 +192,25 @@ class MakefileOverrideTests(unittest.TestCase):
                 results[failing] = subprocess.run(["/bin/bash", "-c", script], cwd=d, capture_output=True).returncode
         self.assertNotEqual(results["chain"], 0)
         self.assertEqual(results["none"], 0)
+
+    def test_make_mutation_refuses_a_mutants_value_the_guard_would_refuse(self):
+        # PR #502 review: the guard sees only the make command line, so an exported MUTANTS
+        # reaches the recipe unchecked; the recipe checks each pattern itself.
+        out = self.dry_run("mutation")
+        check = next(line for line in out.splitlines() if line.startswith("for w in "))
+        codes = {}
+        for value in ("coinacct.tax.engine.*", "coinacct.tax.* coinacct.doxx.cospend.*", "",
+                      "--max-children 4096", "a b/c", "a;id", "a=b"):
+            env = {"PATH": "/usr/bin:/bin", "MUTANTS": value}
+            codes[value] = subprocess.run(["/bin/bash", "-c", check], env=env, capture_output=True).returncode
+        self.assertEqual(codes["coinacct.tax.engine.*"], 0)
+        self.assertEqual(codes["coinacct.tax.* coinacct.doxx.cospend.*"], 0)
+        self.assertEqual(codes[""], 0)  # no patterns: the full run
+        for bad in ("--max-children 4096", "a b/c", "a;id", "a=b"):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(codes[bad], 0)
+        # and it runs before mutmut does
+        self.assertLess(out.index("for w in "), out.index("/.venv/bin/mutmut\" run"))
 
     def test_install_targets_are_wired_to_the_approval_gate_and_the_verifier(self):
         # Round 5: removing either prerequisite must fail a test (ENGINEERING §3.5).
