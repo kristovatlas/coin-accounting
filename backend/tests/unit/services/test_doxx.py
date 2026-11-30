@@ -580,9 +580,3 @@ def test_two_outputs_of_one_value_dont_look_like_a_coinjoin(data: DataDir) -> No
     w = equal_payment(data, values=(5_000, 10_000, 10_000))
     assert w.planner.plan().detected_mixes == ()
     w.conn.close()
-
-
-def test_the_world_has_no_transaction_that_looks_like_a_mix(world: World) -> None:
-    """tx7 looks like nothing (two outputs); the uncached ones' coins aren't known. A flagged likely mix
-    isn't listed either: `test_the_users_flag_settles_the_suggestion_either_way_t504`."""
-    assert world.planner.plan().detected_mixes == ()

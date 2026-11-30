@@ -416,11 +416,11 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
    - **Suggested events:** receipt suggestions are a read-only list in the sell planner; none becomes an event, or can be accepted or rejected, and there is no suggestions inbox (#493). Whether v1 needs them awaits the owner's decision; closing M4 with this gap needs the owner's approval.
    - **Stored doxx tags:** doxx sets are computed on every plan, not stored as PLAN §2's `doxx_tag`; only the user's overrides are stored (`doxx_override`, m0017).
 
-   **Test audit** (ENGINEERING §3.5; first pass by AI, recorded on PR #492 for the human's approval): weak tests strengthened or deleted, and a manual mutation sample of `doxx/` (22 mutants: 16 killed, 2 equivalent, 4 survivors now killed by new tests).
+   **Test audit** (ENGINEERING §3.5; first pass by AI, recorded on PR #492 for the human's approval): weak tests strengthened or deleted, and a manual mutation sample of `doxx/` (22 mutants: 16 killed, 2 equivalent, 4 survivors now killed by new tests). ENGINEERING §3.4's full `mutmut` run before a milestone closes can't run: `mutmut` isn't set up (#499), so closing M4 on the manual sample needs the owner's exception.
 
    **E2E exceptions, for the human's approval:** these user-visible M4 paths have no E2E yet, because the regtest harness mines to one script only and makes no wallet spends (#411): accepting, rejecting and undoing a co-spend suggestion; auto-detected mixing; inferred, heuristic, paid-to and change links in the planner; and its receipt suggestions. Their logic is covered by unit and API tests.
 
-   What M4 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-504, T-505, T-511) and the `review-panel` issues #300, #303, #348, #402, #403, #405, #406, #409, #411–#413, #415, #416, #429–#434, #447, #448, #450, #451, #453–#455, #493 and #498.
+   What M4 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-504, T-505, T-511) and the `review-panel` issues #300, #303, #348, #402, #403, #405, #406, #409, #411–#413, #415, #416, #429–#434, #447, #448, #450, #451, #453–#455, #493, #498 and #499.
 6. **M5 prices:** USD from Coin Metrics' daily reference rate with Bitstamp as the cross-check (ADR 0039), display FX for all pairs, proxy support.
 7. **M6 lot engine:**
    - events, per-account basis
