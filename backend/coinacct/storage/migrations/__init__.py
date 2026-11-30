@@ -23,6 +23,7 @@ from coinacct.storage.migrations import (
     m0012_settings,
     m0013_prices,
     m0014_coin_tracing,
+    m0015_confirmations,
 )
 
 STEPS: Final[tuple[tuple[int, str], ...]] = (
@@ -40,4 +41,5 @@ STEPS: Final[tuple[tuple[int, str], ...]] = (
     (12, m0012_settings.SQL),
     (13, m0013_prices.SQL),
     (14, m0014_coin_tracing.SQL),
+    (15, m0015_confirmations.SQL),
 )
