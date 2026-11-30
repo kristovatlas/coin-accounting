@@ -398,6 +398,21 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
 5. **M4 clustering suggestions + doxx propagation:** certain and inferred links, plus the sell planner view.
    - Progress: the pure doxx engine (`doxx/engine.py`, PR #297); the sell planner's backend, `GET /api/sell-planner` (`services/doxx.py`): unspent outputs by doxx set with each link's certainty and provenance, receipt suggestions, and what may be missing (uncached transactions, unmatched withdrawals). Basis and holding period wait for M6's coin tracing (#293). The sell planner view (`views/SellPlanner.tsx`): coins by doxx set ("No known link" for an empty one) under a persistent "known links only" note (T-505), each link certain or inferred with its provenance, and notices for whatever the plan may be missing (T-511). Auto-detected mixing, as suggestions (ADR 0010): a confirmed, cached transaction nobody flagged that looks like a mix (three or more outputs of one value, and another's coin spent beside the user's) is listed in the plan and offered in the graph; only the user's flag changes the plan (T-504). The user's overrides (`storage/overrides.py`, m0017): on a coin, "they can't link this" removes a link, which also comes off the coins it would have passed on to, and "someone else can link this" adds a certain `manual` link, which propagates; each is listed with an undo, and the links removals kept off are listed (T-511); `POST /api/tags/doxx-override` and `/withdraw`, each logged.
    - Co-spend suggestions (`doxx/cospend.py`, PLAN §3's common-input heuristic): an unrecorded address spent alongside a recorded one (the user's or a tagged one) is suggested as perhaps that owner's, never applied, and withheld through a flagged or likely mix or an unconfirmed transaction (T-504); the graph returns them and `POST /api/tags/cospend` accepts one. The graph view's transaction panel lists them, with a shared-spend warning, and accepts one for the owner the user picks. A rejected suggestion is remembered per address and owner (ADR 0047, m0016): `POST /api/tags/cospend/reject`, undone from the panel or from the graph view's list of every rejection, and withdrawn by tagging the address as that owner's by hand.
+
+   M4 is done (2026-11-30). The merged PRs:
+   - the pure doxx engine (#297, ADR 0010)
+   - the sell planner's backend, `GET /api/sell-planner` (#399), and its view (#404)
+   - co-spend suggestions (#407) and the graph's suggestion panel (#408)
+   - remembered suggestion rejections (ADR 0047: #414, #426)
+   - auto-detected mixing, as suggestions (#443)
+   - the user's overrides in the sell planner (#449)
+
+   As built, it differs from this plan in these ways:
+   - **Basis and holding period** in the sell planner wait for M6's coin tracing (#293); the planner shows doxx sets only.
+   - **Mixing:** detection only suggests; the user's flag alone changes the plan (ADR 0010). Auto-*setting* the flag (`source` `auto`) is left to the owner (T-504).
+   - **Receipts** from income and gifts name no payer yet (T-511).
+
+   What M4 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-504, T-505, T-511) and the `review-panel` issues #300, #303, #348, #402, #403, #405, #406, #409, #411–#413, #415, #416, #429–#431, #433, #434, #447, #448, #450, #451 and #453–#455.
 6. **M5 prices:** USD from Coin Metrics' daily reference rate with Bitstamp as the cross-check (ADR 0039), display FX for all pairs, proxy support.
 7. **M6 lot engine:**
    - events, per-account basis
