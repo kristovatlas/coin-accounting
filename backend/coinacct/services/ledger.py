@@ -714,7 +714,7 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
 def _place(tx: Tx, chain: Chain) -> ChainPlace:
     """A cached spend's place in the chain: its block's height, its position there, its block time."""
     height, position = chain.places[tx.txid]
-    if tx.block_time is None:  # pragma: no cover - a confirmed, cached transaction has one
+    if tx.block_time is None:  # a confirmed copy always has one: the row is damaged
         raise ImportRefused(_CACHE_DAMAGED.format("holds a transaction with no block time"))
     return ChainPlace(height, position, datetime.fromtimestamp(tx.block_time, UTC))
 

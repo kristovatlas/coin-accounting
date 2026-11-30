@@ -1778,3 +1778,20 @@ def test_spends_in_one_block_at_different_positions_run(
     ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 380, D("20.00"), txid=h(3)), at=AT)
     run = ledger.run()
     assert run.unchecked == () and len(wallet_txs(run)) == 2
+
+
+def test_a_cached_spend_with_no_block_time_refuses_the_run_t408(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A confirmed copy always has its block's time: a row without one is damaged, and syncing again
+    can't mend a cached row, so the refusal names the cache's remedy."""
+    conn, ledger = db
+    chain.bought()
+    chain.spend()
+    data = conn.execute("SELECT data FROM tx_cache WHERE txid = ?", (h(2),)).fetchone()[0]
+    conn.execute(
+        "UPDATE tx_cache SET data = ? WHERE txid = ?", (data.replace('"time":', '"time":null,"_":', 1), h(2))
+    )
+    conn.execute("UPDATE tx_cache SET data = json_remove(data, '$._') WHERE txid = ?", (h(2),))
+    with pytest.raises(ImportRefused, match=r"no block time \(T-408\): remove the user DB's cache"):
+        ledger.run()
