@@ -343,6 +343,7 @@ class Traced:
     moments: Mapping[int, datetime] = field(default_factory=dict)
     received: tuple[Received, ...] = ()  # the coins received from outside (ADR 0041 §4, `_receipts`)
     linked_txids: frozenset[str] = frozenset()  # every link's txid, checked or not
+    receipt_txids: frozenset[str] = frozenset()  # every transaction the sync saw pay a traced wallet
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
@@ -438,7 +439,8 @@ def traced_wallets(
         for vout, sats, rank in r.coins
     )
     linked = frozenset(h.link.txid for held in links.values() for h in held)
-    return Traced(wallets, coins, spends, chain.owners, blocked, places, moments, received, linked)
+    paying = frozenset(r.txid for r in chain.receipts)
+    return Traced(wallets, coins, spends, chain.owners, blocked, places, moments, received, linked, paying)
 
 
 def _blocked_key(u: Blocked) -> tuple[int, int, str, str]:
@@ -546,9 +548,18 @@ def _vouched(
     paid = {
         n
         for n, o in enumerate(tx.outputs)
-        if o.sats > 0 and chain.owners.get(o.script_hex) == account and f"{txid}:{n}" not in linked
+        if o.sats > 0
+        and not o.unspendable  # burned: never a coin (§3), so no row needs to record it
+        and chain.owners.get(o.script_hex) == account
+        and f"{txid}:{n}" not in linked
     }
-    if {r.vout for r in rs} != paid:  # an output paying the wallet the scan hasn't recorded: a coin it'd miss
+    # it spends one of the user's coins: no receipt from outside, and the spend's outputs come from
+    # the transaction itself, so an output the scan hasn't recorded misses no coin
+    if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
+        return tx
+    if {
+        r.vout for r in rs if not tx.outputs[r.vout].unspendable
+    } != paid:  # an output paying the wallet the scan hasn't recorded: a coin it'd miss
         return "unscanned_output"
     return tx
 
@@ -1188,7 +1199,9 @@ class Ledger:
             reorged = tuple(sorted(s.id for s in stored if s.event.txid in queued))
             txids = {s.id: s.event.txid for s in stored if s.event.txid is not None}
             # a queued txid the run depends on: a coin a wallet received or spent, or a link's
-            depends = (wallet_queued | traced.linked_txids) & queued
+            # (a receipt's, too: a txid queued before m0019 is unmarked, and one mined again is
+            # recorded again)
+            depends = (wallet_queued | traced.linked_txids | traced.receipt_txids) & queued
             unnamed = tuple(sorted(depends - set(txids.values())))
             return Run(
                 inputs,

@@ -459,14 +459,21 @@ def invalidate_above(conn: sqlite3.Connection, fork: Tip) -> Invalidated:
             raise DbError("a fork point must be the reference tip or below it (T-207)")
         f = fork.height
         txids: set[str] = set()
-        wallet: set[str] = set()  # those an activity row of the user's scripts named (m0019)
+        # those an activity row of a script one of the user's accounts owns named (m0019): the
+        # transaction itself, and for a spend, the coin's funding transaction; another entity's
+        # tagged address is scanned too, but the run doesn't depend on its transactions
+        wallet: set[str] = set()
         for (txid,) in conn.execute("SELECT txid FROM tx_cache WHERE height > ?", (f,)):
             txids.add(str(txid))
-        for txid, prevout_txid in conn.execute(
-            "SELECT txid, prevout_txid FROM activity WHERE height > ?", (f,)
+        for txid, prevout_txid, owned in conn.execute(
+            "SELECT a.txid, a.prevout_txid, d.tax_account_id IS NOT NULL FROM activity a"
+            " LEFT JOIN address d ON d.script_hex = a.script_hex WHERE a.height > ?",
+            (f,),
         ):
-            txids.update(str(t) for t in (txid, prevout_txid) if t is not None)
-            wallet.add(str(txid))
+            named = {str(t) for t in (txid, prevout_txid) if t is not None}
+            txids |= named
+            if owned:
+                wallet |= named
         for txid, spend_txid in conn.execute("SELECT txid, spend_txid FROM spender WHERE height > ?", (f,)):
             txids.update((str(txid), str(spend_txid)))
         unspent = frozenset(
