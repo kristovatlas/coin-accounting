@@ -11,5 +11,5 @@ node can give again (ADR 0038: within the data model, nothing deleted or altered
 """
 
 SQL = """
-ALTER TABLE tx_cache ADD COLUMN position INTEGER CHECK (position IS NULL OR position >= 0);
+ALTER TABLE tx_cache ADD COLUMN position INTEGER CHECK (position IS NULL OR position BETWEEN 0 AND 99999);
 """

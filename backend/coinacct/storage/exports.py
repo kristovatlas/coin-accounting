@@ -37,7 +37,15 @@ a filesystem without hard links (FAT, exFAT), the name is first claimed with an 
 part-written, but the name holds an empty file until the rename, a crash between the two steps can
 leave it there, and a file this same user swaps in at the name just before the rename is replaced
 (#365).
-Storage never reads the clock, so the caller names the file.
+Storage never reads the clock, so the caller names the file. Once shutdown has begun the caller's
+`stopping` says so, and the write is refused (ADR 0045): before anything is staged in `<data>/tmp`,
+which shutdown clears, and again before the staged file is moved in, which then removes it.
+
+`render_json` makes a JSON export (the audit trail's, ADR 0045 §2), which T-702's escaping doesn't apply
+to: a spreadsheet doesn't open it as cells. It is ASCII, indented and ends with a newline, and refuses
+anything JSON can't hold exactly (a float's NaN, a value that isn't JSON). `join` puts several
+rendered CSV parts in one file (a report's rows, then its envelope), each with its own header, a blank
+line between them.
 
 Errors are `ExportError`, with fixed messages: they name a row's index and a column, never a
 cell's value or a path (T-403).
@@ -47,12 +55,13 @@ from __future__ import annotations
 
 import enum
 import errno
+import json
 import os
 import re
 import secrets
 import stat
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -63,7 +72,7 @@ from coinacct.storage.datadir import DataDir
 
 TMP: Final = "tmp"
 EXPORTS: Final = "exports"
-NAME: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\.csv")
+NAME: Final = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\.(?:csv|json)")
 FORMULA_START: Final = frozenset("=+-@\t\r")
 # Where a spreadsheet that splits on its locale's list separator, on tabs or on lines could start a
 # new cell inside a text value: each piece after one of these is checked like the value's start.
@@ -91,6 +100,7 @@ class Kind(enum.Enum):
 class Column:
     name: str
     kind: Kind
+    optional: bool = False  # None is an empty, unquoted field (a gift's loss basis, a part's proceeds)
 
 
 class _Refused(Exception):
@@ -212,6 +222,9 @@ def render(columns: Sequence[Column], rows: Iterable[Sequence[object]]) -> Rende
             raise ExportError(f"row {i}: needs exactly {len(columns)} cells")
         cells = []
         for j, (column, value) in enumerate(zip(columns, row, strict=True)):
+            if value is None and column.optional is True:
+                cells.append("")
+                continue
             try:
                 cells.append(_cell(column.kind, value))
             except _Refused as e:
@@ -288,17 +301,52 @@ def _dir_error(e: OSError) -> ExportError:
     return ExportError(_DIR_REFUSED if e.errno in _NOT_A_DIR else _UNWRITTEN)
 
 
-def write_export(data_dir: DataDir, name: str, export: Rendered) -> Path:
-    """Write `export` (`render`'s output) to `<data>/exports/<name>` atomically, never over an existing
-    file."""
+def render_json(value: object) -> Rendered:
+    """A JSON export of `value` (dicts, lists, strings, ints, bools and None only): ASCII, indented, in
+    the order given, ending with a newline."""
+    try:
+        text = json.dumps(_plain(value), ensure_ascii=True, indent=2, allow_nan=False)
+    except (TypeError, ValueError):
+        raise ExportError(
+            "a JSON export holds only dicts with text keys, lists, text, ints, bools and None"
+        ) from None
+    return Rendered(text + "\n", _RENDER)
+
+
+def _plain(value: object) -> object:
+    """`value`, checked to hold only what JSON writes one way: no float (architecture §2), no tuple."""
+    if value is None or isinstance(value, bool | int | str):
+        return value
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    if isinstance(value, dict) and all(isinstance(k, str) for k in value):
+        return {k: _plain(v) for k, v in value.items()}
+    raise TypeError(type(value).__name__)
+
+
+def join(*parts: Rendered) -> Rendered:
+    """Rendered CSV parts as one export, a blank line between each."""
+    if not parts or not all(isinstance(p, Rendered) for p in parts):
+        raise ExportError("an export's text comes only from render")
+    return Rendered("\r\n".join(p.text for p in parts), _RENDER)
+
+
+STOPPING: Final = "the app is shutting down, so the export wasn't written"
+
+
+def write_export(data_dir: DataDir, name: str, export: Rendered, *, stopping: Callable[[], bool]) -> Path:
+    """Write `export` (`render`'s, `render_json`'s or `join`'s output) to `<data>/exports/<name>`
+    atomically, never over an existing file; refused once `stopping()` is true (shutdown has begun)."""
     if not isinstance(export, Rendered):
         raise ExportError("an export's text comes only from render")
     if not isinstance(name, str) or not NAME.fullmatch(name) or ".." in name:
         raise ExportError(
             "an export's name must be 5-104 characters of a-z, 0-9, '.', '_' or '-', start with a "
-            "letter or digit, end in .csv, and contain no '..'"
+            "letter or digit, end in .csv or .json, and contain no '..'"
         )
     data = export.text.encode("utf-8")  # render refused lone surrogates
+    if stopping():  # nothing is staged in <data>/tmp once shutdown, which clears it, has begun
+        raise ExportError(STOPPING)
     root_fd = _open_root(data_dir)
     try:
         _ensure_exports(root_fd)
@@ -310,6 +358,8 @@ def write_export(data_dir: DataDir, name: str, export: Rendered) -> Path:
             try:
                 made = _write_temp(tmp_fd, temp, data, data_dir.device)
                 created = True
+                if stopping():  # shutdown began while it was written: the temp file is removed below
+                    raise ExportError(STOPPING)
                 _place(tmp_fd, temp, exports_fd, name, made)
             finally:
                 os.close(exports_fd)

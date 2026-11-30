@@ -12,8 +12,9 @@ of every chain sync (`services.chain_sync.sync`), caches the rest of what the le
   known: asking again could add nothing.
 - **Positions (ADR 0046 §5):** the ledger orders chain events by height, then position in the block.
   Once a named transaction is cached, each copy whose position isn't known yet gets it from its
-  block's txid list (`txs.block_txids`, one `getblock` per distinct block in a step, kept for the
-  rest of the step), stored against the cache's reference tip (`storage.chain_cache.put_position`).
+  block's txid list (`txs.block_txids`, one `getblock` per distinct block in a step; the step keeps
+  only the positions of its own batch's txids, T-205), stored against the cache's reference tip
+  (`storage.chain_cache.put_position`).
   A block that left the active chain is skipped (`not_found`); a list without the transaction, or a
   position the cache refuses, is `refused`. A copy
   missing spent outputs (one an older graph view cached as Core sent it) is asked for again, and
@@ -52,9 +53,9 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from coinacct.chain import reorg, txs
 from coinacct.chain.txs import ChainRpc, NodeError
@@ -101,10 +102,13 @@ class NamedTxs:
 class _Calls:
     """The node calls a step has left (`MAX_CALLS`, T-205), counted as `chain/` makes them."""
 
-    def __init__(self, budget: int) -> None:
+    def __init__(self, budget: int, batch: Collection[str] = ()) -> None:
         self.budget = budget
         self.left = budget
-        self.blocks: dict[str, tuple[str, ...]] = {}  # each block's txids, asked once a step
+        self.batch = frozenset(batch)  # the txids this step may ask about
+        # each block asked this step: the positions of the batch's txids it lists, and no others, so a
+        # step holds at most one position per txid however long the blocks' lists are (T-205)
+        self.blocks: dict[str, dict[str, int]] = {}
 
     def spend(self, n: int) -> None:
         self.left -= n
@@ -146,11 +150,23 @@ def _whole(copies: Sequence[Tx]) -> bool:
 
 def _settled(conn: Connection, txid: str) -> bool:
     """Whether the step could add nothing for `txid`: its copies are whole, and each one's position in
-    its block is known (ADR 0046 §5)."""
+    its block is known (ADR 0046 §5). A damaged stored position (T-408) leaves it unsettled, and `_place`
+    refuses that txid alone, with no node call, so one damaged row never stops the step for the others."""
     copies = chain_cache.cached_txs(conn, txid)
-    return _whole(copies) and all(
-        c.blockhash is not None and chain_cache.position(conn, txid, c.blockhash) is not None for c in copies
-    )
+    return _whole(copies) and all(isinstance(_stored(conn, c), int) for c in copies)
+
+
+def _stored(conn: Connection, copy: Tx) -> int | Literal["damaged"] | None:
+    """A cached copy's stored position: None if it isn't known yet, "damaged" if the cache refuses it
+    (T-408). A busy DB isn't damage: it is raised, and the step stops for the next sync."""
+    if copy.blockhash is None:
+        return None
+    try:
+        return chain_cache.position(conn, copy.txid, copy.blockhash, coinbase=copy.coinbase)
+    except DbBusy:
+        raise
+    except DbError:
+        return "damaged"
 
 
 def _sqlite_name(e: SqliteError) -> str:
@@ -174,7 +190,8 @@ def cache_named(
         wanted = named_txids(conn)
         tip = chain_cache.reference_tip(conn) if wanted else None
     except (DbError, events.EventError, tracing.TracingError) as e:
-        # A damaged row's remedy is the ledger's to show (T-408); a busy DB waits for the next sync.
+        # A damaged event or link's remedy is the ledger's to show (T-408); a damaged stored position
+        # stops only its own txid (`_settled`, `_place`); a busy DB waits for the next sync.
         log.warning("couldn't read the transactions events name (%s); none cached", type(e).__name__)
         return NamedTxs(stopped=True)
     except SqliteError as e:
@@ -186,7 +203,7 @@ def cache_named(
     start = 0 if tip is None else (tip.height * limit) % len(wanted)
     order = wanted[start:] + wanted[:start]
     counts: Counter[str] = Counter()
-    budget = _Calls(calls)
+    budget = _Calls(calls, order[:limit])
     asked = 0
     stopped = False
     try:
@@ -255,25 +272,30 @@ def _place(  # noqa: PLR0911, PLR0913 - one outcome per way it can end; as `_one
     blocks = budget.blocks
     for copy in chain_cache.cached_txs(conn, txid):
         blockhash = copy.blockhash
-        if blockhash is None or chain_cache.position(conn, txid, blockhash) is not None:
+        stored = _stored(conn, copy)
+        if stored == "damaged":
+            log.warning("a stored position was refused; no position")
+            return "refused", tip
+        if blockhash is None or stored is not None:
             continue
         if blockhash not in blocks:
             if budget.left < BLOCK_CALLS:
                 return "budget", tip
             budget.spend(BLOCK_CALLS)
             try:
-                blocks[blockhash] = txs.block_txids(rpc, blockhash)
+                keep = budget.batch | {txid}
+                blocks[blockhash] = {t: i for i, t in enumerate(txs.block_txids(rpc, blockhash)) if t in keep}
             except txs.StaleBlockError:
                 return "not_found", tip
             except txs.MalformedTxError as e:
                 log.warning("a block's transaction list was refused (%s); no position", type(e).__name__)
                 return "refused", tip
-        listed = blocks[blockhash]
-        if txid not in listed:
+        found = blocks[blockhash].get(txid)
+        if found is None:
             log.warning("a cached transaction isn't in its block's list; no position")
             return "refused", tip
         try:
-            chain_cache.put_position(conn, txid, blockhash, listed.index(txid), tip)
+            chain_cache.put_position(conn, txid, blockhash, found, tip)
         except chain_cache.StaleTipError:
             return "moved", tip
         except DbBusy:

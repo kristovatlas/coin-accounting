@@ -314,3 +314,158 @@ def test_a_wallets_received_coin_and_spend_show_their_draws_fee_carry_and_coins_
         ("P2", 300, D("8.00"), 100),
     ]
     assert out.movements[1].event == linked  # with the coin its lot arrived on
+
+
+CHOSEN = datetime(2025, 2, 15, 12, tzinfo=UTC)
+
+
+def test_a_stale_choice_shows_the_choice_that_was_dropped_adr0044() -> None:
+    """#385: a stale entry says which lots the user chose, and when, though the engine took FIFO."""
+    dropped = ((Pick("b2@d", 500),), CHOSEN)
+    out = built(EVENTS, stale=["s1"], dropped={"s1": dropped})
+    shown = {m.event.id: (m.stale, m.dropped_picks, m.dropped_at) for m in out.movements}
+    assert shown["s1"] == (True, (Pick("b2@d", 500),), CHOSEN)
+    assert {k: v for k, v in shown.items() if k != "s1"} == {
+        i: (False, None, None) for i in ("pay", "d", "s2", "g", "wd")
+    }
+    s1 = out.movements[2].event
+    assert isinstance(s1, Disposal) and s1.picks is None  # the engine took FIFO: the choice is only shown
+
+
+def test_an_unused_automatic_choice_is_marked_on_its_entry_adr0021() -> None:
+    """#385: an event whose stored choice automatic mode set aside is told apart from one without."""
+    out = built(EVENTS, automatic=["d", "g"])
+    assert [m.event.id for m in out.movements if m.ignored_by_automatic] == ["d", "g"]
+    assert {m.event.id: m.method for m in out.movements if m.ignored_by_automatic} == {
+        "d": "fifo",
+        "g": "fifo",
+    }
+
+
+def test_fifo_says_whether_it_was_the_accounts_standing_order_t508() -> None:
+    """#385: x has a FIFO standing order and w none, so x's FIFO events take it and w's the fallback;
+    a choice that was used is the user's whatever the account's order."""
+    out = built(EVENTS, standing={"x": "fifo"})
+    assert {m.event.id: (m.method, m.standing_order) for m in out.movements} == {
+        "pay": (None, False),
+        "d": ("fifo", False),  # w's
+        "s1": ("fifo", True),  # x's
+        "s2": ("specific_identification", False),
+        "g": ("fifo", False),
+        "wd": ("fifo", False),  # e's
+    }
+    w = built(EVENTS, standing={"w": "fifo"})
+    assert [m.event.id for m in w.movements if m.standing_order] == ["d", "g"]  # s2's choice was used
+
+
+def test_a_stale_choice_in_an_account_with_a_fifo_order_takes_that_order_391() -> None:
+    """#391: s1's choice went stale in x, whose standing order is FIFO, so its entry says FIFO was x's
+    order, not the fallback; w's events keep the fallback."""
+    out = built(EVENTS, stale=["s1"], standing={"x": "fifo"})
+    shown = {m.event.id: (m.method, m.stale, m.standing_order) for m in out.movements}
+    assert shown["s1"] == ("fifo", True, True)
+    assert (shown["d"], shown["g"]) == (("fifo", False, False), ("fifo", False, False))
+
+
+def test_each_event_carries_the_txid_the_caller_gives_t503() -> None:
+    """#386: the engine's events carry no txid, so the caller passes each stored event's."""
+    txids = {"pay": "ab" * 32, "d": "cd" * 32, "s3": "ef" * 32}
+    out = built(EVENTS, txids=txids)
+    assert {m.event.id: m.txid for m in out.movements} == {
+        "pay": "ab" * 32,
+        "d": "cd" * 32,
+        "s1": None,
+        "s2": None,
+        "g": None,
+        "wd": None,
+    }
+    assert [m.txid for m in built(EVENTS, 2026, txids=txids).movements] == ["ef" * 32]
+    assert not any("txid" in line for line in NOT_RECORDED)  # every event's is now shown
+
+
+def test_a_wallet_transaction_carries_its_own_txid_adr0041() -> None:
+    spend = dispose("s", "w", date(2025, 3, 1), "spend", 900, "90.00")
+    tx = WalletTx(
+        "tx1", "w", date(2025, 3, 1), noon(date(2025, 3, 1)), "t1",
+        (Spent("a:0", 1_000, "w"),), (Output(0, 900, PAY, event="s"),), spend,
+    )  # fmt: skip
+    events: list[Event] = [
+        buy("P1", "w", date(2024, 1, 1), 1_000, "12.00"),
+        Received("r1", "w", date(2024, 6, 1), noon(date(2024, 6, 1)), "a:0", 1_000),
+        tx,
+    ]
+    (m,) = built(events, wallets=WALLETS).movements
+    assert (m.kind, m.txid, m.method, m.standing_order) == ("wallet_tx", "t1", "coins", False)
+
+
+@pytest.mark.parametrize(
+    ("kw", "match"),
+    [
+        ({"dropped": {"s1": ((Pick("b1", 1),), CHOSEN)}}, "event 's1': a dropped choice is a stale event's"),
+        ({"dropped": [("s1", ())]}, "dropped maps stale events"),
+        ({"stale": ["s1"], "dropped": {"s1": ((), CHOSEN)}}, "dropped maps stale events"),
+        ({"stale": ["s1"], "dropped": {"s1": ((Pick("b1", 1),), datetime(2025, 1, 1))}}, "dropped maps"),
+        ({"stale": ["s1"], "dropped": {"s1": (("b1",), CHOSEN)}}, "dropped maps stale events"),
+        ({"stale": ["s1"], "dropped": {"s1": ((Pick("b1", 1),),)}}, "dropped maps stale events"),
+        ({"automatic": "d"}, "automatic is a list or tuple of event ids"),
+        ({"automatic": ["pay"]}, "event 'pay': a choice automatic mode didn't use"),
+        ({"automatic": ["s2"]}, "event 's2': a choice automatic mode didn't use"),  # its choice was used
+        ({"automatic": ["s1"], "stale": ["s1"]}, "event 's1': a choice automatic mode didn't use"),
+        ({"standing": {"x": "specific_identification"}}, "standing maps accounts"),
+        ({"standing": [("x", "fifo")]}, "standing maps accounts"),
+        ({"txids": {"nope": "ab" * 32}}, "event 'nope': a txid is an event's of the run"),
+        ({"txids": {"d": "AB" * 32}}, "txids maps events to their txids"),
+        ({"txids": {"d": "ab" * 31}}, "txids maps events to their txids"),
+        ({"txids": {"d": None}}, "txids maps events to their txids"),
+    ],
+)
+def test_what_the_caller_passes_is_checked_against_the_run(kw: dict[str, Any], match: str) -> None:
+    with pytest.raises(EngineError, match=match):
+        trail(EVENTS, **kw)
+
+
+def test_a_blocked_trail_is_blocked_whatever_the_callers_ids_say_t508() -> None:
+    """#388: while anything blocks, the ids the caller passes aren't checked against the run, so the
+    reply names what blocks it (with the stale warnings the caller adds), not a refusal. Their shapes
+    are still checked."""
+    gift = Acquisition("gi", "w", date(2024, 1, 2), "gift_in", 10, None, D("1.00"), date(2020, 1, 1))
+    events = [EVENTS[0], gift, EVENTS[1]]
+    inconsistent: dict[str, Any] = {
+        "stale": ["nope"],
+        "dropped": {"nope": ((Pick("b1", 1),), CHOSEN)},
+        "automatic": ["b1"],
+        "txids": {"gone": "ab" * 32},
+    }
+    assert trail(events, **inconsistent) == Blocked((UnknownBasis("gi"),))
+    assert trail(EVENTS, blocking=["the caller's"], **inconsistent) == Blocked(("the caller's",))
+    with pytest.raises(EngineError, match="stale is a list or tuple of event ids"):
+        trail(events, stale="nope")
+    with pytest.raises(EngineError, match="event 'nope': a stale choice"):
+        trail(EVENTS, **inconsistent)  # unblocked, the same ids are refused
+
+
+def test_each_entry_holds_exactly_the_runs_records_for_its_event_in_order() -> None:
+    """#387: the records come from an index built once; each entry still has every record of its
+    event, in the run's order, and nothing else."""
+    result = run(EVENTS)
+    out = built(EVENTS)
+    for m in out.movements:
+        i = m.event.id
+        assert m.allocations == tuple(a for a in result.allocations if a.disposal == i)
+        assert m.gifts == tuple(g for g in result.gifts if g.disposal == i)
+        assert m.moves == tuple(x for x in result.moves if x.transfer == i)
+        assert m.created == tuple(lot for lot in result.created if lot.id == f"{i}@@unrecorded")
+    assert sum(len(m.allocations) for m in out.movements) == len(
+        [a for a in result.allocations if a.disposed.year == 2025]
+    )
+
+
+def test_records_of_several_events_merge_back_into_the_runs_order() -> None:
+    """#387: a wallet transaction with further leaving events blocks (ADR 0041 §3), so no trail lists
+    their records yet; the index still merges them in the run's order, not event by event."""
+    from coinacct.tax.reports import _by, _of  # noqa: PLC0415 - the merge isn't reachable through a trail
+
+    index = _by(["a1", "b1", "a2", "b2"], lambda r: r[0])
+    assert _of(index, ["b", "a"]) == ("a1", "b1", "a2", "b2")
+    assert _of(index, ["b"]) == ("b1", "b2")
+    assert _of(index, ["c"]) == ()

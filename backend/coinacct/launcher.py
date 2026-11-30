@@ -592,6 +592,7 @@ def serve(  # noqa: PLR0912, PLR0913, PLR0915 - the parts are injectable for the
                     shutdown=shutdown,
                     bundle=bundle,
                     open_reader=functools.partial(open_reader, data),
+                    data_dir=data,
                 )
             finally:
                 with phase_lock:

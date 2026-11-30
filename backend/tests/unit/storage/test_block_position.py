@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from coinacct.chain.txs import MAX_BLOCK_TXS
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.storage import chain_cache as cc
 from coinacct.storage.chain_state import Tip, record_chain, set_tip
@@ -76,15 +77,35 @@ def test_a_position_from_another_tip_is_stale_t207(conn: sqlite3.Connection) -> 
     assert cc.position(conn, TXID, BLOCK) is None
 
 
-@pytest.mark.parametrize("bad", [-1, True, 1.0, "3"])
+@pytest.mark.parametrize("bad", [-1, cc.MAX_POSITION + 1, True, 1.0, "3"])
 def test_a_malformed_position_is_refused(conn: sqlite3.Connection, bad: object) -> None:
     with pytest.raises(ValueError, match="position"):
         cc.put_position(conn, TXID, BLOCK, bad, TIP)  # type: ignore[arg-type]
 
 
-def test_the_schema_refuses_a_negative_position(conn: sqlite3.Connection) -> None:
+def test_the_last_position_is_the_longest_block_lists_last_index() -> None:
+    assert cc.MAX_POSITION == MAX_BLOCK_TXS - 1
+
+
+@pytest.mark.parametrize("bad", [-1, cc.MAX_POSITION + 1])
+def test_the_schema_refuses_a_position_out_of_range(conn: sqlite3.Connection, bad: int) -> None:
     with pytest.raises(sqlite3.IntegrityError):
-        conn.execute("UPDATE tx_cache SET position = -1")
+        conn.execute("UPDATE tx_cache SET position = ?", (bad,))
+    conn.execute("UPDATE tx_cache SET position = ?", (cc.MAX_POSITION,))  # the last index is allowed
+    assert cc.position(conn, TXID, BLOCK) == cc.MAX_POSITION
+
+
+def test_a_damaged_stored_position_is_refused_on_read_t408(conn: sqlite3.Connection) -> None:
+    """A position `put_position` couldn't have written, set by an edit outside the app, is refused, so
+    the step never takes the row as settled (`services.named_txs._settled`) on a wrong value: it refuses
+    that txid alone."""
+    conn.execute("UPDATE tx_cache SET position = 0")  # 0 for a transaction that isn't a coinbase
+    with pytest.raises(DbError, match="damaged"):
+        cc.position(conn, TXID, BLOCK)
+    cc.put_tx(conn, tx(BASE, coinbase=True), 400, TIP)
+    conn.execute("UPDATE tx_cache SET position = 1 WHERE txid = ?", (BASE,))  # a coinbase not at 0
+    with pytest.raises(DbError, match="damaged"):
+        cc.position(conn, BASE, BLOCK)
 
 
 def test_a_reorg_removes_the_position_with_its_row_t207(conn: sqlite3.Connection) -> None:

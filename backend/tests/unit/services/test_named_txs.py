@@ -17,7 +17,7 @@ import pytest
 from coinacct.chain import reorg, txs
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.rpc import RpcCallError, RpcTransportError
-from coinacct.services import chain_sync
+from coinacct.services import chain_sync, named_txs
 from coinacct.services.named_txs import MAX_CALLS, MAX_FETCHES, NamedTxs, cache_named, named_txids
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
@@ -647,6 +647,30 @@ def test_each_cached_transaction_gets_its_position_and_one_block_is_asked_once(
     assert named_txids(conn) == []
 
 
+def test_a_step_keeps_only_its_batchs_positions_from_a_block_list_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A block's list can hold 100,000 txids: the step keeps the positions of the txids it may ask
+    about and drops the rest, so what it holds stays one position per txid of its batch."""
+    chain = FakeChain(monkeypatch)
+    crowd = [f"{n:064x}" for n in range(10_000, 10_500)]  # other transactions in the same block
+    chain.block_txids = lambda rpc, blockhash: (COINBASE, *crowd, *listed(blockhash, chain.known)[1:])  # type: ignore[method-assign]
+    monkeypatch.setattr(txs, "block_txids", chain.block_txids)
+    steps: list[named_txs._Calls] = []
+    real = named_txs._Calls
+
+    def kept(budget: int, batch: Any = ()) -> named_txs._Calls:
+        steps.append(real(budget, batch))
+        return steps[-1]
+
+    monkeypatch.setattr(named_txs, "_Calls", kept)
+    assert cache_named(NO_RPC, conn) == NamedTxs(cached=2)
+    (step,) = steps
+    # each block: the batch's own txid only, at its place after the crowd
+    assert step.blocks == {bh(400): {LINKED: 501}, bh(450): {SPEND: 501}}
+    assert (cc.position(conn, LINKED, bh(400)), cc.position(conn, SPEND, bh(450))) == (501, 501)
+
+
 def test_a_block_that_left_the_active_chain_gives_no_position_t207(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -679,6 +703,20 @@ def test_a_list_without_the_transaction_or_a_position_the_cache_refuses_is_refus
     assert cc.position(conn, LINKED, bh(400)) is None
 
 
+def test_a_damaged_stored_position_refuses_its_txid_alone_and_the_step_goes_on_t408(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A position `put_position` couldn't have written (here 0 for a transaction that isn't a coinbase)
+    refuses that txid, with no node call, and the others are still cached and placed."""
+    chain = FakeChain(monkeypatch)
+    cc.put_tx(conn, tx(LINKED), 400, TIP)
+    conn.execute("UPDATE tx_cache SET position = 0 WHERE txid = ?", (LINKED,))  # damaged outside the app
+    assert cache_named(NO_RPC, conn) == NamedTxs(cached=1, refused=1)
+    assert [c for c in chain.calls if c.startswith("block ")] == [f"block {bh(450)}"]  # none for LINKED
+    assert cc.position(conn, SPEND, bh(450)) == 1
+    assert sorted(named_txids(conn)) == [LINKED]  # still unsettled: refused again next sync, at no cost
+
+
 def test_a_malformed_block_list_is_refused_and_the_step_goes_on(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -697,10 +735,10 @@ def test_a_malformed_block_list_is_refused_and_the_step_goes_on(
 def test_a_budget_without_room_for_the_block_call_leaves_the_position_for_the_next_sync_t205(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    chain = FakeChain(monkeypatch)
-    chain.known.pop(SPEND)
     """A fetch starts only with room for its tip read and its block's list, so a transaction is never
     cached in one step and left without its position for the next."""
+    chain = FakeChain(monkeypatch)
+    chain.known.pop(SPEND)
     first = cache_named(NO_RPC, conn, calls=3 + 1 + 3)  # the tip, then a fetch and a tip: no block call
     assert first == NamedTxs(left=2)
     assert chain.fetched() == [] and cc.cached_txs(conn, LINKED) == []
