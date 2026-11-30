@@ -541,7 +541,16 @@ def _cospend_json(c: Any) -> dict[str, Any] | None:
         "candidates": [
             {"entity_id": k.entity_id, "tax_account_ids": list(k.tax_account_ids)} for k in c.candidates
         ],
-        "suggestions": [{"script": s.script_hex, "address": s.address} for s in c.suggestions],
+        "suggestions": [
+            {
+                "script": s.script_hex,
+                "address": s.address,
+                # rejected owners, left out of its choices, each with the id that undoes it (ADR 0047)
+                "rejected": [{"entity_id": r.entity_id, "rejection_id": r.rejection_id} for r in s.rejected],
+                "all_rejected": s.all_rejected,
+            }
+            for s in c.suggestions
+        ],
     }
 
 
@@ -613,6 +622,19 @@ class CoSpendAccept(TxQuery):
     entity_id: RowId
     tax_account_id: RowId | None = None  # the user's own address only
     label: str = Field(default="", max_length=200)
+
+
+class CoSpendReject(TxQuery):
+    script: str = Field(pattern=r"^(?:[0-9a-f]{2}){1,10000}$")
+    entity_id: RowId  # an owner, never an account (ADR 0047)
+
+
+class RejectionRef(Strict):
+    id: RowId
+
+
+class RejectionsPage(Strict):
+    after: int = Field(default=0, strict=True, ge=0, le=2**63 - 1)  # the last id of the page before
 
 
 class MixingFlag(Strict):
@@ -1246,6 +1268,35 @@ def _cospend_routes(app: FastAPI, graph: Graph, tagging: Tagging, authenticated:
             label=body.label,
         )
         return {"new": new}
+
+    @app.post("/api/tags/cospend/reject", dependencies=authenticated)
+    def reject_cospend(body: CoSpendReject) -> dict[str, Any]:
+        rejection = tagging.reject_cospend(graph, body.txid, body.blockhash, body.script, body.entity_id)
+        return {"id": rejection}
+
+    @app.post("/api/tags/rejections/withdraw", dependencies=authenticated)
+    def withdraw_rejection(body: RejectionRef) -> dict[str, Any]:
+        tagging.withdraw_rejection(body.id)
+        return {"id": body.id}
+
+    # every holding rejection, paged by id; it needs no transaction loaded (ADR 0047)
+    @app.post("/api/tags/rejections", dependencies=authenticated)
+    def rejections(body: RejectionsPage) -> dict[str, Any]:
+        page, after = tagging.rejections(body.after)
+        return {
+            "rejections": [
+                {
+                    "id": r.id,
+                    "kind": r.kind,
+                    "script": r.script_hex,
+                    "entity_id": r.entity_id,
+                    "source_txid": r.source_txid,
+                    "rejected_at": r.rejected_at,
+                }
+                for r in page
+            ],
+            "next": after,  # pass as `after` for the next page; None on the last
+        }
 
 
 # POST bodies, as for the graph: scripts and txids stay out of URLs (T-105).

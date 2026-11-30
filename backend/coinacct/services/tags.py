@@ -15,15 +15,47 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Callable, Sequence
+from typing import Final
 
 from coinacct.domain.addresses import AddressError, parse_address
 from coinacct.domain.keys import refuse_private
+from coinacct.doxx.cospend import COSPEND_LIMIT, Candidate, Suggestion
 from coinacct.services.graph import Graph
 from coinacct.services.imports import ImportRefused, Imports, db_errors
 from coinacct.storage import tags
 from coinacct.storage.chain_state import recorded_chain
 from coinacct.storage.db import Connection
 from coinacct.storage.tags import Change
+
+REJECTIONS_PAGE: Final = COSPEND_LIMIT  # holding rejections per page of the list (T-205)
+
+
+def _suggested(
+    graph: Graph, txid: str, blockhash: str | None, script_hex: str, entity_id: int
+) -> tuple[Suggestion, Candidate, tags.SuggestionGuard]:
+    """The suggestion of `script_hex` in `txid` as the heuristic makes it now, its candidate
+    `entity_id`, and the guard the write checks again (`storage.tags.SuggestionGuard`)."""
+    view = graph.tx(txid, blockhash)
+    if view.blockhash is None or view.cospend is None:
+        raise ImportRefused("that address isn't suggested for this transaction")
+    found = next((s for s in view.cospend.suggestions if s.script_hex == script_hex), None)
+    if found is None:
+        raise ImportRefused("that address isn't suggested for this transaction")
+    candidate = next((c for c in view.cospend.candidates if c.entity_id == entity_id), None)
+    if candidate is None:
+        raise ImportRefused("that owner isn't one this address was co-spent with")
+    # Every input's owner as the suggestion saw it (none for an unrecorded one): a retag of any of
+    # them meanwhile, even to another owner, changes what the user chose from.
+    anchors = tuple(
+        (
+            i.script_hex,
+            None if i.owner is None else i.owner.entity_id,
+            None if i.owner is None else i.owner.tax_account_id,
+        )
+        for i in view.inputs
+        if i.script_hex and i.script_hex != script_hex
+    )
+    return found, candidate, tags.SuggestionGuard(view.txid, view.blockhash, view.mixing, anchors)
 
 
 def _now() -> str:
@@ -90,31 +122,11 @@ class Tagging:
         own transaction, that what it rested on still holds (`storage.tags.SuggestionGuard`). So a
         tag logged as an accepted `suggestion` is always one the heuristic made. Returns True, as the
         address is new."""
-        view = graph.tx(txid, blockhash)
-        if view.blockhash is None or view.cospend is None:
-            raise ImportRefused("that address isn't suggested for this transaction")
-        found = next((s for s in view.cospend.suggestions if s.script_hex == script_hex), None)
-        if found is None:
-            raise ImportRefused("that address isn't suggested for this transaction")
-        candidate = next((c for c in view.cospend.candidates if c.entity_id == entity_id), None)
-        if candidate is None:
-            raise ImportRefused("that owner isn't one this address was co-spent with")
+        found, candidate, guard = _suggested(graph, txid, blockhash, script_hex, entity_id)
         if candidate.tax_account_ids and tax_account_id not in candidate.tax_account_ids:
             raise ImportRefused("that account isn't one this address was co-spent with")
         if not candidate.tax_account_ids and tax_account_id is not None:
             raise ImportRefused("only your own address goes into a tax account")
-        # Every input's owner as the suggestion saw it (none for an unrecorded one): a retag of any of
-        # them meanwhile, even to another owner, changes what the user chose from.
-        anchors = tuple(
-            (
-                i.script_hex,
-                None if i.owner is None else i.owner.entity_id,
-                None if i.owner is None else i.owner.tax_account_id,
-            )
-            for i in view.inputs
-            if i.script_hex and i.script_hex != script_hex
-        )
-        guard = tags.SuggestionGuard(view.txid, view.blockhash, view.mixing, anchors)
         with db_errors():
             text = None if found.address is None else self._address_text(script_hex, found.address)
             new = tags.tag_address(
@@ -132,6 +144,36 @@ class Tagging:
         if new:
             self._imports.request_sync()
         return new
+
+    def reject_cospend(
+        self, graph: Graph, txid: str, blockhash: str | None, script_hex: str, entity_id: int
+    ) -> int:
+        """Reject a co-spend suggestion's owner (ADR 0047): remember that `script_hex` is not
+        `entity_id`'s, wherever it is co-spent; its id. As for accepting, the suggestion is computed
+        afresh, so only an owner the heuristic suggests now can be rejected (counted before rejected
+        owners are left out), and the write checks that what it rested on still holds. A user account
+        counts as the user: a rejection names an owner, never an account."""
+        _, _, guard = _suggested(graph, txid, blockhash, script_hex, entity_id)
+        with db_errors():
+            return tags.reject_cospend(self._writer, script_hex, entity_id, guard=guard, at=self._now())
+
+    def withdraw_rejection(self, rejection_id: int) -> None:
+        """Undo a rejection that still holds (ADR 0047)."""
+        with db_errors():
+            tags.withdraw_rejection(self._writer, rejection_id, at=self._now())
+
+    def rejections(self, after_id: int) -> tuple[list[tags.Rejection], int | None]:
+        """Every holding rejection with an id above `after_id`, a page of at most `REJECTIONS_PAGE`, and
+        the id to read the next page after (None on the last page; T-205). It needs no transaction, so a
+        rejection whose source a reorg removed stays reachable (ADR 0047)."""
+        with db_errors():
+            reader = self._open_reader()
+            try:
+                rows = tags.rejections_page(reader, after_id, REJECTIONS_PAGE)
+            finally:
+                reader.close()
+        page = rows[:REJECTIONS_PAGE]
+        return page, (page[-1].id if len(rows) > REJECTIONS_PAGE else None)
 
     def _address_text(self, script_hex: str, text: str) -> str:
         refuse_private(text)  # before parsing, so a key gets the key refusal (T-703)
@@ -155,10 +197,13 @@ class Tagging:
             tags.set_mixing(self._writer, txid, mixing, at=self._now())
 
     def changes(self, kind: str, subject: str) -> list[Change]:
-        """One address's (`address_tag`) or transaction's (`tx_flag`) change log, oldest first."""
+        """One address's (`address_tag`, with its suggestion rejections, ADR 0047) or transaction's
+        (`tx_flag`) change log, oldest first."""
         with db_errors():
             reader = self._open_reader()
             try:
+                if kind == "address_tag":
+                    return tags.address_history(reader, subject)
                 return tags.changes(reader, (kind, subject))
             finally:
                 reader.close()
