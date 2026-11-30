@@ -166,11 +166,12 @@ class Settings:
     """The stored settings a report's figures depend on, from the ledger run's snapshot (T-507)."""
 
     time_zone: str  # the IANA zone an event's tax date is taken in (PLAN §7)
+    confirmations: int  # the threshold below which a wallet transaction blocks (T-207, ADR 0041 §5)
     accounts: tuple[AccountSettings, ...]
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 2  # 2: coin tracing's input (ADR 0041)
+_HASH_FORMAT: Final = 3  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +194,7 @@ def settings(run: Run) -> Settings:
     """The run's tax-affecting settings (see `Settings`), accounts in id order."""
     return Settings(
         run.time_zone,
+        run.confirmations,
         tuple(
             AccountSettings(a.id, a.kind, a.standing_method, a.automatic, a.issues_1099da)
             for a in sorted(run.tax_accounts, key=lambda a: a.id)
@@ -247,14 +249,19 @@ def input_hash(run: Run) -> str:
     - the engine's input as the ledger built it (`Run.inputs`: every event with its tax date, sats,
       dollar figures, and the picks and time of each choice the engine applied), and the standing
       methods passed with it (`standing_methods`)
-    - the tax-affecting settings (`settings`: the time zone and each account's)
+    - the tax-affecting settings (`settings`: the time zone, the confirmation threshold and each
+      account's)
     - every stored choice of lots (`Run.chosen`), the ones set aside as stale or by automatic mode too
     - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`)
     - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
       inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
       the chain cache, and the coins received from outside (`Received`)
+    - what the ledger's own chain checks block (`Run.unchecked`: a bad or ambiguous link, an
+      unconfirmed or untraceable transaction), so a blocked run and an unblocked one never share a hash
 
-    Not covered yet: price rows (no report reads a price yet); the time-zone database's version
+    Not covered yet: price rows (no report reads a price yet); the change-log records of links and
+    tracking starts, and a wallet transaction's block height, position and raw block time (ADR 0041
+    §5: the ledger doesn't pass them to the engine yet); the time-zone database's version
     (#316); and a disposal's form facts, which come from the account settings above until they can be
     entered. The report's own parameter (its tax year or date), the app version and the rule set are
     shown beside the hash, not in it; its format (`_HASH_FORMAT`) is in it and shown beside it as
@@ -277,6 +284,7 @@ def _payload(run: Run) -> str:
         "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
         "txids": _canonical(sorted(run.txids.items())),
         "reorged": _canonical(sorted(run.reorged)),
+        "unchecked": _canonical(sorted([u.event, u.reason] for u in run.unchecked)),
         "wallets": None
         if run.wallets is None
         else [[account, _canonical(w)] for account, w in sorted(run.wallets.items())],

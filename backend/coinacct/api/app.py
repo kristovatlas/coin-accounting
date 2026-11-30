@@ -51,12 +51,11 @@ Routes:
   carries the stated positions, every late warning, a stopped late-choice replay, and each stale
   choice's warning with the method used instead (#323). Every one, blocked or not, carries the
   envelope (PLAN §8, T-503, T-507): `app_version`, the `ruleset`, the tax-affecting `settings` (the
-  time zone, and each account's kind, standing order, automatic mode and 1099-DA flag), the
-  `input_hash` and its `input_hash_format`, and the `unsupported` situations, all from the same ledger
-  run as its figures. A blocked report is a 200
-  with `blocked` (as the ledger's `blocking`, plus `reorged` events), the stale warnings and the
-  envelope. A year outside the rule sets, or a malformed date, is a 422 with a fixed message;
-  the CSV export is still to come (T-702).
+  time zone, the confirmation threshold, and each account's kind, standing order, automatic mode and
+  1099-DA flag), the `input_hash` and its `input_hash_format`, and the `unsupported` situations, all
+  from the same ledger run as its figures. A blocked report is a 200 with `blocked` (as the ledger's
+  `blocking`, plus `reorged` events), the stale warnings and the envelope. A year outside the rule
+  sets, or a malformed date, is a 422 with a fixed message; the CSV export is still to come (T-702).
 - Settings (bearer; PLAN §2, T-207, T-403, T-503), through `services.settings.Settings`:
   `GET /api/settings`, the time zone and the confirmation threshold, with their defaults where unset,
   from one snapshot; `POST /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a
@@ -1162,6 +1161,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         "ruleset": out.ruleset,
         "settings": {
             "time_zone": out.settings.time_zone,
+            "confirmations": out.settings.confirmations,
             "accounts": [
                 {
                     "id": a.id,
