@@ -313,7 +313,7 @@ def test_a_receipt_pushed_onto_another_date_blocks_adr0046(
     pool(chain)
     receive(chain, h(50), 120, datetime(2024, 6, 2, 0, 5, tzinfo=UTC))
     receive(chain, h(51), 130, datetime(2024, 6, 1, 23, 55, tzinfo=UTC))
-    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(51), "chain_date"),)
+    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(51), "chain_date", other_txid=h(50)),)
 
 
 def test_a_receipt_dated_otherwise_than_its_blocks_other_rows_refuses_the_run_t207(
@@ -331,11 +331,11 @@ def test_a_receipt_dated_otherwise_than_its_blocks_other_rows_refuses_the_run_t2
         ledger.run()
 
 
-def test_a_spend_pushed_onto_another_date_by_a_receipt_blocks_naming_no_event_adr0046(
+def test_a_spend_pushed_onto_another_date_by_a_receipt_blocks_naming_its_transaction_adr0046(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """A received coin's block time set the moment, and it is no stored event: the block names none, and
-    the view says a received transaction set it."""
+    """A received coin's block time set the moment, and it is no stored event: the block names its
+    transaction instead (ADR 0046 §1: a date block names both)."""
     conn, ledger = db
     chain.bought()
     receive(chain, h(50), 120, datetime(2025, 3, 2, 0, 10, tzinfo=UTC))
@@ -348,7 +348,7 @@ def test_a_spend_pushed_onto_another_date_by_a_receipt_blocks_naming_no_event_ad
         (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
     )
     spend = ev.add_event(conn, ev.Event("spend", chain.wallet, late, 600, D("30.00"), txid=h(2)), at=AT)
-    assert ledger.run().unchecked == (Unchecked(spend, "chain_date"),)
+    assert ledger.run().unchecked == (Unchecked(spend, "chain_date", other_txid=h(50)),)
 
 
 def test_one_transaction_paying_two_traced_wallets_passes_each_its_coin_in_rank_order_adr0046(
@@ -427,3 +427,54 @@ def test_a_coinbase_paying_a_wallet_is_received_adr0041(
     run = ledger.run()
     assert run.unchecked == ()
     assert [(r.outpoint, r.place) for r in received(run)] == [(f"{h(60)}:0", ChainPlace(120, 0, ARRIVED))]
+
+
+def test_a_receipt_into_a_wallet_with_an_unsupported_method_blocks_it_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Even with no spend or linked arrival of its own to block on (ADR 0041 §3)."""
+    conn, ledger = db
+    conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.wallet,))
+    receive(chain)
+    assert UncheckedCoin(chain.wallet, h(50), "other_method") in ledger.run().unchecked
+
+
+def test_a_provably_unspendable_output_isnt_a_received_coin_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """An OP_RETURN output with value is burned (§3): no coin, so it neither draws nor blocks."""
+    conn, ledger = db
+    burned = "6a" + "00" * 20
+    conn.execute("UPDATE address SET script_hex = ? WHERE script_hex = ?", (burned, WALLET_SCRIPT))
+    receive(chain, script=burned, outputs=(TxOut(2_000, burned, "nulldata"), TxOut(6_990, STRANGER, KEYHASH)))
+    run = ledger.run()
+    assert received(run) == [] and run.unchecked == ()
+    assert not [b for b in run.blocking if isinstance(b, Untraced) and b.event.startswith("rx")]
+
+
+def test_a_receipt_isnt_blocked_by_another_wallets_event_its_transaction_also_pays_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A received coin touches its own wallet only: an event of the other wallet the same transaction
+    pays, within the coin's pushed window, doesn't block it."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(chain, h(50), 120, ARRIVED)
+    paid = (
+        TxOut(1_000, WALLET_SCRIPT, KEYHASH),
+        TxOut(1_000, OTHER_SCRIPT, KEYHASH),
+        TxOut(6_990, STRANGER, KEYHASH),
+    )
+    chain.tx(
+        h(51),
+        130,
+        ARRIVED - timedelta(minutes=30),
+        ((Outpoint(h(97), 0), TxOut(9_000, STRANGER, KEYHASH)),),
+        paid,
+    )
+    cc.put_activity(conn, [cc.Activity("receive", WALLET_SCRIPT, h(51), 0, 1_000, h(10_130), 130)], chain.tip)
+    ev.add_event(conn, ev.Event("buy", chain.other, ARRIVED - timedelta(minutes=10), 50, D("1.00")), at=AT)
+    run = ledger.run()
+    assert run.unchecked == ()
+    assert [r.outpoint for r in received(run)] == [f"{h(50)}:0", f"{h(51)}:0"]

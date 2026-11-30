@@ -264,15 +264,18 @@ class Unchecked:
     `chain_order` and `chain_date` (ADR 0046 §1, `_ordered`): its ordering moment would reach the
     stored event `other`, of an account its transaction touches, or `other` is an arrival linked to a
     coin it spends recorded at or after that moment (`_arrives_late`), or the moment would fall on
-    another date than its block time (pushed there by the chain event `other`), so its account isn't
-    traced in this run."""
+    another date than its block time (pushed there by the chain event `other`, or by the received
+    transaction `other_txid`, which is no stored event), so its account isn't traced in this run."""
 
     event: int
     reason: Check
     other: int | None = None  # the other stored event a chain-order block names
+    other_txid: str | None = None  # or the received transaction that pushed a `chain_date` block
 
 
-CoinCheck = Literal["no_transaction", "unconfirmed", "identical_outputs", "chain_order", "chain_date"]
+CoinCheck = Literal[
+    "no_transaction", "unconfirmed", "other_method", "identical_outputs", "chain_order", "chain_date"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +285,8 @@ class UncheckedCoin:
     run. `no_transaction`: the chain cache has no usable copy of it in the block the chain sync saw it
     in, or its position there isn't known yet (the next sync caches it, `services.named_txs`), or the
     copy doesn't pay the account the output the sync recorded. `unconfirmed`: it has fewer
-    confirmations than the user's threshold (ADR 0041 §5, T-207). `identical_outputs`: two of its outputs
+    confirmations than the user's threshold (ADR 0041 §5, T-207). `other_method`: the wallet's standing
+    method isn't one tracing supports (ADR 0041 §3). `identical_outputs`: two of its outputs
     share value and script, so the canonical order can't tell which draws which lots (§2.3).
     `chain_order` and `chain_date`: as `Unchecked`'s, for its ordering moment, naming the stored event
     `other`."""
@@ -291,6 +295,7 @@ class UncheckedCoin:
     txid: str
     reason: CoinCheck
     other: int | None = None
+    other_txid: str | None = None  # as `Unchecked.other_txid`
 
 
 Blocked = Unchecked | UncheckedCoin
@@ -465,6 +470,9 @@ def _receipts(
         groups.setdefault((r.txid, r.account), []).append(r)
     out: dict[str, _Receipt] = {}
     for (txid, account), rs in sorted(groups.items()):
+        if account in chain.other_method and account in started:  # it holds coins tracing can't follow
+            blocks.add(UncheckedCoin(account, txid, "other_method"), account)
+            continue
         if account in blocks.left_out or account not in started:
             continue
         copies = chain.txs.get(txid, ())
@@ -484,8 +492,10 @@ def _receipts(
             blocks.add(UncheckedCoin(account, txid, "unconfirmed"), account)
             continue
         ranks = _ranks(tx)
-        coins = sorted(
-            (r.vout, r.sats, ranks[r.vout]) for r in rs if f"{txid}:{r.vout}" not in linked and r.sats > 0
+        coins = sorted(  # a provably unspendable output is burned, never a coin (§3)
+            (r.vout, r.sats, ranks[r.vout])
+            for r in rs
+            if f"{txid}:{r.vout}" not in linked and r.sats > 0 and not tx.outputs[r.vout].unspendable
         )
         ranked = tuple((v, n, rank) for v, n, rank in coins if rank is not None)
         if len(ranked) != len(coins):  # an output that shares its value and script with another
@@ -631,8 +641,7 @@ def _ordered(
         for k in sorted(places, key=lambda k: (places[k].height, places[k].position, str(k))):
             start = places[k].block_time
             at, setter = (start, k) if last is None or last[0] <= start else last
-            previous = None if last is None or isinstance(last[1], str) else last[1]
-            found = _unordered(k, (start, at), previous, (live, taken), index, chain)
+            found = _unordered(k, (start, at), None if last is None else last[1], (live, taken), index, chain)
             if found is not None:  # the first only: the ones after it took their moments from it
                 break
             moments[k] = at
@@ -669,10 +678,18 @@ def _consistent(txs: Mapping[int | str, Tx], places: Mapping[int | str, ChainPla
             raise ImportRefused(_CACHE_DAMAGED.format("disagrees with itself about a block"))
 
 
+def _named(setter: int | str | None) -> tuple[int | None, str | None]:
+    """The chain event that set a moment, as a block names it: a spend's event id, or a received
+    transaction's txid (its key is `txid/account`)."""
+    if isinstance(setter, str):
+        return None, setter.split("/")[0]
+    return setter, None
+
+
 def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from `_ordered`'s loop
     k: int | str,
     window: tuple[datetime, datetime],
-    previous: int | None,
+    previous: int | str | None,
     chained: tuple[Mapping[int, Tx], Mapping[str, _Receipt]],
     index: _Index,
     chain: Chain,
@@ -690,11 +707,9 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
     date_moved = at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date()
     if isinstance(k, str):
         r = taken[k]
-        touched = {r.account} | {
-            chain.owners[o.script_hex] for o in r.tx.outputs if o.script_hex in chain.owners
-        }
+        touched = {r.account}  # a received coin touches its own wallet only (ADR 0046 §1)
         if date_moved:
-            return UncheckedCoin(r.account, r.tx.txid, "chain_date", previous), r.account
+            return UncheckedCoin(r.account, r.tx.txid, "chain_date", *_named(previous)), r.account
         crossed = _crossed(window, touched, index.by_account, live)
         return (
             None
@@ -703,7 +718,7 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
         )
     account = index.by_id[k].account
     if date_moved:
-        return Unchecked(k, "chain_date", previous), account
+        return Unchecked(k, "chain_date", *_named(previous)), account
     crossed = _crossed(window, _touched(index.by_id[k], live[k], chain.owners), index.by_account, live)
     if crossed is None:
         crossed = _arrives_late(live[k], at, index.arrivals, live)

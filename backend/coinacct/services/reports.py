@@ -340,18 +340,22 @@ def _payload(run: Run) -> str:
         # sorted on keys that never compare None with a number (a `TypeError` would escape `_Unhashable`)
         "unchecked": _canonical(
             sorted(
-                ([u.event, u.reason, u.other] for u in run.unchecked if isinstance(u, Unchecked)),
-                key=lambda x: (x[0], x[1], -1 if x[2] is None else x[2]),
+                (
+                    [u.event, u.reason, u.other, u.other_txid]
+                    for u in run.unchecked
+                    if isinstance(u, Unchecked)
+                ),
+                key=lambda x: (x[0], x[1], -1 if x[2] is None else x[2], x[3] or ""),
             )
         ),
         "unchecked_coins": _canonical(
             sorted(
                 (
-                    [u.account, u.txid, u.reason, u.other]
+                    [u.account, u.txid, u.reason, u.other, u.other_txid]
                     for u in run.unchecked
                     if isinstance(u, UncheckedCoin)
                 ),
-                key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3]),
+                key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3], x[4] or ""),
             )
         ),
         "wallets": None

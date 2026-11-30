@@ -75,36 +75,38 @@ const parts = (p: Part[]) => p.map((x) => `${x.lot}: ${figures(x)}`).join("; ");
 const alternatives = (p: Part[]) => p.map(figures).join("; ");
 
 // A traced spend that can't run in chain order names the other event and the remedy (ADR 0046 §1).
-function untraced(event: number, reason: string, other?: number): string {
+function untraced(event: number, reason: string, other?: number, otherTxid?: string): string {
   if (reason === "chain_order" && other !== undefined)
     return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time, or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
     return `Event ${event}'s transaction would run after event ${other}'s, which is in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
   if (reason === "chain_order") // the engine's own check, which names no other event
     return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time. Correct one of their timestamps, or unlink or correct the other event.`;
-  if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`);
+  if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
   if (reason === "no_transaction")
     return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again.`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
 }
 
 // A chain event pushed onto another date by a received coin's transaction, in a block dated later (ADR 0046 §1).
-const DATE_PUSHED = (what: string) =>
-  `${what} would run after a transaction received from outside, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+const DATE_PUSHED = (what: string, by?: string) =>
+  `${what} would run after ${by !== undefined ? `transaction ${by}, received from outside` : "a transaction received from outside"}, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
 
 // A transaction from outside paying a traced wallet that the run can't pass yet (ADR 0041 §4).
-function receivedTx(account: number, txid: string, reason: string, other?: number): string {
+function receivedTx(account: number, txid: string, reason: string, other?: number, otherTxid?: string): string {
   const tx = `Transaction ${txid}, paying wallet account ${account},`;
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
   if (reason === "unconfirmed")
     return `${tx} has fewer confirmations than your threshold. Wait for more blocks, then sync again.`;
+  if (reason === "other_method")
+    return `${tx} pays a wallet whose standing method isn't oldest-first or whole-wallet FIFO, which coin tracing doesn't support yet.`;
   if (reason === "identical_outputs")
     return `${tx} pays it two outputs of the same value and script, so which one takes which lots can't be told apart.`;
   if (reason === "chain_order" && other !== undefined)
     return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time. Correct that event's timestamp.`;
   if (reason === "chain_date" && other !== undefined)
     return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
-  if (reason === "chain_date") return DATE_PUSHED(tx);
+  if (reason === "chain_date") return DATE_PUSHED(tx, otherTxid);
   return `${tx} can't be traced: ${reason}.`;
 }
 
@@ -130,11 +132,11 @@ function blocking(b: Blocking): string {
     case "missing_lots":
       return `Event ${b.event}: ${btc(b.sats)} BTC (proceeds ${b.proceeds}) has no lots to come from. Enter the purchase or transfer it came from.`;
     case "untraced":
-      if ("txid" in b) return receivedTx(b.account, b.txid, b.reason, b.other);
+      if ("txid" in b) return receivedTx(b.account, b.txid, b.reason, b.other, b.other_txid);
       if ("outpoint" in b) return receivedCoin(b.outpoint, b.reason);
       return "account" in b
         ? `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`
-        : untraced(b.event, b.reason, b.other);
+        : untraced(b.event, b.reason, b.other, b.other_txid);
     case "unknown_basis":
       return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "reorged":

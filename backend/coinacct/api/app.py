@@ -963,12 +963,16 @@ def _untraced(item: Any) -> dict[str, Any]:
         found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
         if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
             found["other"] = item.other
+        if item.other_txid is not None:  # or a date block the received transaction that pushed it
+            found["other_txid"] = item.other_txid
         return found
     if isinstance(item, ledger_service.UncheckedCoin):  # a transaction from outside paying a traced wallet
         coin: dict[str, object] = {"kind": "untraced", "account": item.account, "txid": item.txid}
         coin["reason"] = item.reason
         if item.other is not None:
             coin["other"] = item.other
+        if item.other_txid is not None:
+            coin["other_txid"] = item.other_txid
         return coin
     # the engine's: the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), a
     # received coin's outpoint, or a wallet's without a tracking start, and the fixed reason only, never

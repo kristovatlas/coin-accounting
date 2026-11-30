@@ -416,6 +416,7 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
         "gifts": [],
         "moves": [],
         "created": [],
+        "draws": [],
         "method": None,
         "late": None,
         "stale": False,
