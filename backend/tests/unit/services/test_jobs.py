@@ -723,8 +723,10 @@ def test_an_unchanged_tip_refreshes_the_mempool_pass_once_a_poll_old_t207(
     assert view is not None and (view.pending, view.tip) == ((), bh(500))
     assert poller.poll() is None  # a fresh pass: nothing to do
     pending = (PendingActivity("receive", "0014" + "aa" * 20, "11" * 32, 0, 5),)
-    monkeypatch.setattr(chain_sync, "mempool_refresh", lambda *a: (pending, (), Tip(bh(500), 500)))
-    clock.t += 30
+    monkeypatch.setattr(
+        chain_sync, "mempool_refresh", lambda *a: chain_sync.MempoolPass(pending, (), (), Tip(bh(500), 500))
+    )
+    clock.t += 15  # half a poll: every poll refreshes it, however long the pass took
     refresh = poller.poll()
     assert refresh is not None and w.job(refresh).name == "mempool"  # type: ignore[union-attr]
     wait_for(lambda: w.job(refresh).state is State.DONE)  # type: ignore[union-attr]
@@ -745,7 +747,11 @@ def test_a_refresh_that_cant_finish_leaves_no_pass_holding_t207(
     def refresh(*a: object) -> object:
         if outcome == "raises":
             raise sqlite3.OperationalError("disk I/O error")
-        return (None, (), Tip(bh(500), 500)) if outcome == "moved" else ((), (), None)
+        return (
+            chain_sync.MempoolPass(None, tip=Tip(bh(500), 500))
+            if outcome == "moved"
+            else chain_sync.MempoolPass(())
+        )
 
     monkeypatch.setattr(chain_sync, "mempool_refresh", refresh)
     if outcome == "raises":
@@ -754,3 +760,62 @@ def test_a_refresh_that_cant_finish_leaves_no_pass_holding_t207(
     else:
         poller._refresh(threading.Event())
     assert last.get() == UNKNOWN
+
+
+def test_a_pass_is_stamped_when_it_starts_t207(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow pass is as old as its start, so the age bound and the refresh count from there."""
+    clock = Clock()
+    last = LastMempool(now=clock)
+    poller = TipPoller(Node(500), conn, JobWorker(), lambda: [], interval=30, mempool=last)
+
+    def slow(*a: object) -> chain_sync.MempoolPass:
+        clock.t += 20
+        return chain_sync.MempoolPass((), (), (), Tip(bh(500), 500))
+
+    def slow_sync(*a: object) -> chain_sync.SyncResult:
+        clock.t += 40
+        return chain_sync.SyncResult(None, Tip(bh(500), 500), True, pending=())
+
+    monkeypatch.setattr(chain_sync, "mempool_refresh", slow)
+    poller._refresh(threading.Event())
+    assert last.age() == 20
+    monkeypatch.setattr(chain_sync, "sync", slow_sync)
+    poller._sync(threading.Event())
+    assert last.age() == 40
+
+
+def test_a_failed_subjects_read_requeues_the_sync_and_leaves_no_pass_t207(conn: sqlite3.Connection) -> None:
+    last = LastMempool()
+    calls = {"n": 0}
+
+    def subjects() -> list[Scan]:
+        calls["n"] += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    node = Node(500)
+    poller = TipPoller(node, conn, JobWorker(), subjects, interval=30, mempool=last)
+    last.set(MempoolView((), frozenset(), bh(500)))
+    poller._last = bh(500)
+    with pytest.raises(sqlite3.OperationalError):
+        poller._sync(threading.Event())
+    assert poller._last is None and last.get() == UNKNOWN
+    last.set(MempoolView((), frozenset(), bh(500)))
+    with pytest.raises(sqlite3.OperationalError):
+        poller._refresh(threading.Event())
+    assert last.get() == UNKNOWN and calls["n"] == 2
+
+
+def test_a_split_buckets_busy_scripts_are_left_uncovered_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    quiet, loud = "0014" + "21" * 20, "0014" + "22" * 20
+    bucket = Scan("addrs:0:b", (f"raw({quiet})", f"raw({loud})"))
+    last = LastMempool()
+    poller = TipPoller(Node(500), conn, JobWorker(), lambda: [bucket], interval=30, mempool=last)
+    monkeypatch.setattr(
+        chain_sync, "mempool_refresh", lambda *a: chain_sync.MempoolPass((), (), (loud,), Tip(bh(500), 500))
+    )
+    poller._refresh(threading.Event())
+    assert last.get() == MempoolView((), frozenset({quiet}), bh(500))

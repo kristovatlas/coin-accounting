@@ -210,14 +210,19 @@ class LastMempool:
             return MempoolView(view.pending, None, view.tip)
         return view
 
+    def now(self) -> float:
+        """The clock passes are stamped with: a pass is stamped when it starts, never after."""
+        return self._now()
+
     def age(self) -> float | None:
         """Seconds since the last pass was set, or None if none was."""
         with self._lock:
             return None if self._view is None else self._now() - self._at
 
-    def set(self, view: MempoolView) -> None:
+    def set(self, view: MempoolView, *, at: float | None = None) -> None:
+        """Keep `view`, as of `at` (when its pass started), or now."""
         with self._lock:
-            self._view, self._at = view, self._now()
+            self._view, self._at = view, self._now() if at is None else at
 
 
 class TipPoller:
@@ -278,21 +283,25 @@ class TipPoller:
         if cancelled.is_set():
             self._last = None
             return None
-        scans = self._subjects()
+        started = None if self._mempool is None else self._mempool.now()  # the pass is no newer than this
         try:
+            scans = self._subjects()  # a failed read re-queues the sync as a failed sync does
             result = chain_sync.sync(self._rpc, self._conn, scans, cancelled.is_set)
         except BaseException:
             self._last = None  # failed: the next poll queues the sync again, tip moved or not
             if self._mempool is not None:
                 self._mempool.set(UNKNOWN)
             raise
-        if self._mempool is not None:
+        if self._mempool is not None and started is not None:
             self._mempool.set(
                 UNKNOWN
                 if result.pending is None or result.target is None
                 else MempoolView(
-                    result.pending, self._covered(scans, result.mempool_refused), result.target.blockhash
-                )
+                    result.pending,
+                    self._covered(scans, result.mempool_refused, result.mempool_refused_scripts),
+                    result.target.blockhash,
+                ),
+                at=started,
             )
         if not result.complete and (result.waiting or not result.over_budget):
             self._last = None  # unfinished: the next poll queues the sync again
@@ -308,13 +317,13 @@ class TipPoller:
         return result
 
     def _refresh_due(self) -> int | None:
-        """On an unchanged tip, a mempool pass alone once the last is a poll old (ADR 0041 §5, T-207):
-        transactions arrive between blocks. The job's id, or None."""
+        """On an unchanged tip, a mempool pass alone once the last is half a poll old (ADR 0041 §5,
+        T-207): transactions arrive between blocks, so every poll refreshes it. The job's id, or None."""
         mempool = self._mempool
         if mempool is None or self._worker.pending("mempool"):
             return None
         age = mempool.age()
-        if age is not None and age < self._interval:
+        if age is not None and age < self._interval / 2:
             return None
         return self._worker.submit("mempool", self._refresh)
 
@@ -322,23 +331,29 @@ class TipPoller:
         mempool = self._mempool
         if mempool is None or cancelled.is_set():
             return
-        scans = self._subjects()
+        started = mempool.now()
         try:
-            pending, refused, tip = chain_sync.mempool_refresh(self._rpc, self._conn, scans)
+            scans = self._subjects()
+            found = chain_sync.mempool_refresh(self._rpc, self._conn, scans)
         except BaseException:
             mempool.set(UNKNOWN)
             raise
         mempool.set(
             UNKNOWN
-            if pending is None or tip is None
-            else MempoolView(pending, self._covered(scans, refused), tip.blockhash)
+            if found.pending is None or found.tip is None
+            else MempoolView(
+                found.pending, self._covered(scans, found.refused, found.refused_scripts), found.tip.blockhash
+            ),
+            at=started,
         )
 
-    def _covered(self, scans: Sequence[Scan], refused: Sequence[str]) -> frozenset[str] | None:
+    def _covered(
+        self, scans: Sequence[Scan], refused: Sequence[str], busy: Sequence[str]
+    ) -> frozenset[str] | None:
         """The scripts the pass covered; None, covering none, if the DB can't say (fail closed). Read
         before `_grow_windows`, so a grown window's scripts aren't counted until a pass runs over them."""
         try:
-            return imports.covered_scripts(self._conn, scans, refused)
+            return imports.covered_scripts(self._conn, scans, refused, busy)
         except Exception as e:
             log.warning("mapping the mempool pass's refused subjects failed: %s", type(e).__name__)
             return None

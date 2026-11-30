@@ -299,12 +299,13 @@ def descriptor_subject(d: accounts.Descriptor) -> str:
 
 
 def covered_scripts(
-    conn: Connection, scans: Sequence[Scan], refused: Collection[str]
+    conn: Connection, scans: Sequence[Scan], refused: Collection[str], busy: Collection[str] = ()
 ) -> frozenset[str] | None:
     """The scripts a mempool pass over the `scans` a sync ran (`subjects`) covered: every scan's but the
     `refused` ones', an address bucket's own `raw()` members and a descriptor's derived scripts over the
-    window it scanned. None if a refused subject isn't among the scans, or a scan holds anything else:
-    the caller then counts no script covered (ADR 0041 §5)."""
+    window it scanned, less the `busy` scripts a split bucket refused. None if a refused subject isn't
+    among the scans, or a scan holds anything else: the caller then counts no script covered (ADR 0041
+    §5)."""
     names = set(refused)
     by_subject = {descriptor_subject(d): d for d in accounts.descriptors(conn)}
     out: set[str] = set()
@@ -320,7 +321,7 @@ def covered_scripts(
             if not (isinstance(o, str) and o.startswith("raw(") and o.endswith(")")):
                 return None
             out.add(o[4:-1])
-    return None if names else frozenset(out)
+    return None if names else frozenset(out - set(busy))
 
 
 def subjects(conn: Connection) -> list[Scan]:
