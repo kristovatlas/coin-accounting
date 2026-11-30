@@ -244,9 +244,18 @@ export type GraphTx = {
 // Co-spend suggestions (doxx/cospend.py, PLAN §3, T-504): an unrecorded address spent alongside a recorded
 // one, perhaps that owner's. Only suggestions: none is applied until the user accepts it.
 export type CoSpendCandidate = { entity_id: number; tax_account_ids: number[] }; // accounts: the user's only
-export type CoSpendSuggestion = { script: string; address: string | null };
+// A rejected owner is left out of a suggestion's choices, with the id that undoes it (ADR 0047);
+// `all_rejected`: every candidate is, so the suggestion is shown only for its undo.
+export type CoSpendRejected = { entity_id: number; rejection_id: number };
+export type CoSpendSuggestion = {
+  script: string;
+  address: string | null;
+  rejected: CoSpendRejected[];
+  all_rejected: boolean;
+};
 export type CoSpend = {
-  withheld: "mixing_flag" | "unconfirmed" | "queued_for_review" | "looks_like_coinjoin" | null; // why none are suggested
+  // why none are suggested; too_many: past the reply's limit (T-205)
+  withheld: "mixing_flag" | "unconfirmed" | "queued_for_review" | "looks_like_coinjoin" | "too_many" | null;
   candidates: CoSpendCandidate[]; // the recorded inputs' owners: whose each suggestion may be
   suggestions: CoSpendSuggestion[];
 };
@@ -296,6 +305,28 @@ export const acceptCospend = (
     label: string;
   },
 ) => call<{ new: boolean }>(session, "POST", "/api/tags/cospend", body);
+
+// A rejection: "this address is not that owner's", wherever it is co-spent (ADR 0047). The server reads the
+// transaction again and stores it only for an owner it suggests now.
+export const rejectCospend = (
+  session: string,
+  body: { txid: string; blockhash: string | null; script: string; entity_id: number },
+) => call<{ id: number }>(session, "POST", "/api/tags/cospend/reject", body);
+
+export const withdrawRejection = (session: string, id: number) =>
+  call<{ id: number }>(session, "POST", "/api/tags/rejections/withdraw", { id });
+
+export type Rejection = {
+  id: number;
+  kind: "cospend";
+  script: string;
+  entity_id: number;
+  source_txid: string;
+  rejected_at: string;
+};
+// Every holding rejection, a page at a time by id; `next` is the `after` of the next page (T-205).
+export const getRejections = (session: string, after = 0) =>
+  call<{ rejections: Rejection[]; next: number | null }>(session, "POST", "/api/tags/rejections", { after });
 
 export const setMixing = (session: string, txid: string, mixing: boolean) =>
   call<{ mixing: boolean }>(session, "POST", "/api/tags/mixing", { txid, mixing });
