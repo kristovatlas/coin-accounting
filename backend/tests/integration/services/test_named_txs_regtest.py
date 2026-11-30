@@ -10,7 +10,7 @@ from __future__ import annotations
 import functools
 import sqlite3
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -82,9 +82,10 @@ def test_a_sync_caches_a_wallet_spend_whole_and_the_ledger_traces_it_t508(
     script = node.admin("getaddressinfo", [own])["scriptPubKey"]
     ac.add_addresses(conn, [(script, None)], entity_id=1, tax_account_id=wallet, source="manual")
     tr.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
-    buy = ev.add_event(
-        conn, ev.Event("buy", wallet, block_time(node, received_in), RECEIVED, Decimal("10.00")), at=AT
-    )
+    # recorded a minute before its block, as an exchange's withdrawal is: regtest mines both blocks within
+    # a second or so, and an arrival recorded at the spend's block time would block it (ADR 0046 §1, §3)
+    bought_at = block_time(node, received_in) - timedelta(minutes=1)
+    buy = ev.add_event(conn, ev.Event("buy", wallet, bought_at, RECEIVED, Decimal("10.00")), at=AT)
     tr.add_link(conn, buy, tr.Link(received, n, RECEIVED), at=AT)
     leaving = ev.add_event(
         conn,
