@@ -10,12 +10,13 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   H/K from 2025. An exchange that issues no 1099-DA still gets H/K for its sales until a disposal's box
   can be overridden (#360). So no row is in G/J (basis reported) and none carries an override reason
   or a broker review flag.
-- **Blocking** (PLAN §7; T-506, T-509): the engine's blocking conditions (unknown basis, missing lots,
-  a self-transfer until coin tracing is passed in), as `GET /api/ledger` shows them, and the stored
-  events built on a transaction a reorg removed while the review queue holds it (`Reorged`). Not yet
-  passed: unconfirmed transactions, since the mempool pass isn't stored where a report can read it,
-  and the confirmation threshold (T-207), which isn't built. A blocking condition of any year blocks
-  every report (`Blocked`).
+- **Blocking** (PLAN §7; T-207, T-506, T-509): what blocks the ledger's run, as `GET /api/ledger`
+  shows it (`Run.blocking`: the engine's conditions, a wallet transaction's named by its leaving event,
+  then the ledger's own checks of coin-traced wallets' chain data, an unconfirmed transaction
+  included, ADR 0041), and the stored events built on a transaction a reorg removed while the review
+  queue holds it (`Reorged`). Not yet passed: unconfirmed transactions only the mempool holds, which
+  no event or link names in the chain cache (#293). A blocking condition of any year blocks every
+  report (`Blocked`).
 - **Stale choices** (ADR 0044, #323): every report, blocked or not, lists each event whose stored
   choice of lots the engine couldn't apply (`Stale`), with the warning that the user's identification
   wasn't used and the method that was: the account's FIFO standing order, or FIFO otherwise (the
@@ -41,7 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -49,13 +50,13 @@ from typing import Final, Literal
 
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, refused, run_upto, standing_methods
+from coinacct.services.ledger import Ledger, Run, named, refused, run_upto, standing_methods
 from coinacct.storage.accounts import AccountKind
 from coinacct.storage.accounts import Method as StandingOrder
 from coinacct.storage.events import Choice
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
-from coinacct.tax.engine import Acquisition, Disposal, LateIdentification, Pick, Transfer
+from coinacct.tax.engine import Acquisition, Disposal, Event, LateIdentification, Pick, Transfer, WalletTx
 from coinacct.tax.reports import (
     AuditTrail,
     Blocked,
@@ -97,6 +98,7 @@ __all__ = [
     "Term",
     "Total",
     "Transfer",
+    "WalletTx",
     "YearSummary",
     "input_hash",
     "sales",
@@ -190,7 +192,20 @@ def settings(run: Run) -> Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 1
+_HASH_FORMAT: Final = 2  # 2: coin tracing's input (ADR 0041)
+
+
+def _scalar(value: Decimal | bytes | date) -> dict[str, str]:
+    """A Decimal, bytes (a wallet transaction output's script), a moment or a date, tagged by kind."""
+    if isinstance(value, Decimal):
+        return {"decimal": str(value)}
+    if isinstance(value, bytes):
+        return {"hex": value.hex()}
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise TypeError("the input hash takes timezone-aware moments only")
+        return {"at": value.astimezone(UTC).isoformat()}
+    return {"date": value.isoformat()}
 
 
 def _canonical(value: object) -> object:
@@ -199,14 +214,8 @@ def _canonical(value: object) -> object:
     anything else, such as a float, is refused rather than serialized loosely."""
     if value is None or isinstance(value, bool | int | str):
         return value
-    if isinstance(value, Decimal):
-        return {"decimal": str(value)}
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            raise TypeError("the input hash takes timezone-aware moments only")
-        return {"at": value.astimezone(UTC).isoformat()}
-    if isinstance(value, date):
-        return {"date": value.isoformat()}
+    if isinstance(value, Decimal | bytes | date):
+        return _scalar(value)
     if isinstance(value, tuple | list):
         return [_canonical(v) for v in value]
     if is_dataclass(value):
@@ -224,10 +233,11 @@ def input_hash(run: Run) -> str:
     - the tax-affecting settings (`settings`: the time zone and each account's)
     - every stored choice of lots (`Run.chosen`), the ones set aside as stale or by automatic mode too
     - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`)
+    - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
+      inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
+      the chain cache, and the coins received from outside (`Received`)
 
-    Not covered yet: price rows (no report reads a price yet); the change-log records of lot links,
-    wallet tracking start dates and the whole-wallet FIFO setting, and wallet transactions' chain data
-    (ADR 0041 §5), which the ledger doesn't pass to the engine yet; the time-zone database's version
+    Not covered yet: price rows (no report reads a price yet); the time-zone database's version
     (#316); and a disposal's form facts, which come from the account settings above until they can be
     entered. The report's own parameter (its tax year or date), the app version and the rule set are
     shown beside the hash, not in it. The hash holds no secret and no file path: only the ledger's
@@ -241,6 +251,9 @@ def input_hash(run: Run) -> str:
         "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
         "txids": sorted(run.txids.items()),
         "reorged": sorted(run.reorged),
+        "wallets": None
+        if run.wallets is None
+        else [[account, _canonical(w)] for account, w in sorted(run.wallets.items())],
     }
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return hashlib.sha256(text.encode("ascii")).hexdigest()
@@ -250,9 +263,9 @@ def sales(run: Run, tax_year: int) -> dict[str, Sale]:
     """The tax year's disposals' sale facts, by their account (see the module docstring)."""
     kinds = {str(a.id): a for a in run.tax_accounts}
     out: dict[str, Sale] = {}
-    for e in run.inputs:
+    for e in _disposals(run.inputs):
         account = kinds.get(e.account)
-        if not isinstance(e, Disposal) or e.on.year != tax_year or account is None:
+        if e.on.year != tax_year or account is None:
             continue  # an unknown account leaves the disposal without facts: the builder names it
         if account.kind == "self_custody":
             out[e.id] = Sale.default("onchain", tax_year)
@@ -263,6 +276,16 @@ def sales(run: Run, tax_year: int) -> dict[str, Sale]:
         else:
             out[e.id] = Sale.default("onchain", tax_year)  # ADR 0043: sent straight out, I/L
     return out
+
+
+def _disposals(inputs: Sequence[Event]) -> Iterator[Disposal]:
+    """Every disposal in the engine's input, a coin-traced wallet's included: those go in as the
+    leaving events of their wallet transactions (ADR 0041 §2)."""
+    for e in inputs:
+        if isinstance(e, Disposal):
+            yield e
+        elif isinstance(e, WalletTx):
+            yield from (d for d in (e.leaving, *e.also) if isinstance(d, Disposal))
 
 
 def _stale(run: Run) -> tuple[Stale, ...]:
@@ -292,19 +315,25 @@ class Reports:
     def form_8949(self, tax_year: int) -> Report[Form8949]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.form_8949(run.result, sales(run, year), year, blocking=blocking)
+            lambda run, blocking: builders.form_8949(
+                named(run.result), sales(run, year), year, blocking=blocking
+            )
         )
 
     def income(self, tax_year: int) -> Report[IncomeSummary]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.income_summary(run.inputs, run.result, year, blocking=blocking)
+            lambda run, blocking: builders.income_summary(
+                run.inputs, named(run.result), year, blocking=blocking
+            )
         )
 
     def summary(self, tax_year: int) -> Report[YearSummary]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.year_summary(run.inputs, run.result, year, blocking=blocking)
+            lambda run, blocking: builders.year_summary(
+                run.inputs, named(run.result), year, blocking=blocking
+            )
         )
 
     def audit_trail(self, tax_year: int) -> Report[AuditTrail]:
@@ -312,14 +341,15 @@ class Reports:
         return self._report(
             lambda run, blocking: builders.audit_trail(
                 run.inputs,
-                run.result,
+                named(run.result),
                 year,
                 blocking=blocking,
                 stale=[str(i) for i in run.stale],
                 dropped={str(i): _dropped(run.chosen[i]) for i in run.stale},
                 automatic=[str(i) for i in run.automatic],
                 standing=standing_methods(run.tax_accounts),
-                txids={str(i): txid for i, txid in run.txids.items()},
+                # a coin-traced wallet's spend goes in as its transaction, which carries its own txid
+                txids={str(i): txid for i, txid in run.txids.items() if str(i) in {e.id for e in run.inputs}},
             )
         )
 
@@ -328,13 +358,13 @@ class Reports:
             raise ImportRefused("holdings are as of a date")
         return self._report(
             lambda run, blocking: builders.holdings(
-                run.inputs, run.result, run_upto(run, as_of), as_of, blocking=blocking
+                run.inputs, named(run.result), named(run_upto(run, as_of)), as_of, blocking=blocking
             )
         )
 
     def _report[T](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()
-        blocking: list[object] = [Reorged(i) for i in run.reorged]
+        blocking: list[object] = [*run.unchecked, *(Reorged(i) for i in run.reorged)]
         try:
             built = build(run, blocking)
         except engine.EngineError as e:

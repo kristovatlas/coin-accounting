@@ -142,6 +142,12 @@ class Tx:
         return all(i.coinbase or i.spent is not None for i in self.inputs)
 
     @property
+    def whole(self) -> bool:
+        """Every input names the output it spends, and that output is known: a copy the ledger can
+        trace a spend against (`services.ledger`). A coinbase never is, having nothing to spend."""
+        return all(i.prevout is not None and i.spent is not None for i in self.inputs)
+
+    @property
     def fee_sats(self) -> int | None:
         """Inputs minus outputs, once every spent output is known; 0 for a coinbase."""
         if self.coinbase:

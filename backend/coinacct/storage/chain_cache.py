@@ -14,7 +14,8 @@ rules keep a reorg from leaving stale or orphaned data behind (T-207):
   tip, so `invalidate_above` removes it. A caller reads the tip before its RPC calls; a tip that
   moved in between is `StaleTipError` here.
 - **A row is written once.** Writing the same row again is a no-op; a different row under the same
-  key is refused, never silently kept or replaced.
+  key is refused, never silently kept or replaced. The one exception: a cached transaction missing
+  spent outputs may be completed by a copy that adds them and changes nothing else (`put_tx`).
 - **Negative answers are snapshots** ("unspent at this tip"), never facts.
 - **Coverage** is one contiguous height range per subject, with its stop block's hash.
 - **Mempool results never come here;** they are rebuilt on every refresh.
@@ -155,7 +156,13 @@ def _at(conn: sqlite3.Connection, at: Tip, height: int, blockhash: str) -> None:
 def put_tx(conn: sqlite3.Connection, tx: Tx, height: int, at: Tip) -> None:
     """Cache a confirmed transaction, found in its block at `height` (from that block's header, not
     from the transaction's confirmations, which count from whatever the node's tip was). Its
-    confirmations aren't stored: `get_tx` counts them from the reference tip."""
+    confirmations aren't stored: `get_tx` counts them from the reference tip.
+
+    Caching it again is a no-op, and a different copy is refused (T-207), with one exception: a row
+    missing some inputs' spent outputs (cached as Core sent it) is completed in place by a copy at the
+    same block and height that supplies some of them and is otherwise identical (`_completes`), so
+    the ledger can trace against it (`services.named_txs`). A copy with fewer spent outputs than the
+    row is refused: a row is never downgraded."""
     if tx.blockhash is None or not tx.confirmed:
         raise ValueError("only confirmed transactions are cached")
     data = _encode(tx)
@@ -165,13 +172,35 @@ def put_tx(conn: sqlite3.Connection, tx: Tx, height: int, at: Tip) -> None:
             "SELECT height, data FROM tx_cache WHERE txid = ? AND blockhash = ?", (tx.txid, tx.blockhash)
         ).fetchone()
         if known is not None:
-            if tuple(known) != (height, data):
+            if tuple(known) == (height, data):
+                return
+            if int(known[0]) != height or not _completes(tx.txid, tx.blockhash, str(known[1]), data):
                 raise DbError("a cached transaction can't change (T-207)")
+            conn.execute(
+                "UPDATE tx_cache SET data = ? WHERE txid = ? AND blockhash = ?", (data, tx.txid, tx.blockhash)
+            )
             return
         conn.execute(
             "INSERT INTO tx_cache (txid, blockhash, height, data) VALUES (?, ?, ?, ?)",
             (tx.txid, tx.blockhash, height, data),
         )
+
+
+def _completes(txid: str, blockhash: str, stored: str, new: str) -> bool:
+    """Whether the encoded copy `new`, which differs from the stored one, completes it: the same block
+    time, outputs and inputs (each spending the same output, with the same sequence), and every spent
+    output the stored copy has unchanged. The difference is then spent outputs it lacks (the encoding
+    is canonical, so equal copies are equal rows). A damaged stored row is never completed."""
+    try:
+        old, now = (_decode(txid, blockhash, 1, d) for d in (stored, new))
+    except DbError:
+        return False
+    if (old.block_time, old.outputs) != (now.block_time, now.outputs) or len(old.inputs) != len(now.inputs):
+        return False
+    return all(
+        (a.prevout, a.sequence) == (b.prevout, b.sequence) and a.spent in (None, b.spent)
+        for a, b in zip(old.inputs, now.inputs, strict=True)
+    )
 
 
 def get_tx(conn: sqlite3.Connection, txid: str, blockhash: str) -> Tx | None:
@@ -186,6 +215,15 @@ def get_tx(conn: sqlite3.Connection, txid: str, blockhash: str) -> Tx | None:
     if tip is None or height > tip.height:
         raise DbError("a cached transaction lies above the tip (T-207)")
     return _decode(txid, blockhash, tip.height - height + 1, str(row[1]))
+
+
+def cached_txs(conn: sqlite3.Connection, txid: str) -> list[Tx]:
+    """Every cached copy of transaction `txid`, by height (two only for BIP30's duplicate coinbases),
+    each with its confirmations counted from the reference tip; `[]` if none is cached."""
+    rows = conn.execute(
+        "SELECT blockhash FROM tx_cache WHERE txid = ? ORDER BY height, blockhash", (txid,)
+    ).fetchall()
+    return [tx for (blockhash,) in rows if (tx := get_tx(conn, txid, str(blockhash))) is not None]
 
 
 def put_spender(conn: sqlite3.Connection, outpoint: Outpoint, spent_by: SpentBy, at: Tip) -> None:
@@ -469,6 +507,11 @@ def _decode_out(o: object) -> TxOut:
 def pending_review(conn: sqlite3.Connection) -> frozenset[str]:
     """The txids a reorg removed whose events haven't been flagged for review yet (T-207, T-506)."""
     return frozenset(str(t) for (t,) in conn.execute("SELECT txid FROM review_queue"))
+
+
+def queued_for_review(conn: sqlite3.Connection, txid: str) -> bool:
+    """Whether a reorg removed this transaction and it still waits for review (T-207, T-506)."""
+    return conn.execute("SELECT 1 FROM review_queue WHERE txid = ?", (txid,)).fetchone() is not None
 
 
 def clear_review(conn: sqlite3.Connection, txids: Iterable[str]) -> None:

@@ -16,6 +16,9 @@ T-207, T-210, T-212).
   activity (T-205); `mempool_refused` names the subjects without a pass. The pass is display-only:
   a refused or failed pass never holds up confirmed progress. Only a tip that moved during it leaves
   the catch-up unfinished.
+- Last, the transactions the stored events and lot links name are cached, up to a bound per sync
+  (`services.named_txs`, #372), so the ledger can trace wallet spends and check links. Like the
+  mempool pass it never holds up confirmed progress: what it can't cache now waits for the next sync.
 
 The job runs on the one job worker (§3): Core runs one `scanblocks` at a time, so subjects are
 scanned one after another. A stale range is retried a few times (§8.2) before the subject waits for
@@ -46,6 +49,8 @@ from coinacct.chain.scans import (
     StaleScanError,
 )
 from coinacct.chain.txs import ChainRpc, NodeError
+from coinacct.services import named_txs
+from coinacct.services.named_txs import NamedTxs
 from coinacct.storage.chain_cache import (
     StaleTipError,
     complete_scan_target,
@@ -79,6 +84,9 @@ class SyncResult:
     # couldn't cover (over the limit, or the node refused or garbled the pass).
     pending: tuple[PendingActivity, ...] | None = None
     mempool_refused: tuple[str, ...] = ()
+    # The caching of the transactions events and links name (`services.named_txs`); None if it didn't
+    # run (cancelled, or no tip yet).
+    named: NamedTxs | None = None
 
 
 def at_startup(rpc: ChainRpc, conn: Connection) -> str | None:
@@ -125,7 +133,8 @@ def sync(
     """The tip-change job (§8.4). `subjects` are the scripts and descriptors whose history is kept.
     `cancelled` is checked before each subject's retries, right before each range's `scanblocks`
     (`chain.scans`) and before the mempool pass: a cancelled sync stops there, unfinished, and
-    starts no range after the cancel (§3 step 2, T-212)."""
+    starts no range after the cancel (§3 step 2, T-212). Last, unless cancelled, the transactions the
+    stored events and links name are cached (`services.named_txs`), checking `cancelled` before each."""
     scans.recover(rpc, conn)
     change = reorg.catch_up(rpc, conn)
     target = change.new if change is not None else reference_tip(conn)
@@ -155,6 +164,7 @@ def sync(
             complete_scan_target(conn, change.new)
         except StaleTipError:
             complete = False  # another catch-up moved the target meanwhile: the next sync goes on
+    named = None if cancelled() or target is None else named_txs.cache_named(rpc, conn, cancelled)
     return SyncResult(
         change,
         target,
@@ -164,6 +174,7 @@ def sync(
         pending_review(conn),
         pending,
         tuple(refused),
+        named,
     )
 
 
