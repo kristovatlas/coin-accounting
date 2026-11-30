@@ -24,7 +24,7 @@ from coinacct.storage import chain_cache, tracing
 from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
-from coinacct.storage.settings import set_time_zone
+from coinacct.storage.settings import set_confirmations, set_time_zone
 from coinacct.tax.reports import NOT_RECORDED, POSITIONS
 from coinacct.tax.rules import RULESET
 
@@ -625,6 +625,7 @@ def _settings(w: World, time_zone: str = "UTC") -> dict[str, Any]:
 
     return {
         "time_zone": time_zone,
+        "confirmations": 6,
         "accounts": [
             account(w.wallet, "self_custody", False),
             account(w.exchange, "custodial", True),
@@ -672,10 +673,15 @@ def test_a_blocked_report_carries_the_envelope_t507(world: World) -> None:
 
 
 def test_the_input_hash_follows_the_input_t503(world: World) -> None:
-    """The hash changes with an event, the time zone and an account's setting, and comes back when
-    the input does."""
+    """The hash changes with an event, the time zone, the confirmation threshold and an account's
+    setting, and comes back when the input does."""
     _sales(world)
     first = _hash(world.get(ROUTES[2]).json())
+    set_confirmations(world.db, 1)
+    out = world.get(ROUTES[2]).json()
+    assert (out["settings"]["confirmations"], _hash(out) != first) == (1, True)
+    set_confirmations(world.db, 6)
+    assert _hash(world.get(ROUTES[2]).json()) == first
     set_time_zone(world.db, "Pacific/Auckland")
     zoned = _hash(world.get(ROUTES[2]).json())
     set_time_zone(world.db, "UTC")

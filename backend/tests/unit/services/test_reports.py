@@ -19,7 +19,7 @@ import pytest
 from coinacct.domain.version import APP_VERSION
 from coinacct.services import reports as service
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, run_upto
+from coinacct.services.ledger import Ledger, Run, Unchecked, run_upto
 from coinacct.services.reports import Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
@@ -224,7 +224,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "f33ff235c064fc24d2e9c08dd5fdf3aed5dbeff34cdad7c9bd136e2fbc48ea82"
+PINNED = "0c5580f0373c1366060ad1c6d478e6a4873d0c3c6adef955a23c13070c98da7d"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -265,6 +265,7 @@ def test_the_input_hash_is_stable_across_runs_t503() -> None:
         pytest.param({"inputs": [_inputs()[i] for i in (0, 2, 1)]}, id="order"),
         # the tax-affecting settings, and so the standing methods
         pytest.param({"time_zone": "UTC"}, id="time-zone"),
+        pytest.param({"confirmations": 1}, id="confirmations"),
         pytest.param(
             {"tax_accounts": (dataclasses.replace(WALLET, standing_method=None), EXCHANGE)},
             id="order-of-lots",
@@ -286,6 +287,9 @@ def test_the_input_hash_is_stable_across_runs_t503() -> None:
         pytest.param({"txids": {1: "ac" * 32}}, id="txid"),
         pytest.param({"txids": {1: "ab" * 32, 2: "cd" * 32}}, id="txid-added"),
         pytest.param({"reorged": (1,)}, id="reorged"),
+        # what the ledger's own chain checks block: the same engine input, blocked or not (T-207)
+        pytest.param({"unchecked": (Unchecked(2, "unconfirmed"),)}, id="unconfirmed"),
+        pytest.param({"unchecked": (Unchecked(2, "bad_link"),)}, id="bad-link"),
         # coin tracing's input (ADR 0041): a wallet transaction's chain data, and tracking starts
         pytest.param({"inputs": [*_inputs(), _wallet_tx()]}, id="wallet-tx"),
         pytest.param({"wallets": {"1": engine.Wallet(NOON)}}, id="tracking-start"),
@@ -361,6 +365,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
     assert run.time_zone == "Europe/Amsterdam"
     expected = service.Settings(
         "Europe/Amsterdam",
+        6,
         (
             service.AccountSettings(wallet, "self_custody", "fifo", False, False),
             service.AccountSettings(exchange, "custodial", None, True, True),
