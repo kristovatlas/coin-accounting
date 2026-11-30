@@ -725,7 +725,7 @@ def test_a_history_row_of_the_wrong_shape_is_refused_as_damage_t408() -> None:
     good = (1, AT, "lot_link", "1:" + TXID + ":0", None, "{}", "user")
     assert len(tr.history(Rows(good))) == 1  # type: ignore[arg-type]
     for i, bad in ((0, "1"), (1, None), (3, 7), (4, b"{}"), (5, None), (6, 3)):
-        row = list(good)
+        row: list[Any] = list(good)
         row[i] = bad
         with pytest.raises(tr.TracingError, match="damaged"):
             tr.history(Rows(tuple(row)))  # type: ignore[arg-type]
