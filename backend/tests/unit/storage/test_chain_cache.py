@@ -12,11 +12,13 @@ from pathlib import Path
 import pytest
 
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
+from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage.chain_cache import Activity, Coverage, SpentBy, StaleTipError
 from coinacct.storage.chain_state import Tip, last_tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import DbError, open_db
+from coinacct.storage.migrations import STEPS
 
 
 def h(n: int) -> str:
@@ -388,6 +390,7 @@ def test_a_reorg_removes_everything_above_the_fork_at_any_depth_t207(conn: sqlit
     cc.put_unspent(conn, Outpoint(h(45), 0), TIP)
     cc.set_scan_target(conn, block(101))  # a catch-up was under way: the walk started from here
 
+    owned(conn)
     fork = block(55)  # 46 blocks deep
     gone = cc.invalidate_above(conn, fork)
 
@@ -395,6 +398,10 @@ def test_a_reorg_removes_everything_above_the_fork_at_any_depth_t207(conn: sqlit
     assert gone.txids == {h(60), h(53), h(21), h(52), h(41), h(43)}
     assert gone.unspent == {Outpoint(h(45), 0)}
     assert gone.subjects == {"spans", "at-fork", "after-fork"}
+    # the activity rows of the user's script name the transactions, and a spent coin's funding one
+    # (m0019); a cached-only transaction (the graph's) and the spender rows' don't
+    assert cc.pending_review(conn) == gone.txids
+    assert cc.wallet_review(conn) == {h(53), h(21), h(52)}
     assert cc.get_tx(conn, h(50), block(55).blockhash) is not None
     assert cc.get_tx(conn, h(60), block(60).blockhash) is None
     assert cc.activity_for(conn, PAY.script_hex) == [receive(55, txid=h(51))]
@@ -513,3 +520,53 @@ def test_the_last_32_bit_block_time_is_read_back(conn: sqlite3.Connection) -> No
     (tx,) = cc.cached_txs(conn, "ab" * 32)
     assert tx.block_time == 4_294_967_295
     assert datetime.fromtimestamp(tx.block_time, UTC) == datetime(2106, 2, 7, 6, 28, 15, tzinfo=UTC)
+
+
+def test_a_txid_queued_again_by_a_later_reorg_keeps_its_wallet_mark_t506(conn: sqlite3.Connection) -> None:
+    """Once a reorg found a wallet's activity naming it, a later reorg that finds only its cached copy
+    doesn't clear the mark (m0019)."""
+    owned(conn)
+    cc.put_activity(conn, [receive(60, txid=h(53))], TIP)
+    cc.invalidate_above(conn, block(55))
+    set_tip(conn, TIP)
+    cc.put_tx(conn, tx_at(60, txid=h(53)), 60, TIP)
+    cc.invalidate_above(conn, block(55))
+    assert cc.wallet_review(conn) == {h(53)}
+
+
+def test_the_upgrade_from_schema_18_keeps_the_queue_unmarked_t506(tmp_path: Path) -> None:
+    """A txid queued before m0019 can't be told apart any more: it stays queued, unmarked."""
+    d = tmp_path / "old"
+    d.mkdir(mode=0o700)
+    data = open_data_dir(str(d))
+    old = open_db(data, steps=list(STEPS[:18]))
+    try:
+        old.execute("INSERT INTO review_queue (txid) VALUES (?)", (h(53),))
+    finally:
+        old.close()
+    conn = open_db(data)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(STEPS) == 19
+        assert cc.pending_review(conn) == {h(53)} and cc.wallet_review(conn) == frozenset()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE review_queue SET wallet = 2")
+    finally:
+        conn.close()
+
+
+def owned(conn: sqlite3.Connection) -> None:
+    """`PAY`'s script, owned by one of the user's accounts."""
+    wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    ac.add_addresses(conn, [(PAY.script_hex, None)], entity_id=1, tax_account_id=wallet, source="manual")
+
+
+def test_a_reorged_transaction_of_another_entitys_tagged_address_stays_unmarked_t506(
+    conn: sqlite3.Connection,
+) -> None:
+    """The scan covers every stored address, another entity's too, but the run depends only on the
+    user's accounts' scripts (m0019)."""
+    someone = ac.add_entity(conn, "Someone", "exchange")
+    ac.add_addresses(conn, [(PAY.script_hex, None)], entity_id=someone, tax_account_id=None, source="manual")
+    cc.put_activity(conn, [receive(60, txid=h(53))], TIP)
+    cc.invalidate_above(conn, block(55))
+    assert cc.pending_review(conn) == {h(53)} and cc.wallet_review(conn) == frozenset()

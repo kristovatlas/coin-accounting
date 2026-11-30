@@ -957,6 +957,36 @@ def _part(part: Any) -> dict[str, Any]:
     return out
 
 
+def _untraced(item: Any) -> dict[str, Any]:
+    """A coin-tracing block (ADR 0041, ADR 0046): the ledger's own checks', or the engine's."""
+    if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
+        found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
+        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
+            found["other"] = item.other
+        if item.other_txid is not None:  # or a date block the received transaction that pushed it
+            found["other_txid"] = item.other_txid
+        return found
+    if isinstance(item, ledger_service.UncheckedCoin):  # a transaction from outside paying a traced wallet
+        coin: dict[str, object] = {"kind": "untraced", "account": item.account, "txid": item.txid}
+        coin["reason"] = item.reason
+        if item.other is not None:
+            coin["other"] = item.other
+        if item.other_txid is not None:
+            coin["other_txid"] = item.other_txid
+        return coin
+    # the engine's: the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), a
+    # received coin's outpoint, or a wallet's without a tracking start, and the fixed reason only, never
+    # the engine's detail, free text the API doesn't promise (T-403)
+    if item.event.startswith(ledger_service.RECEIVED):
+        return {
+            "kind": "untraced",
+            "outpoint": item.event.removeprefix(ledger_service.RECEIVED),
+            "reason": item.reason,
+        }
+    named = "account" if item.reason == "no_tracking_start" else "event"
+    return {"kind": "untraced", named: int(item.event), "reason": item.reason}
+
+
 def _blocking(item: Any) -> dict[str, Any]:
     if isinstance(item, ledger_service.MissingLots):
         return {
@@ -967,19 +997,12 @@ def _blocking(item: Any) -> dict[str, Any]:
         }
     if isinstance(item, ledger_service.UnknownBasis):
         return {"kind": "unknown_basis", "lot": item.lot}
-    if isinstance(item, ledger_service.Untraced):
-        # the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), or a wallet's
-        # without a tracking start, and the fixed reason only, never the engine's detail, free text the
-        # API doesn't promise (T-403)
-        named = "account" if item.reason == "no_tracking_start" else "event"
-        return {"kind": "untraced", named: int(item.event), "reason": item.reason}
-    if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
-        found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
-        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
-            found["other"] = item.other
-        return found
+    if isinstance(item, ledger_service.Untraced | ledger_service.Unchecked | ledger_service.UncheckedCoin):
+        return _untraced(item)
     if isinstance(item, report_service.Reorged):  # a report's only, from the review queue (T-506)
         return {"kind": "reorged", "event": item.event}
+    if isinstance(item, report_service.ReorgedTx):  # one no stored event names: its txid (T-506)
+        return {"kind": "reorged", "txid": item.txid}
     # the ledger passes no opening allocations, so the engine makes no other kind
     raise TypeError("an unknown kind of blocking item")  # pragma: no cover
 
@@ -1025,7 +1048,7 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
         "late": [_late(late) for late in r.late],
         "blocking": [_blocking(b) for b in run.blocking],
         # the stored event the replay stopped at (a wallet transaction's is its leaving event's, ADR 0040)
-        "replay_stopped": None if run.replay_stopped is None else int(run.replay_stopped),
+        "replay_stopped": _stopped(run.replay_stopped),
     }
 
 
@@ -1119,8 +1142,8 @@ def _report_body(report: Any) -> dict[str, Any]:
             ],
         }
     if isinstance(report, report_service.AuditTrail):
-        # the ledger passes no opening allocations and no received coins yet (#293), so the engine
-        # makes no replaced lots, draws, or late or differing openings: fail closed if it does
+        # the ledger passes no opening allocations yet (#293), so the engine makes no replaced lots or
+        # late or differing openings: fail closed if it does
         if report.opening_late or report.opening_differs:
             raise TypeError("an audit trail the API can't show yet")  # pragma: no cover
         return {
@@ -1134,9 +1157,21 @@ def _report_body(report: Any) -> dict[str, Any]:
     raise TypeError("an unknown kind of report")  # pragma: no cover - the service builds no other
 
 
+def _stopped(stopped: str | None) -> int | dict[str, str] | None:
+    """The event the late-choice replay stopped at: a stored event's id, or a received coin's outpoint
+    (`rx<outpoint>`, which names no stored event; ADR 0041 §4)."""
+    if stopped is None:
+        return None
+    return (
+        {"outpoint": stopped.removeprefix(ledger_service.RECEIVED)}
+        if stopped.startswith(ledger_service.RECEIVED)
+        else int(stopped)
+    )
+
+
 def _movement(m: Any) -> dict[str, Any]:
     """An audit trail's event with its lot movements (PLAN §8, T-503)."""
-    if m.draws or m.replaced:
+    if m.replaced:
         raise TypeError("an audit trail the API can't show yet")  # pragma: no cover - as above
     return {
         "kind": m.kind,
@@ -1145,6 +1180,8 @@ def _movement(m: Any) -> dict[str, Any]:
         "gifts": [_part(g) for g in m.gifts],
         "moves": [_part(p) for p in m.moves],
         "created": [_lot(lot) for lot in m.created],  # a lot made for a withdrawal's unrecorded sats
+        # a received coin's draws from its wallet's pool, onto that coin (ADR 0041 §4)
+        "draws": [{"lot": d.lot, "sats": d.sats, "outpoint": d.outpoint} for d in m.draws],
         "method": m.method,
         "late": None if m.late is None else _late(m.late),
         "stale": m.stale,  # the user's choice went stale and FIFO was taken (ADR 0044)
@@ -1153,7 +1190,10 @@ def _movement(m: Any) -> dict[str, Any]:
         "dropped_at": None if m.dropped_at is None else m.dropped_at.isoformat(),
         "ignored_by_automatic": m.ignored_by_automatic,  # automatic mode didn't use it (ADR 0021 §1)
         "standing_order": m.standing_order,  # FIFO was the account's standing order, not the fallback
-        "txid": m.txid,
+        # a received coin's is its outpoint's: it names no stored event, so the run lists none for it
+        "txid": m.event.outpoint.rsplit(":", 1)[0]
+        if isinstance(m.event, report_service.Received)
+        else m.txid,
     }
 
 
@@ -1170,6 +1210,8 @@ def _event(e: Any) -> dict[str, Any]:
         if e.leaving is None or e.also:  # pragma: no cover - the ledger passes no consolidation yet (#293)
             raise TypeError("a wallet transaction the ledger doesn't pass")
         return _event(e.leaving) | {"txid": e.txid, "leaving_kind": e.leaving.kind}
+    if isinstance(e, report_service.Received):  # a coin, not a stored event: its outpoint names it
+        return {"outpoint": e.outpoint, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}
     out: dict[str, Any] = {
         "event": int(e.id),
         "account": int(e.account),
@@ -1248,7 +1290,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         **_report_body(report),
         "positions": list(report.positions),
         "late": [_late(late) for late in report.late],
-        "replay_stopped": None if report.replay_stopped is None else int(report.replay_stopped),
+        "replay_stopped": _stopped(report.replay_stopped),
         **shown,
     }
 

@@ -254,7 +254,7 @@ def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
             "automatic": [],
         }
         assert envelope["unsupported"] == list(UNSUPPORTED)
-        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 4)
+        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 5)
 
 
 def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World) -> None:
@@ -263,9 +263,15 @@ def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World
     event = world.add("buy", world.wallet, "2024-02-02T12:00:00Z", 1_000, usd="10.00", txid=txid)
     assert "blocked" not in world.get(ROUTES[0]).json()
     world.db.execute("INSERT INTO review_queue (txid) VALUES (?)", (txid,))  # as a reorg leaves it
-    world.db.execute("INSERT INTO review_queue (txid) VALUES (?)", ("cd" * 32,))  # no event's
+    world.db.execute("INSERT INTO review_queue (txid) VALUES (?)", ("ef" * 32,))  # a graph-only one's
+    # no event's, but a wallet's activity named it (m0019)
+    world.db.execute("INSERT INTO review_queue (txid, wallet) VALUES (?, 1)", ("cd" * 32,))
     for route in ROUTES:
-        assert world.get(route).json()["blocked"] == [{"kind": "reorged", "event": event}]
+        assert world.get(route).json()["blocked"] == [
+            {"kind": "reorged", "event": event},
+            # a received coin's or a link's: what was built on it can't be told any more (ADR 0041 §5)
+            {"kind": "reorged", "txid": "cd" * 32},
+        ]
 
 
 def test_a_wallet_spend_below_the_confirmation_threshold_blocks_every_report_t207(world: World) -> None:
@@ -416,6 +422,7 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
         "gifts": [],
         "moves": [],
         "created": [],
+        "draws": [],
         "method": None,
         "late": None,
         "stale": False,
@@ -653,7 +660,7 @@ def test_every_report_carries_the_envelope_t507(world: World) -> None:
         out = world.get(route).json()
         assert "blocked" not in out, route
         assert out["app_version"] == APP_VERSION, route
-        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 4), route
+        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 5), route
         assert out["settings"] == _settings(world, "America/New_York"), route
         assert out["unsupported"] == list(UNSUPPORTED), route
         hashes.add(_hash(out))
@@ -674,7 +681,7 @@ def test_a_blocked_report_carries_the_envelope_t507(world: World) -> None:
             out["settings"],
             out["input_hash_format"],
             out["unsupported"],
-        ) == (APP_VERSION, RULESET, _settings(world), 4, list(UNSUPPORTED)), route
+        ) == (APP_VERSION, RULESET, _settings(world), 5, list(UNSUPPORTED)), route
         assert type(out["input_hash_format"]) is int, route
         _hash(out)
 
@@ -738,3 +745,27 @@ def test_a_stale_audit_trail_entry_names_the_standing_order_its_warning_does_391
         "automatic": False,
         "issues_1099da": False,
     } in out["settings"]["accounts"]
+
+
+def test_the_audit_trail_shows_a_received_coins_pool_draws_adr0041(world: World) -> None:
+    """A coin from outside, before the wallet's tracking start, draws the pool's lot: the trail names it
+    by its outpoint (it is no stored event) and lists its draws (T-503)."""
+    tracing.set_tracking_start(world.db, world.wallet, datetime(2025, 6, 1, tzinfo=UTC), at=NOW)
+    pooled = world.add("buy", world.wallet, "2025-01-02T12:00:00Z", 700, usd="7.00")
+    source = TxIn(Outpoint(f"{998:064x}", 0), 0xFFFFFFFD, TxOut(5_000, STRANGER, KEYHASH))
+    tx = world._tx("2025-02-01T12:00:00+00:00", [source], [TxOut(700, WALLET_SCRIPT, KEYHASH)])
+    row = chain_cache.Activity("receive", WALLET_SCRIPT, tx.txid, 0, 700, tx.blockhash or "", 101)
+    chain_cache.put_activity(world.db, [row], TIP)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert "blocked" not in out, out
+    (coin,) = [m for m in out["movements"] if m["kind"] == "received"]
+    assert "event" not in coin
+    assert (coin["outpoint"], coin["account"], coin["on"], coin["sats"]) == (
+        f"{tx.txid}:0",
+        world.wallet,
+        "2025-02-01",
+        700,
+    )
+    assert coin["draws"] == [{"lot": str(pooled), "sats": 700, "outpoint": f"{tx.txid}:0"}]
+    assert coin["txid"] == tx.txid  # its outpoint's transaction, not "none recorded"
+    assert out["pool"] == []

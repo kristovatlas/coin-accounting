@@ -56,13 +56,31 @@ from typing import Final, Literal, Protocol
 
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, named, refused, run_upto, standing_methods
+from coinacct.services.ledger import (
+    Ledger,
+    Run,
+    Unchecked,
+    UncheckedCoin,
+    named,
+    refused,
+    run_upto,
+    standing_methods,
+)
 from coinacct.storage.accounts import AccountKind
 from coinacct.storage.accounts import Method as StandingOrder
 from coinacct.storage.events import Choice
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
-from coinacct.tax.engine import Acquisition, Disposal, Event, LateIdentification, Pick, Transfer, WalletTx
+from coinacct.tax.engine import (
+    Acquisition,
+    Disposal,
+    Event,
+    LateIdentification,
+    Pick,
+    Received,
+    Transfer,
+    WalletTx,
+)
 from coinacct.tax.reports import (
     POSITIONS,
     AuditTrail,
@@ -97,7 +115,9 @@ __all__ = [
     "IncomeSummary",
     "LateIdentification",
     "Movement",
+    "Received",
     "Reorged",
+    "ReorgedTx",
     "Report",
     "Reports",
     "Row",
@@ -129,6 +149,14 @@ class Reorged:
     """Blocking: a stored event built on a transaction a reorg removed, still in the review queue."""
 
     event: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReorgedTx:
+    """Blocking: a transaction a reorg removed, still in the review queue, that no stored event names (a
+    received coin's, or a link's; T-506, ADR 0041 §5)."""
+
+    txid: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,8 +209,9 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 4  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
-# 4: chain places, recorded times and the chain-order blocks (ADR 0046)
+_HASH_FORMAT: Final = 5  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+# 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
+# and the reorged txids no event names
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,7 +312,8 @@ def input_hash(run: Run) -> str:
     - the tax-affecting settings (`settings`: the time zone, the confirmation threshold and each
       account's)
     - every stored choice of lots (`Run.chosen`), the ones set aside as stale or by automatic mode too
-    - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`)
+    - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`),
+      and the queued txids no event names (`Run.reorged_txids`)
     - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
       inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
       the chain cache, and the coins received from outside (`Received`); each chain event's place
@@ -291,7 +321,8 @@ def input_hash(run: Run) -> str:
       ordering moment (ADR 0046)
     - what the ledger's own chain checks block (`Run.unchecked`: a bad or ambiguous link, an
       unconfirmed or untraceable transaction, a chain-order or date block with the other event it
-      names), so a blocked run and an unblocked one never share a hash
+      names, and a received transaction it can't pass, `UncheckedCoin`), so a blocked run and an
+      unblocked one never share a hash
 
     Not covered yet: price rows (no report reads a price yet); the change-log records of links and
     tracking starts; the time-zone database's version (#316); and a disposal's form facts, which come from
@@ -317,7 +348,28 @@ def _payload(run: Run) -> str:
         "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
         "txids": _canonical(sorted(run.txids.items())),
         "reorged": _canonical(sorted(run.reorged)),
-        "unchecked": _canonical(sorted([u.event, u.reason, u.other] for u in run.unchecked)),
+        "reorged_txids": _canonical(sorted(run.reorged_txids)),
+        # sorted on keys that never compare None with a number (a `TypeError` would escape `_Unhashable`)
+        "unchecked": _canonical(
+            sorted(
+                (
+                    [u.event, u.reason, u.other, u.other_txid]
+                    for u in run.unchecked
+                    if isinstance(u, Unchecked)
+                ),
+                key=lambda x: (x[0], x[1], -1 if x[2] is None else x[2], x[3] or ""),
+            )
+        ),
+        "unchecked_coins": _canonical(
+            sorted(
+                (
+                    [u.account, u.txid, u.reason, u.other, u.other_txid]
+                    for u in run.unchecked
+                    if isinstance(u, UncheckedCoin)
+                ),
+                key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3], x[4] or ""),
+            )
+        ),
         "wallets": None
         if run.wallets is None
         else [[account, _canonical(w)] for account, w in sorted(run.wallets.items())],
@@ -430,7 +482,11 @@ class Reports:
 
     def _report[T: _Ruled](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()
-        blocking: list[object] = [*run.unchecked, *(Reorged(i) for i in run.reorged)]
+        blocking: list[object] = [
+            *run.unchecked,
+            *(Reorged(i) for i in run.reorged),
+            *(ReorgedTx(t) for t in run.reorged_txids),
+        ]
         try:
             built = build(run, blocking)
         except engine.EngineError as e:

@@ -75,28 +75,80 @@ const parts = (p: Part[]) => p.map((x) => `${x.lot}: ${figures(x)}`).join("; ");
 const alternatives = (p: Part[]) => p.map(figures).join("; ");
 
 // A traced spend that can't run in chain order names the other event and the remedy (ADR 0046 §1).
-function untraced(event: number, reason: string, other?: number): string {
+function untraced(event: number, reason: string, other?: number, otherTxid?: string): string {
   if (reason === "chain_order" && other !== undefined)
     return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time, or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
     return `Event ${event}'s transaction would run after event ${other}'s, which is in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
   if (reason === "chain_order") // the engine's own check, which names no other event
     return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time. Correct one of their timestamps, or unlink or correct the other event.`;
+  if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
+  if (reason === "no_transaction")
+    return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again.`;
+  if (reason === "no_txid")
+    return `Event ${event} spends from a coin-traced wallet but names no transaction. Enter its transaction ID.`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
+}
+
+// A chain event pushed onto another date by a received coin's transaction, in a block dated later (ADR 0046 §1).
+const DATE_PUSHED = (what: string, by?: string) =>
+  `${what} would run after ${by !== undefined ? `transaction ${by}, received from outside` : "a transaction received from outside"}, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+
+// A transaction from outside paying a traced wallet that the run can't pass yet (ADR 0041 §4).
+function receivedTx(account: number, txid: string, reason: string, other?: number, otherTxid?: string): string {
+  const tx = `Transaction ${txid}, paying wallet account ${account},`;
+  if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
+  if (reason === "cache_mismatch")
+    return `${tx} is cached in a form that contradicts what the chain sync recorded, which syncing again can't mend. There is no in-app fix for a damaged chain cache yet (issue #467); don't delete your data to clear it.`;
+  if (reason === "unscanned_output")
+    return `${tx} also pays the wallet an output the chain scan hasn't recorded: an address added since, or one whose start height is after this block. Sync again, or set that address's start height before this block.`;
+  if (reason === "unconfirmed")
+    return `${tx} has fewer confirmations than your threshold. Wait for more blocks, then sync again.`;
+  if (reason === "other_method")
+    return `${tx} pays a wallet whose standing method isn't oldest-first or whole-wallet FIFO, which coin tracing doesn't support yet. Change the wallet's standing method to oldest-first (FIFO).`;
+  if (reason === "identical_outputs")
+    return `${tx} pays it two outputs of the same value and script, so which one takes which lots can't be told apart. Record one purchase covering these coins and link it to each of them.`;
+  if (reason === "chain_order" && other !== undefined)
+    return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time. Correct that event's timestamp.`;
+  if (reason === "chain_date" && other !== undefined)
+    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+  if (reason === "chain_date") return DATE_PUSHED(tx, otherTxid);
+  return `${tx} can't be traced: ${reason}.`;
+}
+
+// A received coin the engine blocked (ADR 0041 §4): the ledger's checks normally catch a crossing first.
+function receivedCoin(outpoint: string, reason: string): string {
+  if (reason === "unrecorded_receipt")
+    return `Coin ${outpoint} was received from outside after its wallet's tracking start, and no recorded purchase or transfer is linked to it. Record where it came from and link it, or move the tracking start.`;
+  if (reason === "chain_order")
+    return `Coin ${outpoint} can't run in chain order: an event of its wallet is recorded at or after its block time. Correct that event's timestamp.`;
+  return `Coin ${outpoint} can't be traced: ${reason}.`;
+}
+
+// A received coin's placeholder lot: the wallet's pool fell short of it (ADR 0041 §4).
+function placeholder(lot: string): string | null {
+  const m = /^rx(.+)@@placeholder$/.exec(lot);
+  return m
+    ? `Coin ${m[1]}, received before its wallet's tracking start, holds more than the wallet's unlinked lots cover. Link a purchase to it, or enter one.`
+    : null;
 }
 
 function blocking(b: Blocking): string {
   switch (b.kind) {
     case "missing_lots":
       return `Event ${b.event}: ${btc(b.sats)} BTC (proceeds ${b.proceeds}) has no lots to come from. Enter the purchase or transfer it came from.`;
-    case "unknown_basis":
-      return `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "untraced":
+      if ("txid" in b) return receivedTx(b.account, b.txid, b.reason, b.other, b.other_txid);
+      if ("outpoint" in b) return receivedCoin(b.outpoint, b.reason);
       return "account" in b
         ? `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`
-        : untraced(b.event, b.reason, b.other);
+        : untraced(b.event, b.reason, b.other, b.other_txid);
+    case "unknown_basis":
+      return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "reorged":
-      return `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
+      return "txid" in b
+        ? `Transaction ${b.txid}, which paid or spent coins of your wallets or is linked to a purchase or transfer, was reorganized out of the chain. A review of what was built on it isn't available yet (issue #359).`
+        : `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }
@@ -147,7 +199,9 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
       {adr0040 !== undefined && <p className="report-position-late">{adr0040}</p>}
       {r.replay_stopped !== undefined && r.replay_stopped !== null && (
         <p className="report-warning report-replay-stopped">
-          The late-choice replay stopped at event {r.replay_stopped}: late choices after this event are
+          The late-choice replay stopped at{" "}
+          {typeof r.replay_stopped === "number" ? `event ${r.replay_stopped}` : `received coin ${r.replay_stopped.outpoint}`}: late
+          choices after it are
           judged against your own lots, not the standing method's, so one may go unwarned (ADR 0040).
         </p>
       )}
@@ -395,12 +449,13 @@ function MovementEntry({ m }: { m: Movement }) {
   if (m.allocations.length > 0) lines.push(["Lots sold", m.allocations.map((a) => `${a.lot}: ${figures(a)}${fee(a)}`).join("; ")]);
   if (m.gifts.length > 0) lines.push(["Lots given", parts(m.gifts)]);
   if (m.moves.length > 0) lines.push(["Lots moved", m.moves.map((p) => `${p.lot} → ${p.into ?? ""}: ${figures(p)}${fee(p)}`).join("; ")]);
+  if (m.draws.length > 0) lines.push(["Lots drawn from the pool", m.draws.map((d) => `${d.lot}: ${btc(d.sats)} BTC`).join("; ")]);
   if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
   return (
-    <li className="audit-entry" data-event={m.event}>
+    <li className="audit-entry" data-event={m.event ?? m.outpoint}>
       <p>
         <strong>
-          Event {m.event}, {m.kind}
+          {m.event !== undefined ? `Event ${m.event}` : `Coin ${m.outpoint ?? ""}`}, {m.kind}
           {m.leaving_kind !== undefined && ` (${m.leaving_kind})`}
         </strong>{" "}
         on {m.on}, account #{m.account}, {btc(m.sats)} BTC
@@ -620,7 +675,7 @@ export function Reports({ session }: { session: string }) {
                 ) : (
                   <ol className="audit-trail">
                     {r.movements.map((m, i) => (
-                      <MovementEntry key={`${m.event}:${i}`} m={m} />
+                      <MovementEntry key={`${m.event ?? m.outpoint}:${i}`} m={m} />
                     ))}
                   </ol>
                 )}

@@ -475,8 +475,14 @@ export type Blocking =
   // a wallet with no tracking start names its account; every other untraced block, its event (ADR 0041)
   | { kind: "untraced"; account: number; reason: "no_tracking_start" }
   // a chain-order or date block also names the other event (ADR 0046 §1)
-  | { kind: "untraced"; event: number; reason: string; other?: number }
-  | { kind: "reorged"; event: number };
+  | { kind: "untraced"; event: number; reason: string; other?: number; other_txid?: string }
+  // a transaction from outside paying a traced wallet coins the run can't pass (ADR 0041 §4)
+  | { kind: "untraced"; account: number; txid: string; reason: string; other?: number; other_txid?: string }
+  // a received coin no link covers, after its wallet's tracking start (ADR 0041 §3)
+  | { kind: "untraced"; outpoint: string; reason: string }
+  | { kind: "reorged"; event: number }
+  // a removed transaction no stored event names: a received coin's, or a link's (T-506)
+  | { kind: "reorged"; txid: string };
 /** A lot part as the ledger shows it: an allocation, a gift given or a moved part. */
 export type Part = {
   lot: string;
@@ -494,7 +500,8 @@ export type Part = {
 export type Late = { event: number; identified_at: string; replayed: boolean; standing: Part[] };
 /** A built report's shared fields (ADR 0040: the late warnings and a stopped replay); a blocked run has
  * no figures, so it has neither. */
-export type Built = { late: Late[]; replay_stopped: number | null };
+// the replay stopped at a stored event, or at a coin received from outside (ADR 0041 §4)
+export type Built = { late: Late[]; replay_stopped: number | { outpoint: string } | null };
 export type Blocked = { blocked: Blocking[] };
 export type Term = { rows: number; proceeds: string; basis: string; gain: string };
 export type Form8949 = {
@@ -540,7 +547,8 @@ export type Pick = { lot: string; sats: number };
 export type Movement = {
   kind: string;
   leaving_kind?: string; // a coin-traced wallet's transaction: its leaving event's kind (ADR 0041 §2)
-  event: number;
+  event?: number; // a stored event's id; a coin received from outside has its outpoint instead
+  outpoint?: string;
   account: number;
   on: string;
   sats: number;
@@ -556,6 +564,7 @@ export type Movement = {
   gifts: Part[];
   moves: Part[];
   created: { lot: string; acquired: string; sats: number; basis: string; unknown_basis: boolean }[];
+  draws: { lot: string; sats: number; outpoint: string }[]; // a received coin's pool draws (ADR 0041 §4)
   method: string | null;
   late: Late | null;
   stale: boolean;
