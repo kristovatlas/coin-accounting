@@ -703,6 +703,20 @@ def test_a_list_without_the_transaction_or_a_position_the_cache_refuses_is_refus
     assert cc.position(conn, LINKED, bh(400)) is None
 
 
+def test_a_damaged_stored_position_refuses_its_txid_alone_and_the_step_goes_on_t408(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A position `put_position` couldn't have written (here 0 for a transaction that isn't a coinbase)
+    refuses that txid, with no node call, and the others are still cached and placed."""
+    chain = FakeChain(monkeypatch)
+    cc.put_tx(conn, tx(LINKED), 400, TIP)
+    conn.execute("UPDATE tx_cache SET position = 0 WHERE txid = ?", (LINKED,))  # damaged outside the app
+    assert cache_named(NO_RPC, conn) == NamedTxs(cached=1, refused=1)
+    assert [c for c in chain.calls if c.startswith("block ")] == [f"block {bh(450)}"]  # none for LINKED
+    assert cc.position(conn, SPEND, bh(450)) == 1
+    assert sorted(named_txids(conn)) == [LINKED]  # still unsettled: refused again next sync, at no cost
+
+
 def test_a_malformed_block_list_is_refused_and_the_step_goes_on(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:

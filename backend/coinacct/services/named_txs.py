@@ -55,7 +55,7 @@ import logging
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from coinacct.chain import reorg, txs
 from coinacct.chain.txs import ChainRpc, NodeError
@@ -150,11 +150,23 @@ def _whole(copies: Sequence[Tx]) -> bool:
 
 def _settled(conn: Connection, txid: str) -> bool:
     """Whether the step could add nothing for `txid`: its copies are whole, and each one's position in
-    its block is known (ADR 0046 §5)."""
+    its block is known (ADR 0046 §5). A damaged stored position (T-408) leaves it unsettled, and `_place`
+    refuses that txid alone, with no node call, so one damaged row never stops the step for the others."""
     copies = chain_cache.cached_txs(conn, txid)
-    return _whole(copies) and all(
-        c.blockhash is not None and chain_cache.position(conn, txid, c.blockhash) is not None for c in copies
-    )
+    return _whole(copies) and all(isinstance(_stored(conn, c), int) for c in copies)
+
+
+def _stored(conn: Connection, copy: Tx) -> int | Literal["damaged"] | None:
+    """A cached copy's stored position: None if it isn't known yet, "damaged" if the cache refuses it
+    (T-408). A busy DB isn't damage: it is raised, and the step stops for the next sync."""
+    if copy.blockhash is None:
+        return None
+    try:
+        return chain_cache.position(conn, copy.txid, copy.blockhash, coinbase=copy.coinbase)
+    except DbBusy:
+        raise
+    except DbError:
+        return "damaged"
 
 
 def _sqlite_name(e: SqliteError) -> str:
@@ -178,7 +190,8 @@ def cache_named(
         wanted = named_txids(conn)
         tip = chain_cache.reference_tip(conn) if wanted else None
     except (DbError, events.EventError, tracing.TracingError) as e:
-        # A damaged row's remedy is the ledger's to show (T-408); a busy DB waits for the next sync.
+        # A damaged event or link's remedy is the ledger's to show (T-408); a damaged stored position
+        # stops only its own txid (`_settled`, `_place`); a busy DB waits for the next sync.
         log.warning("couldn't read the transactions events name (%s); none cached", type(e).__name__)
         return NamedTxs(stopped=True)
     except SqliteError as e:
@@ -259,7 +272,11 @@ def _place(  # noqa: PLR0911, PLR0913 - one outcome per way it can end; as `_one
     blocks = budget.blocks
     for copy in chain_cache.cached_txs(conn, txid):
         blockhash = copy.blockhash
-        if blockhash is None or chain_cache.position(conn, txid, blockhash) is not None:
+        stored = _stored(conn, copy)
+        if stored == "damaged":
+            log.warning("a stored position was refused; no position")
+            return "refused", tip
+        if blockhash is None or stored is not None:
             continue
         if blockhash not in blocks:
             if budget.left < BLOCK_CALLS:

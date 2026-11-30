@@ -239,17 +239,22 @@ def put_position(conn: sqlite3.Connection, txid: str, blockhash: str, position: 
         )
 
 
-def position(conn: sqlite3.Connection, txid: str, blockhash: str) -> int | None:
+def position(
+    conn: sqlite3.Connection, txid: str, blockhash: str, *, coinbase: bool | None = None
+) -> int | None:
     """The cached transaction's position in its block, or None if it isn't cached there or the
     position isn't known yet. A stored position `put_position` couldn't have written (0 for anything but
-    a coinbase, or not 0 for one) is refused (T-408); the schema refuses one out of range."""
+    a coinbase, or not 0 for one) is refused (T-408); the schema refuses one out of range. `coinbase`, the
+    copy's own flag when the caller has decoded it already (`cached_txs`), saves decoding it again."""
     row = conn.execute(
         "SELECT data, position FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
     ).fetchone()
     if row is None or row[1] is None:
         return None
     found = int(row[1])  # m0018's CHECK holds it to 0..MAX_POSITION
-    if _decode(txid, blockhash, 1, str(row[0])).coinbase != (found == 0):
+    if coinbase is None:
+        coinbase = _decode(txid, blockhash, 1, str(row[0])).coinbase
+    if coinbase != (found == 0):
         raise DbError("a cached transaction's stored position is damaged (T-408)")
     return found
 
