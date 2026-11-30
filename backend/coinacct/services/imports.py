@@ -325,27 +325,45 @@ def covered_scripts(
 
 
 def scanned_scripts(conn: Connection) -> frozenset[str]:
-    """The scripts the chain sync has scanned through the reference tip (#465, T-210): every script of
-    every scan subject (`subjects`) whose coverage stops at the reference tip, by height and hash, or
-    whose history starts above it (nothing to scan yet). A descriptor's derived scripts count over its
-    current window only, whose subject a grown window renames, so a grown window counts as unscanned
-    until it is scanned. Empty without a reference tip: no sync has caught up yet."""
+    """The scripts the chain sync has scanned through the reference tip (#465, T-210). A scan subject
+    (`subjects`) is scanned once its coverage starts no later than the subject's history and stops at
+    the reference tip, by height and hash, or when its history starts above the tip (nothing to scan
+    yet). A script counts only when every subject holding it is scanned: an address imported with an
+    earlier start than a descriptor deriving it keeps its own subject for that earlier history. A
+    descriptor's derived scripts count over its current window only, whose subject a grown window
+    renames. Empty without a reference tip: no sync has caught up yet."""
     tip = chain_cache.reference_tip(conn)
     if tip is None:
         return frozenset()
     by_subject = {descriptor_subject(d): d for d in accounts.descriptors(conn)}
-    out: set[str] = set()
+    scanned: set[str] = set()
+    unscanned: set[str] = set()
     for scan in subjects(conn):
-        if scan.start_height <= tip.height:
-            covered = chain_cache.coverage(conn, scan.subject)
-            if covered is None or (covered.stop_height, covered.stop_hash) != (tip.height, tip.blockhash):
-                continue
         d = by_subject.get(scan.subject)
         if d is not None:  # its derived scripts, all within its window
-            out.update(script for _, script in accounts.descriptor_scripts(conn, d.id))
+            scripts = {script for _, script in accounts.descriptor_scripts(conn, d.id)}
         else:  # an address bucket: its `raw(script)` members
-            out.update(str(o)[4:-1] for o in scan.scanobjects)
-    return frozenset(out)
+            scripts = {
+                o[4:-1]
+                for o in scan.scanobjects
+                if isinstance(o, str) and o.startswith("raw(") and o.endswith(")")
+            }
+            if len(scripts) != len(scan.scanobjects):
+                return frozenset()  # anything else: count nothing scanned
+        done = scan.start_height > tip.height
+        if not done:
+            covered = chain_cache.coverage(conn, scan.subject)
+            done = (
+                covered is not None
+                and covered.start_height <= scan.start_height
+                and (
+                    covered.stop_height,
+                    covered.stop_hash,
+                )
+                == (tip.height, tip.blockhash)
+            )
+        (scanned if done else unscanned).update(scripts)
+    return frozenset(scanned - unscanned)
 
 
 def subjects(conn: Connection) -> list[Scan]:

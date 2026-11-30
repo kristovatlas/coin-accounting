@@ -90,7 +90,7 @@ run (THREAT_MODEL T-501, T-507, T-508).
     confirmation threshold (ADR 0041 §5), a wallet with a method tracing doesn't support (§3), two identical
     outputs to the wallet, or a crossing (of its own wallet's events only) or date change blocks
     (`UncheckedCoin`), and the wallet is left out. A provably unspendable output is burned, never a coin. A
-    wallet with a script the chain sync hasn't scanned through the reference tip blocks first, so a coin in
+    wallet with a script the chain sync hasn't scanned through the reference tip blocks too, so a coin in
     a range not scanned yet is never silently missing (`_unscanned`, `scan_incomplete`; ADR 0048, #465).
 
   Not yet passed: wallet transactions no stored event names (a consolidation, or an unrecorded

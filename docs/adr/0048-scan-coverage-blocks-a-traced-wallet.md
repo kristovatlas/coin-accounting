@@ -25,7 +25,7 @@ A spend of such a coin already blocks (`uncovered`), so no disposal goes missing
 
 ## Considered Options
 
-1. **Block until scanned:** a coin-traced wallet with any script outside a subject scanned through the reference tip blocks every report.
+1. **Block until scanned:** a coin-traced wallet with any script not scanned through the reference tip blocks every report.
 2. **Warn only:** report, with a warning that the scan is incomplete.
 3. **No check:** rely on the user to wait for the sync.
 
@@ -33,7 +33,7 @@ A spend of such a coin already blocks (`uncovered`), so no disposal goes missing
 
 Chosen option: 1, "block until scanned" (the owner's decision on #465). It fails closed, as the other chain checks do (ADR 0041 §5).
 
-- **The rule:** a self-custody wallet that coin tracing traces (it has a tracking start, or a standing method tracing doesn't support, as for the mempool check, ADR 0041 §5) blocks as `scan_incomplete` while any of its scripts is outside every subject whose coverage stops at the reference tip, by height and hash. The wallet is left out of tracing in that run, like the other wallet-level blocks.
+- **The rule:** a self-custody wallet that coin tracing traces (it has a tracking start, or a standing method tracing doesn't support, as for the mempool check, ADR 0041 §5) blocks as `scan_incomplete` while any of its scripts isn't scanned: a script is scanned only when every subject holding it has coverage that starts no later than the subject's history and stops at the reference tip, by height and hash. (An address imported with an earlier start than a descriptor deriving it keeps its own subject for that earlier history, so covering the descriptor's subject alone isn't enough.) The wallet is left out of tracing in that run, like the other wallet-level blocks.
 - **What counts as scanned:**
   - A subject whose history starts above the reference tip has nothing to scan yet, so it counts as scanned.
   - A descriptor's scripts count over its current window only. A wider window is a new subject, so it counts as unscanned until it has been scanned.
@@ -45,8 +45,10 @@ Chosen option: 1, "block until scanned" (the owner's decision on #465). It fails
 ### Consequences
 
 - **Good:** holdings, pool draws and unrecorded receipts are never computed from a partial scan.
-- **Bad:** every report blocks until the first sync finishes, and again for a while after each new address or wider window. That includes offline, until a sync runs.
-- **Neutral:** the blocking check runs before the wallet's other checks, which would be premature on partial data. Their blocks appear once the scan finishes.
+- **Bad:**
+  - Every report blocks until the first sync finishes, and again for a while after each new address or wider window. That includes offline, until a sync runs.
+  - Every report also blocks briefly after each new block: during a catch-up the reference tip is the scan target, so each subject counts as unscanned until the catch-up covers it. Usually seconds; longer when a subject waits (the scan budget, a busy scan queue, ADR 0035).
+- **Neutral:** the wallet's other blocks (a spend's, the mempool check's) may show alongside `scan_incomplete` while the scan is incomplete, computed from partial data. They are blocks, not figures, so nothing is reported from the partial scan; the remedy is the same.
 
 ## References
 
