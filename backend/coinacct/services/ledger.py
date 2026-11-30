@@ -1603,6 +1603,9 @@ class Run:
     reorged_txids: tuple[str, ...] = ()
     # every block time override that holds, applied or stale, as stored (ADR 0046 §6; T-503: in the hash)
     overrides: tuple[block_times.BlockTime, ...] = ()
+    # coin tracing's change log, as stored: tracking starts, links and the whole-wallet FIFO setting, with
+    # their edits, removals and times (ADR 0041 §5; T-503: in the hash)
+    tracing_log: tuple[tracing.Logged, ...] = ()
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1674,6 +1677,10 @@ class Ledger:
                 except settings.SettingsError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
                 traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone, mempool)
+                try:
+                    logged = tracing.history(reader)
+                except tracing.TracingError as e:  # its fixed message names the remedy (T-408)
+                    raise ImportRefused(str(e)) from None
                 reader.execute("COMMIT")
             finally:
                 reader.close()
@@ -1715,6 +1722,7 @@ class Ledger:
                 confirmations,
                 unnamed,
                 traced.overrides,
+                logged,
             )
 
 

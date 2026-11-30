@@ -675,3 +675,57 @@ def test_the_schemas_refusals_keep_their_own_message(
     with pytest.raises(tr.TracingError, match="refused the tracking record"):
         with tr.writing(conn):
             tr.set_tracking_start(conn, wallet, START, at=AT)
+
+
+def test_the_history_lists_every_tracking_and_link_row_in_the_order_written_t408(
+    conn: sqlite3.Connection, accounts: tuple[int, int]
+) -> None:
+    """ADR 0041 §5: what a report's input hash covers (T-503), as stored. Other kinds of change-log
+    row (the event's own) aren't in it."""
+    wallet, _ = accounts
+    tr.set_tracking_start(conn, wallet, START, at=AT)
+    bought = ev.add_event(conn, buy(wallet), at=AT)
+    tr.add_link(conn, bought, tr.Link(TXID, 0, 500), at=AT)
+    tr.remove_link(conn, bought, TXID, 0, at=LATER)
+    tr.add_link(conn, bought, tr.Link(TXID, 1, 300), at=AT)  # logged after, with an earlier time
+    history = tr.history(conn)
+    assert [(r.kind, r.at, r.origin) for r in history] == [
+        ("tracking_start", AT, "user"),
+        ("lot_link", AT, "user"),
+        ("lot_link", LATER, "user"),
+        ("lot_link", AT, "user"),
+    ]
+    assert [r.id for r in history] == sorted(r.id for r in history)
+    added, removed = history[1:3]
+    assert (added.subject, added.before, removed.before, removed.after) == (
+        removed.subject,
+        None,
+        added.after,
+        "null",
+    )
+    assert json.loads(added.after)["sats"] == 500
+
+
+def test_a_history_row_of_the_wrong_shape_is_refused_as_damage_t408() -> None:
+    """The schema keeps these types (STRICT); a row that somehow lacks them is refused, never hashed."""
+
+    class Rows:
+        def __init__(self, row: tuple[Any, ...]) -> None:
+            self.row = row
+
+        def execute(self, sql: str, params: Any = ()) -> Any:
+            row = self.row
+
+            class Cursor:
+                def fetchall(self) -> list[tuple[Any, ...]]:
+                    return [row]
+
+            return Cursor()
+
+    good = (1, AT, "lot_link", "1:" + TXID + ":0", None, "{}", "user")
+    assert len(tr.history(Rows(good))) == 1  # type: ignore[arg-type]
+    for i, bad in ((0, "1"), (1, None), (3, 7), (4, b"{}"), (5, None), (6, 3)):
+        row = list(good)
+        row[i] = bad
+        with pytest.raises(tr.TracingError, match="damaged"):
+            tr.history(Rows(tuple(row)))  # type: ignore[arg-type]
