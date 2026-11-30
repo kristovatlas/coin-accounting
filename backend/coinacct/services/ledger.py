@@ -327,9 +327,11 @@ class UncheckedCoin:
 @dataclass(frozen=True, slots=True)
 class UncheckedWallet:
     """Blocking: traced wallet `account`'s unconfirmed transactions aren't known (ADR 0041 §5, T-207,
-    T-205): the last mempool pass couldn't cover one of its scripts (a busy script over the limit, or a
-    pass the node refused or garbled), so a spend or receipt below the threshold could be missed. The
-    next sync's pass mends it. The account isn't traced in this run."""
+    T-205): no mempool pass holds yet, or the last one didn't cover one of its scripts (a busy script
+    over the limit, a pass the node refused or garbled, or a script added since), so a spend or receipt
+    below the threshold could be missed. A later sync's pass clears it, once every script is covered and
+    under the limit; a busy script's stays until its transactions confirm. The account isn't traced in
+    this run."""
 
     account: int
     reason: Literal["mempool_unchecked"] = "mempool_unchecked"
@@ -675,18 +677,17 @@ def _unnamed(
 def _unconfirmed(chain: Chain, started: frozenset[int], blocks: _Blocks) -> None:
     """Every transaction the last mempool pass saw paying or spending a traced wallet's script blocks
     that wallet (ADR 0041 §5: below the threshold, as every mempool transaction is; T-207), and so does
-    a traced wallet whose scripts the pass couldn't cover (`UncheckedWallet`). Traced: a self-custody
-    account with a tracking start, or whose method tracing doesn't support (it blocks anyway). No pass
-    known yet (offline, or before the first sync finishes one) blocks nothing: the cache alone is all
-    the run can know then, as before the mempool pass existed."""
+    a traced wallet with a script the pass didn't cover (`UncheckedWallet`): one it refused, one added
+    since, or every script while no pass holds (`mempool.UNKNOWN`: online since start-up with no pass
+    finished, the last sync failed, or the snapshot's tip isn't the pass's). Traced: a self-custody
+    account with a tracking start, or whose method tracing doesn't support (it blocks anyway). Offline
+    (no chain jobs, so no view at all) blocks nothing: the cache alone is all the run can know then."""
     view = chain.mempool
     if view is None:
         return
     traced = (started | chain.other_method) & chain.self_custody
-    if view.refused is None:  # the pass's gaps couldn't be mapped to scripts: none is covered
-        uncovered = set(traced)
-    else:
-        uncovered = {a for s in view.refused if (a := chain.owners.get(s)) in traced}
+    covered = view.covered
+    uncovered = {a for s, a in chain.owners.items() if a in traced and (covered is None or s not in covered)}
     for account in sorted(uncovered):
         blocks.add(UncheckedWallet(account), account)
     found: dict[tuple[int, str], bool] = {}
@@ -1375,6 +1376,9 @@ class Ledger:
     def run(self) -> Run:
         """The engine's input, from one snapshot of the user DB, its run, and the events whose stored
         choice wasn't used. A damaged stored row or setting is refused with its remedy (T-408)."""
+        # before the snapshot: a pass older than it only over-blocks, while a newer one could have
+        # dropped a transaction the snapshot doesn't hold yet (T-207)
+        mempool = self._mempool()
         with db_errors():
             reader = self._open_reader()
             try:
@@ -1394,7 +1398,7 @@ class Ledger:
                     confirmations = settings.confirmations(reader)
                 except settings.SettingsError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
-                traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone, self._mempool())
+                traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone, mempool)
                 reader.execute("COMMIT")
             finally:
                 reader.close()
@@ -1462,6 +1466,10 @@ def _read_wallets(  # noqa: PLR0913, PLR0917 - the snapshot, what it holds, the 
     the confirmation threshold read there too (T-207). A damaged record or cached row is refused with
     its remedy (T-408)."""
     self_custody = frozenset(a.id for a in tax_accounts if a.kind == "self_custody")
+    tip = chain_cache.reference_tip(reader)
+    if mempool is not None and (tip is None or mempool.tip != tip.blockhash):
+        # a pass at another tip than the snapshot's covers nothing it holds; what it saw still blocks
+        mempool = MempoolView(mempool.pending, None, mempool.tip)
     other_method = frozenset(
         a.id for a in tax_accounts if a.id in self_custody and a.standing_method == "specific"
     )

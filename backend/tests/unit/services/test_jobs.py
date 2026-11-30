@@ -15,11 +15,11 @@ import pytest
 
 from coinacct import launcher
 from coinacct.chain import node_checks
-from coinacct.chain.mempool import MempoolView, PendingActivity
+from coinacct.chain.mempool import UNKNOWN, MempoolView, PendingActivity
 from coinacct.chain.scans import Scan
 from coinacct.domain.secret import Secret
 from coinacct.rpc import RpcTransportError
-from coinacct.services import chain_sync, jobs
+from coinacct.services import chain_sync, imports, jobs
 from coinacct.services.discovery import Grown
 from coinacct.services.jobs import JobWorker, LastMempool, State, TipPoller
 from coinacct.services.lifecycle import DEADLINE_SECONDS
@@ -608,11 +608,12 @@ def test_a_sync_that_left_named_transactions_uncached_is_queued_again_t205(
     w.stop()
 
 
-def test_a_finished_mempool_pass_is_kept_for_the_ledger_adr0041(
+def test_the_mempool_pass_is_kept_for_the_ledger_and_fails_closed_adr0041(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """In memory only (PLAN §1); a pass the tip moved under (None) keeps the one before, and one whose
-    gaps can't be mapped covers no script (ADR 0041 §5, T-205)."""
+    """In memory only (PLAN §1): unknown from the poller's start until a pass finishes, with the
+    scripts it covered and its tip; unknown again after a pass the tip moved under (None), and covering
+    nothing when its subjects can't be mapped (ADR 0041 §5, T-207, T-205)."""
     pending = (PendingActivity("receive", "0014" + "aa" * 20, "11" * 32, 0, 5),)
     results = iter(
         [
@@ -623,11 +624,133 @@ def test_a_finished_mempool_pass_is_kept_for_the_ledger_adr0041(
     )
     monkeypatch.setattr(chain_sync, "sync", lambda *a: next(results))
     last = LastMempool()
+    assert last.get() is None  # offline: no view at all
     poller = TipPoller(Node(500), conn, JobWorker(), lambda: [], interval=3600, mempool=last)
-    assert last.get() is None
+    assert last.get() == UNKNOWN
     poller._sync(threading.Event())
-    assert last.get() == MempoolView(pending, frozenset())
+    assert last.get() == MempoolView(pending, frozenset(), bh(500))
     poller._sync(threading.Event())
-    assert last.get() == MempoolView(pending, frozenset())
+    assert last.get() == UNKNOWN
     poller._sync(threading.Event())
-    assert last.get() == MempoolView((), None)  # the subject isn't among the scans the sync ran
+    assert last.get() == MempoolView((), None, bh(502))  # the subject isn't among the scans the sync ran
+
+
+def test_a_failed_sync_or_mapping_leaves_no_pass_holding_t207(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    last = LastMempool()
+    poller = TipPoller(Node(500), conn, JobWorker(), lambda: [], interval=3600, mempool=last)
+    last.set(MempoolView((), frozenset(), bh(500)))
+
+    def broken(*a: object) -> chain_sync.SyncResult:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(chain_sync, "sync", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        poller._sync(threading.Event())
+    assert last.get() == UNKNOWN
+    monkeypatch.setattr(
+        chain_sync, "sync", lambda *a: chain_sync.SyncResult(None, Tip(bh(501), 501), True, pending=())
+    )
+    monkeypatch.setattr(imports, "covered_scripts", broken)
+    poller._sync(threading.Event())
+    assert last.get() == MempoolView((), None, bh(501))
+    assert "mapping the mempool pass's refused subjects failed: OperationalError" in caplog.text
+
+
+def test_coverage_is_read_before_the_windows_grow_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A grown window's scripts weren't in the pass, so they mustn't count covered (ADR 0041 §5)."""
+    order: list[str] = []
+    monkeypatch.setattr(
+        chain_sync, "sync", lambda *a: chain_sync.SyncResult(None, Tip(bh(500), 500), True, pending=())
+    )
+
+    def covered(*a: object) -> frozenset[str]:
+        order.append("covered")
+        return frozenset()
+
+    def discover(*a: object) -> Grown:
+        order.append("grown")
+        return Grown()
+
+    monkeypatch.setattr(imports, "covered_scripts", covered)
+    poller = TipPoller(
+        Node(500), conn, JobWorker(), lambda: [], interval=3600, discover=discover, mempool=LastMempool()
+    )
+    poller._sync(threading.Event())
+    assert order == ["covered", "grown"]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def test_a_pass_older_than_its_bound_covers_nothing_t207() -> None:
+    """Only a node that stopped answering lets a pass age this far; what it saw still blocks."""
+    clock = Clock()
+    last = LastMempool(max_age=150, now=clock)
+    assert (last.get(), last.age()) == (None, None)
+    pending = (PendingActivity("receive", "0014" + "aa" * 20, "11" * 32, 0, 5),)
+    last.set(MempoolView(pending, frozenset({"0014" + "aa" * 20}), bh(500)))
+    clock.t += 150
+    assert last.get() == MempoolView(pending, frozenset({"0014" + "aa" * 20}), bh(500))
+    assert last.age() == 150
+    clock.t += 1
+    assert last.get() == MempoolView(pending, None, bh(500))
+
+
+def test_an_unchanged_tip_refreshes_the_mempool_pass_once_a_poll_old_t207(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transactions arrive between blocks (ADR 0041 §5): each poll on an unchanged tip queues a
+    mempool pass alone once the last is a poll old, one at a time, at the cache's tip."""
+    node = Node(500, {10: 1})
+    w = JobWorker()
+    clock = Clock()
+    last = LastMempool(now=clock)
+    poller = TipPoller(node, conn, w, lambda: [SUBJECT], interval=30, mempool=last)
+    w.start()
+    first = poller.poll()
+    assert first is not None
+    wait_for(lambda: w.job(first).state is State.DONE)  # type: ignore[union-attr]
+    view = last.get()
+    assert view is not None and (view.pending, view.tip) == ((), bh(500))
+    assert poller.poll() is None  # a fresh pass: nothing to do
+    pending = (PendingActivity("receive", "0014" + "aa" * 20, "11" * 32, 0, 5),)
+    monkeypatch.setattr(chain_sync, "mempool_refresh", lambda *a: (pending, (), Tip(bh(500), 500)))
+    clock.t += 30
+    refresh = poller.poll()
+    assert refresh is not None and w.job(refresh).name == "mempool"  # type: ignore[union-attr]
+    wait_for(lambda: w.job(refresh).state is State.DONE)  # type: ignore[union-attr]
+    view = last.get()
+    assert view is not None and (view.pending, view.tip) == (pending, bh(500))
+    assert view.covered is None  # `SUBJECT` holds an `addr()`: its scripts can't be told, none counts
+    w.stop()
+
+
+@pytest.mark.parametrize("outcome", ["moved", "no tip", "raises"])
+def test_a_refresh_that_cant_finish_leaves_no_pass_holding_t207(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    last = LastMempool()
+    poller = TipPoller(Node(500), conn, JobWorker(), lambda: [], interval=30, mempool=last)
+    last.set(MempoolView((), frozenset(), bh(500)))
+
+    def refresh(*a: object) -> object:
+        if outcome == "raises":
+            raise sqlite3.OperationalError("disk I/O error")
+        return (None, (), Tip(bh(500), 500)) if outcome == "moved" else ((), (), None)
+
+    monkeypatch.setattr(chain_sync, "mempool_refresh", refresh)
+    if outcome == "raises":
+        with pytest.raises(sqlite3.OperationalError):
+            poller._refresh(threading.Event())
+    else:
+        poller._refresh(threading.Event())
+    assert last.get() == UNKNOWN

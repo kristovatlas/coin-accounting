@@ -551,11 +551,11 @@ def test_unconfirmed_activity_and_an_uncovered_wallet_block_by_account_adr0041(w
     traced wallet blocks naming its txid; a wallet whose scripts the pass couldn't cover, its account."""
     script = "0014" + "77" * 20
     ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
-    world.mempool.set(MempoolView((PendingActivity("receive", script, "ab" * 32, 0, 5_000),), None))
+    # no pass holds (no tip in this DB): every traced wallet is unchecked, and the pending one is named
+    world.mempool.set(MempoolView((PendingActivity("receive", script, "ab" * 32, 0, 5_000),), None, None))
     reply = world.ledger()
     assert reply.status == 200
     assert reply.json()["blocking"] == [
         {"kind": "untraced", "account": world.wallet, "txid": "ab" * 32, "reason": "unconfirmed"},
         {"kind": "untraced", "account": world.wallet, "reason": "mempool_unchecked"},
-        {"kind": "untraced", "account": world.manual, "reason": "mempool_unchecked"},
-    ]
+    ]  # `world.manual` owns no script, so there is nothing of it to check

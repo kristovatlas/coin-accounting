@@ -298,24 +298,23 @@ def descriptor_subject(d: accounts.Descriptor) -> str:
     return f"desc:{_digest(d.text, str(d.range_end), str(d.start_height))}"
 
 
-def refused_scripts(
+def covered_scripts(
     conn: Connection, scans: Sequence[Scan], refused: Collection[str]
 ) -> frozenset[str] | None:
-    """The scripts of the subjects in `refused`, from the `scans` a sync ran (`subjects`): an address
-    bucket's own `raw()` members, and a descriptor's derived scripts. None if a refused subject isn't
-    among them, or holds anything else: the caller then covers no script (ADR 0041 §5)."""
+    """The scripts a mempool pass over the `scans` a sync ran (`subjects`) covered: every scan's but the
+    `refused` ones', an address bucket's own `raw()` members and a descriptor's derived scripts over the
+    window it scanned. None if a refused subject isn't among the scans, or a scan holds anything else:
+    the caller then counts no script covered (ADR 0041 §5)."""
     names = set(refused)
-    if not names:
-        return frozenset()
     by_subject = {descriptor_subject(d): d for d in accounts.descriptors(conn)}
     out: set[str] = set()
     for scan in scans:
-        if scan.subject not in names:
+        if scan.subject in names:
+            names.discard(scan.subject)
             continue
-        names.discard(scan.subject)
         d = by_subject.get(scan.subject)
         if d is not None:
-            out.update(script for _, script in accounts.descriptor_scripts(conn, d.id))
+            out.update(script for i, script in accounts.descriptor_scripts(conn, d.id) if i <= d.range_end)
             continue
         for o in scan.scanobjects:
             if not (isinstance(o, str) and o.startswith("raw(") and o.endswith(")")):

@@ -15,7 +15,8 @@ T-207, T-210, T-212).
   at a time (§8.4; `chain.mempool`), so one busy script over the limit only hides its own unconfirmed
   activity (T-205); `mempool_refused` names the subjects without a pass. The pass never holds up
   confirmed progress: a refused or failed one only leaves the ledger blocking the traced wallets it
-  couldn't cover (`services.jobs.LastMempool`, ADR 0041 §5). Only a tip that moved during it leaves
+  couldn't cover (`services.jobs.LastMempool`, ADR 0041 §5). Between blocks, `mempool_refresh` runs
+  the pass alone. Only a tip that moved during it leaves
   the catch-up unfinished.
 - Last, the transactions the stored events and lot links name are cached, up to a bound per sync
   (`services.named_txs`, #372), so the ledger can trace wallet spends and check links. Like the
@@ -188,6 +189,19 @@ def _nothing_to_scan(conn: Connection, subject: Scan, target: Tip | None) -> boo
     )
 
 
+def mempool_refresh(
+    rpc: ChainRpc, conn: Connection, subjects: Sequence[Scan]
+) -> tuple[tuple[PendingActivity, ...] | None, tuple[str, ...], Tip | None]:
+    """A mempool pass alone, at the cache's reference tip, between blocks (ADR 0041 §5, T-207): the
+    unconfirmed activity (None if the tip moved under it, or there is no tip yet), the subjects it
+    refused, and the tip it ran at. Nothing is stored."""
+    target = reference_tip(conn)
+    if target is None:
+        return None, (), None
+    pending, refused = _mempool_pass(rpc, subjects, target)
+    return pending, tuple(refused), target
+
+
 def _mempool_pass(
     rpc: ChainRpc, subjects: Sequence[Scan], target: Tip
 ) -> tuple[tuple[PendingActivity, ...] | None, list[str]]:
@@ -202,8 +216,9 @@ def _mempool_pass(
         except ActivityBudgetError:
             refused.append(subject.subject)  # a busy script: only its own pass is hidden (T-205)
         except (MalformedScanError, NodeError) as e:
-            # Display-only: never hold up confirmed progress. Only the class: node text can name scripts.
-            log.warning("the mempool pass failed (%s); unconfirmed activity isn't shown", type(e).__name__)
+            # Never hold up confirmed progress: the ledger blocks the traced wallets of refused subjects
+            # (ADR 0041 §5). Only the class: node text can name scripts.
+            log.warning("the mempool pass failed (%s); its subjects are unchecked", type(e).__name__)
             refused.extend(s.subject for s in subjects[i:])
             break
     # Subjects can share scripts, so the same event can come back twice; across subjects the
@@ -213,7 +228,7 @@ def _mempool_pass(
     events = {(p.kind, p.txid, p.n) for p in unique}
     if len(spends) != len(set(spends)) or len(events) != len(unique):
         # Two spends of one output, or one event reported two different ways: fail closed (T-205).
-        log.warning("the mempool pass contradicted itself across subjects; unconfirmed activity isn't shown")
+        log.warning("the mempool pass contradicted itself across subjects; every subject is unchecked")
         return (), [s.subject for s in subjects]
     return tuple(unique), refused
 

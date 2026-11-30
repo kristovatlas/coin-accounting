@@ -24,7 +24,7 @@ import pytest
 from coinacct.domain.version import APP_VERSION
 from coinacct.services import reports as service
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, run_upto
+from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet, run_upto
 from coinacct.services.reports import Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
@@ -333,6 +333,17 @@ def test_the_input_hash_covers_a_received_coins_block_adr0041(other: UncheckedCo
         return service.input_hash(_run(unchecked=(u,)))
 
     assert hashed(other) != hashed(UncheckedCoin(2, "cd" * 32, "no_transaction"))
+
+
+def test_the_input_hash_covers_an_unchecked_wallet_adr0041() -> None:
+    """Which traced wallets the mempool pass couldn't check is part of the input (T-503), in any order."""
+
+    def hashed(*u: UncheckedWallet) -> str:
+        return service.input_hash(_run(unchecked=u))
+
+    one, two = UncheckedWallet(2), UncheckedWallet(3)
+    assert len({hashed(), hashed(one), hashed(two), hashed(one, two)}) == 4
+    assert hashed(one, two) == hashed(two, one)
 
 
 def test_the_input_hash_sorts_blocks_that_differ_only_in_a_missing_other_event() -> None:

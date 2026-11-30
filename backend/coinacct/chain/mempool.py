@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from coinacct.chain.scans import ActivityBudgetError, MalformedScanError, StaleScanError, event_body
 from coinacct.chain.txs import ChainRpc
@@ -44,13 +44,19 @@ class PendingActivity:
 
 @dataclass(frozen=True, slots=True)
 class MempoolView:
-    """The last finished mempool pass, as the ledger checks traced wallets against it (ADR 0041 §5,
-    T-207): its unconfirmed activity, and the scripts it couldn't cover (a subject over the limit, or a
-    pass the node refused or garbled). `refused` is None when a refused subject couldn't be mapped to its
-    scripts: then no traced wallet counts as covered. Kept in memory only, never stored (PLAN §1)."""
+    """The last mempool pass, as the ledger checks traced wallets against it (ADR 0041 §5, T-207): its
+    unconfirmed activity, the scripts it covered (every script of the subjects it ran, but those it
+    refused: a subject over the limit, or a pass the node refused or garbled), and the tip it ran at.
+    `covered` is None when no pass is known to hold (none has finished since start-up, the last sync
+    failed or the tip moved under it, or its subjects couldn't be mapped to scripts): then no script
+    counts as covered. Kept in memory only, never stored (PLAN §1)."""
 
     pending: tuple[PendingActivity, ...]
-    refused: frozenset[str] | None = frozenset()
+    covered: frozenset[str] | None
+    tip: str | None  # the block hash the pass ran at; the ledger's snapshot must be at it too
+
+
+UNKNOWN: Final = MempoolView((), None, None)  # no pass holds: every traced wallet is unchecked
 
 
 def pending_activity(rpc: ChainRpc, scanobjects: Sequence[Any], tip: Tip) -> list[PendingActivity]:

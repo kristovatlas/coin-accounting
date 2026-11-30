@@ -15,8 +15,8 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   then the ledger's own checks of coin-traced wallets' chain data, an unconfirmed transaction
   included, ADR 0041), and the stored events built on a transaction a reorg removed while the review
   queue holds it (`Reorged`). Unconfirmed transactions only the mempool holds block their traced
-  wallets from the chain jobs' last mempool pass, and so does a traced wallet that pass couldn't
-  cover; with no pass known yet (offline, or before the first sync), none blocks. A blocking
+  wallets from the chain jobs' last mempool pass, and so does a traced wallet with a script no
+  holding pass covered; offline, no pass runs and none blocks. A blocking
   condition of any year blocks every report (`Blocked`).
 - **Stale choices** (ADR 0044, #323): every report, blocked or not, lists each event whose stored
   choice of lots the engine couldn't apply (`Stale`), with the warning that the user's identification

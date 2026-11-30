@@ -614,3 +614,13 @@ def test_one_pending_event_reported_two_ways_hides_the_pass_t205(conn: sqlite3.C
 
     result = chain_sync.sync(Inconsistent(500), conn, [SUBJECT, Scan("t", ("addr(bcrt1qother)",))])
     assert result.pending == () and result.mempool_refused == ("s", "t")
+
+
+def test_a_mempool_refresh_runs_the_pass_alone_at_the_caches_tip_t207(conn: sqlite3.Connection) -> None:
+    """Between blocks (ADR 0041 §5): no scan, nothing stored; no tip yet gives no pass."""
+    assert chain_sync.mempool_refresh(Mempool(500), conn, [BUSY, SUBJECT]) == (None, (), None)
+    assert chain_sync.sync(Mempool(500), conn, [SUBJECT]).complete
+    marker = last_tip(conn)
+    pending, refused, tip = chain_sync.mempool_refresh(Mempool(500), conn, [BUSY, SUBJECT])
+    assert pending is not None and [p.txid for p in pending] == [f"{1:064x}"]
+    assert (refused, tip, last_tip(conn)) == (("busy",), marker, marker)
