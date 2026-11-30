@@ -1268,7 +1268,7 @@ class _Engine:
         if start is None:
             self._blocking.append(Untraced(r.id, "no_tracking_start", f"{r.account!r} has no tracking start"))
             return
-        if r.at >= start:
+        if _raw(r) >= start:  # by its block time, never its ordering moment (ADR 0046 §2)
             detail = f"{need} sats of {r.outpoint} no link covers, received after the tracking start"
             self._blocking.append(Untraced(r.id, "unrecorded_receipt", detail))
             return

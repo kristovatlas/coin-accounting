@@ -24,6 +24,7 @@ from coinacct.tax.engine import (
     Spent,
     Transfer,
     Untraced,
+    Wallet,
     WalletTx,
     run,
 )
@@ -254,3 +255,16 @@ def test_a_wallet_transactions_block_time_is_its_raw_time_for_the_opening_deadli
     wallet_tx = placed(spend("s", later), later, ChainPlace(100, 3, NOON))
     result = run([HELD[0], *COIN, HELD[1], allocation, wallet_tx], wallets=WALLETS)
     assert result.opening_late == (LateOpening("open", NOON + timedelta(hours=1), NOON, "s"),)
+
+
+def test_the_tracking_start_is_judged_by_a_received_coins_block_time() -> None:
+    """The coin's block is dated half an hour before the tracking start, but it runs at the start, pushed
+    by the block before it: it arrived before the start, so it draws from the pool (ADR 0046 §2)."""
+    pool = Acquisition("P", "w", date(2024, 6, 1), "buy", 5_000, D("1.00"))
+    before = received("r0", NOON, ChainPlace(100, 3, NOON))
+    pushed = received("r", NOON, ChainPlace(101, 1, NOON - timedelta(minutes=30)))
+    result = run([pool, before, pushed], wallets={"w": Wallet(NOON)})
+    assert [(b.event, b.reason) for b in result.blocking if isinstance(b, Untraced)] == [
+        ("r0", "unrecorded_receipt")
+    ]
+    assert [(d.received, d.lot, d.sats) for d in result.draws] == [("r", "P", 1_000)]
