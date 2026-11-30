@@ -13,12 +13,15 @@ trail, and sent to one of architecture §6's two destinations (ADR 0045 §2):
 
 **A blocked report isn't exported** (`Blocked`): the caller shows what blocks it, as the JSON route does.
 
-**Every CSV export embeds the envelope** (PLAN §8, T-503, T-507): after the report's rows (and, for Form
-8949, its box totals), a part of `field,value` rows with the report's parameter, the app version, the
+**Every CSV export embeds the envelope** (PLAN §8, T-503, T-507). After the report's rows (for Form
+8949, its box totals; for the audit trail, the pool lots no coin holds and what the engine doesn't
+record yet) come a `late` part, every late choice with the standing method's figures it is judged
+against (ADR 0040), and a part of `field,value` rows: the report's parameter, the app version, the
 rule set, the input hash and its format, the time zone and each account's settings, every stated
-position, every stale choice's warning, a stopped late-choice replay, and the situations the app
-doesn't handle. Each part has its own header, a blank line before it (`storage.exports.join`). The
-audit trail's JSON export is the JSON route's reply, which carries the envelope too.
+position, every stale choice's warning, a stopped late-choice replay, each choice automatic mode set
+aside, and the situations the app doesn't handle. Each part has its own header, and a blank line
+before it (`storage.exports.join`). The audit trail's JSON export is the JSON route's reply, which
+carries the envelope too.
 
 **Names** are `<report>-<year or date>-<UTC time>.<csv|json>`, such as `form-8949-2025-20261129t120000z.csv`,
 from the app's clock: no user text reaches a path (T-401). A name already taken (two exports in one
@@ -130,6 +133,7 @@ def _rows_8949(r: Form8949) -> list[Rendered]:
             Column("event", T),
             Column("lot", T),
             Column("late_choice", T),
+            Column("late_replayed", T, optional=True),  # judged in the replay, or after it stopped
         ],
         (
             [
@@ -144,6 +148,7 @@ def _rows_8949(r: Form8949) -> list[Rendered]:
                 row.disposal,
                 row.lot,
                 _yes(row.late),
+                None if row.late_replayed is None else _yes(row.late_replayed),
             ]
             for row in r.rows
         ),
@@ -223,6 +228,7 @@ def _rows_holdings(r: Holdings) -> list[Rendered]:
 
 _PARTS: Final = [
     Column("event", T),
+    Column("account", T, optional=True),
     Column("kind", T),
     Column(
         "leaving_kind", T, optional=True
@@ -231,6 +237,13 @@ _PARTS: Final = [
     Column("txid", T, optional=True),
     Column("method", T, optional=True),
     Column("stale_choice", T),
+    Column("standing_order", T),  # FIFO was the account's standing order, not the fallback
+    Column("ignored_by_automatic", T),  # automatic mode set the stored choice aside (ADR 0021 §1)
+    Column("picks", T, optional=True),  # the user's choice of lots the engine applied: lot:sats;...
+    Column("identified_at", T, optional=True),  # and when it was made
+    Column("late_choice", T),  # the choice was late: the `late` part has the standing method's figures
+    Column("dropped_picks", T, optional=True),  # a stale choice, which wasn't used
+    Column("dropped_at", T, optional=True),
     Column("part", T),
     Column("lot", T),
     Column("into", T, optional=True),
@@ -238,7 +251,21 @@ _PARTS: Final = [
     Column("basis", D, optional=True),
     Column("acquired", DAY, optional=True),  # a pool draw's is its lot's, not repeated here
     Column("proceeds", D, optional=True),
+    Column("carried_fee", INT, optional=True),  # fee sats whose basis this part carries (ADR 0043)
+    Column("carried_from", T, optional=True),  # the lots that fee basis came from: lot;lot
 ]
+
+
+def _picks(picks: Sequence[Any] | None) -> str | None:
+    return None if picks is None else ";".join(f"{p.lot}:{p.sats}" for p in picks)
+
+
+def _at(at: datetime | None) -> str | None:
+    return None if at is None else at.astimezone(UTC).isoformat()
+
+
+def _from(lots: Sequence[str]) -> str | None:
+    return ";".join(lots) or None
 
 
 def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
@@ -253,49 +280,109 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
         shown = e if leaving is None else leaving
         head = [
             shown.id,
+            getattr(shown, "account", None),
             m.kind,
             None if leaving is None else leaving.kind,
             e.on,
             m.txid,
             m.method,
             _yes(m.stale),
+            _yes(m.standing_order),
+            _yes(m.ignored_by_automatic),
+            _picks(getattr(shown, "picks", None)),
+            _at(getattr(shown, "identified_at", None)),
+            _yes(m.late is not None),
+            _picks(m.dropped_picks),
+            _at(m.dropped_at),
         ]
         for a in m.allocations:
-            yield [*head, "allocation", a.lot, None, a.sats, a.basis, a.acquired, a.proceeds]
-        for g in m.gifts:
-            yield [*head, "gift", g.lot, None, g.sats, None if g.unknown_basis else g.basis, g.acquired, None]
-        for mv in m.moves:
-            yield [*head, "moved", mv.lot, mv.into, mv.sats, mv.basis, mv.acquired, None]
-        for lot in (*m.created, *m.replaced):
-            part = "created" if lot in m.created else "replaced"
             yield [
                 *head,
-                part,
-                lot.id,
+                "allocation",
+                a.lot,
                 None,
-                lot.sats,
-                None if lot.unknown_basis else lot.basis,
-                lot.acquired,
-                None,
+                a.sats,
+                a.basis,
+                a.acquired,
+                a.proceeds,
+                a.carried_fee,
+                _from(a.carried_from),
             ]
+        for g in m.gifts:
+            basis = None if g.unknown_basis else g.basis
+            yield [*head, "gift", g.lot, None, g.sats, basis, g.acquired, None, None, None]
+        for mv in m.moves:
+            yield [
+                *head,
+                "moved",
+                mv.lot,
+                mv.into,
+                mv.sats,
+                mv.basis,
+                mv.acquired,
+                None,
+                mv.carried_fee,
+                _from(mv.carried_from),
+            ]
+        for part, lots in (("created", m.created), ("replaced", m.replaced)):
+            for lot in lots:
+                basis = None if lot.unknown_basis else lot.basis
+                yield [*head, part, lot.id, None, lot.sats, basis, lot.acquired, None, None, None]
         for d in m.draws:
-            yield [*head, "drawn", d.lot, d.outpoint, d.sats, None, None, None]  # onto that coin
+            yield [*head, "drawn", d.lot, d.outpoint, d.sats, None, None, None, None, None]  # onto that coin
         if not (m.allocations or m.gifts or m.moves or m.created or m.replaced or m.draws):
             basis = getattr(e, "basis", None)
-            yield [
-                *head,
-                "acquired" if hasattr(e, "basis") else "none",
-                e.id,
-                None,
-                e.sats,
-                basis,
-                e.on,
-                None,
-            ]
+            kind = "acquired" if hasattr(e, "basis") else "none"
+            yield [*head, kind, e.id, None, e.sats, basis, e.on, None, None, None]
 
 
 def _rows_audit(r: AuditTrail) -> list[Rendered]:
-    return [render(_PARTS, _parts(r))]
+    """The lot parts, then the pool lots no coin holds at the end (ADR 0041 §4), then what the engine
+    doesn't record yet, as the JSON route lists them."""
+    pool = render(
+        [Column("pool_account", T), Column("pool_lot", T), Column("sats", INT)],
+        ([p.account, p.lot, p.sats] for p in r.pool),
+    )
+    unrecorded = render([Column("not_recorded", T)], ([line] for line in r.not_recorded))
+    return [render(_PARTS, _parts(r)), pool, unrecorded]
+
+
+def _late(report: Any) -> Rendered:
+    """Every late warning with the standing method's figures it is judged against (ADR 0008 §4, ADR
+    0040): one row per part the standing method would have used, as the JSON route's `late` lists."""
+    rows: list[list[object]] = []
+    for late in report.late:
+        head = [late.disposal, _at(late.identified_at), _yes(late.replayed)]
+        for p in late.standing:
+            proceeds = getattr(p, "proceeds", None)
+            unknown = getattr(p, "unknown_basis", False)
+            rows.append(
+                [
+                    *head,
+                    "moved" if hasattr(p, "into") else ("allocation" if proceeds is not None else "gift"),
+                    p.lot,
+                    getattr(p, "into", None),
+                    p.sats,
+                    None if unknown else p.basis,
+                    p.acquired,
+                    proceeds,
+                ]
+            )
+    return render(
+        [
+            Column("late_event", T),
+            Column("identified_at", T),
+            Column("replayed", T),
+            Column("standing_part", T),
+            Column("lot", T),
+            Column("into", T, optional=True),
+            Column("sats", INT),
+            Column("basis", D, optional=True),
+            Column("acquired", DAY),
+            Column("proceeds", D, optional=True),
+        ],
+        rows,
+    )
 
 
 def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
@@ -325,6 +412,7 @@ def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
     if report.replay_stopped is not None:
         fields.append(("late_choice_replay_stopped_at", f"event {report.replay_stopped}"))
     fields += [("late_choice", f"event {late.disposal}") for late in report.late]
+    fields += [("automatic_unused_choice", f"event {i}") for i in out.automatic]
     fields += [("unsupported", u) for u in out.unsupported]
     return render([Column("field", T), Column("value", T)], fields)
 
@@ -344,7 +432,7 @@ def csv_of(out: Report[Any], param: int | date) -> Rendered:
         raise ExportBlocked(out)
     try:
         parts = _CSV[type(out.report)](out.report)
-        return join(*parts, _envelope(out, out.report, param))
+        return join(*parts, _late(out.report), _envelope(out, out.report, param))
     except ExportError as e:  # a value the CSV can't take: a bug, never a cell's text (T-403)
         raise ImportRefused(f"the report couldn't be rendered as CSV ({e})") from None
 

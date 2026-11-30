@@ -72,7 +72,8 @@ test("a year's Form 8949 is saved to the exports folder, then downloaded after t
     ]);
     expect(download.suggestedFilename()).toMatch(/^form-8949-2025-\d{8}t\d{6}z\.csv$/);
     const text = await readFile(await download.path(), "utf-8");
-    const [rows, totals, envelope] = text.split("\r\n\r\n");
+    const [rows, totals, late, envelope] = text.split("\r\n\r\n");
+    expect(late.startsWith('"late_event","identified_at"')).toBe(true); // no late choice: its header alone
     expect(rows.split("\r\n")[1]).toContain(`"H","0.00040000 BTC","2025-01-02",2025-03-01,10.00,20.00,-10.00,"short","${sale}"`);
     expect(totals).toContain('"H",1,10.00,20.00,-10.00');
     expect(envelope).toContain(`"input_hash","${hash}"`);

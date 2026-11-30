@@ -23,11 +23,13 @@ from coinacct.services.ledger import Ledger
 from coinacct.services.lifecycle import Shutdown
 from coinacct.services.reports import Reports
 from coinacct.services.startup import NodeStatus
+from coinacct.storage import accounts as ac
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
 from coinacct.storage.exports import STOPPING
-from tests.unit.api.test_reports_api import NOW, TOKEN, World
+from coinacct.tax.reports import NOT_RECORDED
+from tests.unit.api.test_reports_api import EXCHANGE_SCRIPT, NOW, TOKEN, World
 
 from .asgi import PORT, call
 
@@ -85,7 +87,8 @@ def test_the_8949_export_is_written_under_the_apps_name_with_its_envelope_t503(w
     assert reply.json() == {"name": "form-8949-2025-20261129t120000z.csv"}
     assert w.exported() == ["form-8949-2025-20261129t120000z.csv"]
     text = (w.data.root / "exports" / reply.json()["name"]).read_bytes().decode("utf-8")
-    rows, totals, envelope = _parts(text)
+    rows, totals, late, envelope = _parts(text)
+    assert late == [_LATE]  # no late choice: the part's header alone
     assert rows[0][:7] == [
         "box",
         "description",
@@ -140,7 +143,7 @@ def test_a_download_is_the_file_itself_and_writes_nothing_t108(w: Exporting) -> 
     assert reply.headers["content-type"] == "text/csv; charset=utf-8"
     assert reply.headers["content-disposition"] == 'attachment; filename="income-2025-20261129t120000z.csv"'
     assert reply.headers["cache-control"] == "no-store"  # the security layer's, on every reply
-    rows, total, _ = _parts(reply.body.decode("utf-8"))
+    rows, total, _, _ = _parts(reply.body.decode("utf-8"))
     assert rows == [["event", "received", "sats", "fmv_usd"]]  # no income in 2025
     assert total == [["total_usd"], ["0.00"]]
     assert w.exported() == []
@@ -151,7 +154,7 @@ def test_holdings_export_takes_a_date(w: Exporting) -> None:
     reply = w.post("/api/exports/holdings", {"as_of": "2025-12-31"})
     assert reply.status == 201, reply.body
     assert reply.json() == {"name": "holdings-2025-12-31-20261129t120000z.csv"}
-    rows, envelope = _parts((w.data.root / "exports" / reply.json()["name"]).read_bytes().decode("utf-8"))
+    rows, _, envelope = _parts((w.data.root / "exports" / reply.json()["name"]).read_bytes().decode("utf-8"))
     assert rows[1][3:5] == ["60000", "30.00"]  # what is left of the lot
     assert rows[1][5:7] == ["", ""]  # no loss basis: empty, not "None"
     assert ["as_of", "2025-12-31"] in envelope
@@ -168,7 +171,9 @@ def test_the_audit_trail_exports_as_json_the_routes_reply_and_as_csv(w: Exportin
         == w.get("/api/reports/audit-trail?year=2025").json()
     )
     as_csv = w.post("/api/exports/audit-trail/download", {"year": "2025"})
-    parts, _ = _parts(as_csv.body.decode("utf-8"))
+    parts, pool, unrecorded, _, _ = _parts(as_csv.body.decode("utf-8"))
+    assert pool == [["pool_account", "pool_lot", "sats"]]  # no coin-traced wallet's lot is left over
+    assert unrecorded == [["not_recorded"], *([line] for line in NOT_RECORDED)]
     rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
     assert [
         (r["event"], r["kind"], r["leaving_kind"], r["sats"], r["basis"], r["proceeds"])
@@ -185,11 +190,93 @@ def test_the_audit_trail_csv_names_a_wallet_transactions_leaving_kind_adr0041(w:
     spend = w.add("spend", w.wallet, "2025-02-01T12:00:00Z", 1_000, usd="9.00", txid=sent)
     reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
     assert reply.status == 200, reply.body
-    parts, _ = _parts(reply.body.decode("utf-8"))
+    parts, *_ = _parts(reply.body.decode("utf-8"))
     rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
     assert [
         (r["kind"], r["leaving_kind"], r["txid"], r["part"]) for r in rows if r["event"] == str(spend)
     ] == [("wallet_tx", "spend", sent, "allocation")]
+
+
+_LATE = [
+    "late_event",
+    "identified_at",
+    "replayed",
+    "standing_part",
+    "lot",
+    "into",
+    "sats",
+    "basis",
+    "acquired",
+    "proceeds",
+]
+
+
+def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting) -> None:
+    """The CSV audit trail has each part's account, fee carry and the choice behind it, and every
+    late choice with the standing method's figures (ADR 0008 §4, ADR 0040, ADR 0043), as the JSON
+    trail does. The scenario is the JSON route's: a wallet's deposit whose 1-sat fee carries b's
+    basis onto a's moved part, then a late choice of c on the exchange."""
+    exchange = ac.add_entity(w.db, "Another exchange", "exchange")
+    x = ac.add_tax_account(w.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
+    a, coin_a = w.buy("2024-01-02T12:00:00+00:00", 1_000, "10.00")
+    b, coin_b = w.buy("2024-02-02T12:00:00+00:00", 1, "1.00")
+    c = w.add("buy", x, "2025-01-05T12:00:00Z", 500, usd="40.00")
+    sent = w.spend_tx("2025-02-01T12:00:00+00:00", [coin_a, coin_b], 1_000, to=EXCHANGE_SCRIPT, fee=1)
+    deposit = w.add("deposit", w.wallet, "2025-02-01T12:00:00Z", 1_001, to=x, fee_sats=1, txid=sent)
+    sale = w.add("sell", x, "2025-03-01T12:00:00Z", 500, usd="30.00")
+    w.identify(sale, (c, 500))
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    parts, _, _, late, envelope = _parts(reply.body.decode("utf-8"))
+    rows = {(r["event"], r["part"]): r for r in (dict(zip(parts[0], v, strict=True)) for v in parts[1:])}
+    moved = rows[(str(deposit), "moved")]
+    assert (moved["account"], moved["kind"], moved["leaving_kind"], moved["into"]) == (
+        str(w.wallet),
+        "wallet_tx",
+        "deposit",
+        f"{a}@{deposit}",
+    )
+    assert (moved["basis"], moved["carried_fee"], moved["carried_from"]) == ("11.00", "1", str(b))
+    sold = rows[(str(sale), "allocation")]
+    assert (sold["account"], sold["method"], sold["picks"], sold["identified_at"]) == (
+        str(x),
+        "specific_identification",
+        f"{c}:500",
+        NOW,
+    )
+    assert (sold["late_choice"], sold["stale_choice"], sold["standing_order"], sold["carried_fee"]) == (
+        "yes",
+        "no",
+        "no",
+        "0",
+    )
+    assert (sold["dropped_picks"], sold["dropped_at"], sold["ignored_by_automatic"]) == ("", "", "no")
+    assert late == [
+        _LATE,
+        [str(sale), NOW, "yes", "allocation", f"{a}@{deposit}", "", "500", "5.50", "2024-01-02", "30.00"],
+    ]
+    assert ["late_choice", f"event {sale}"] in envelope
+    shown = w.get("/api/reports/audit-trail?year=2025").json()
+    assert shown["late"][0]["standing"][0]["basis"] == "5.50"  # the CSV's figures are the JSON's
+    form = w.post("/api/exports/8949/download", {"year": "2025"})
+    rows_8949, _, late_8949, _ = _parts(form.body.decode("utf-8"))
+    row = dict(zip(rows_8949[0], rows_8949[1], strict=True))
+    assert (row["event"], row["late_choice"], row["late_replayed"]) == (str(sale), "yes", "yes")
+    assert late_8949 == late  # every report carries every late warning
+
+
+def test_a_csv_export_names_each_choice_automatic_mode_set_aside_adr0021(w: Exporting) -> None:
+    """The envelope lists each stored choice automatic mode didn't use, as the JSON envelope's
+    `automatic` does (ADR 0021 §1)."""
+    w.sale()
+    buy = w.add("buy", w.exchange, "2025-01-03T12:00:00Z", 100_000, usd="60.00")
+    sale = w.add("sell", w.exchange, "2025-04-01T12:00:00Z", 1_000, usd="1.00")
+    w.identify(sale, (buy, 1_000))
+    shown = w.get("/api/reports/8949?year=2025").json()
+    assert shown["automatic"] == [sale]
+    reply = w.post("/api/exports/8949/download", {"year": "2025"})
+    *_, envelope = _parts(reply.body.decode("utf-8"))
+    assert [v for k, v in envelope[1:] if k == "automatic_unused_choice"] == [f"event {sale}"]
 
 
 @pytest.mark.parametrize(
