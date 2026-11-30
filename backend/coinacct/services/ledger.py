@@ -80,17 +80,18 @@ run (THREAT_MODEL T-501, T-507, T-508).
 
   - **coins received from outside** (§4, `_receipts`): every output the chain sync saw paying a traced
     wallet's script (`Receipt`) whose transaction spends none of the user's coins goes to the engine as
-    `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so it draws from
-    the wallet's pool if it arrived before the tracking start (judged by its block time, §2) and blocks
-    otherwise (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that blocks. Left out: a
-    wallet without a start (it blocks already), a linked output (ADR 0046 §3's move isn't built: spending
-    it blocks unless its links cover it), and a zero-value output. A transaction the cache can't vouch for
-    yet (not cached in the sync's block, not positioned, or not paying what the sync recorded), one below
-    the confirmation threshold (ADR 0041 §5), a wallet with a method tracing doesn't support (§3), two
-    identical outputs to the wallet, or a crossing (of its own wallet's events only) or date change
-    blocks (`UncheckedCoin`), and the wallet is left out. A provably unspendable output is burned, never
-    a coin. Not yet checked: that the chain sync's scan reaches the reference tip for every script of
-    the wallet; a coin in a range not scanned yet isn't seen until it is (#465).
+    `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so it draws from the
+    wallet's pool if it arrived before the tracking start (judged by its block time, §2) and blocks otherwise
+    (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that blocks. Left out: a wallet
+    without a start (it blocks already), a linked output (its arrival brings its lots, moved to just before
+    its transaction where it is recorded after it, ADR 0046 §3, `_moves`; spending a part its links don't
+    cover blocks, `uncovered`), and a zero-value output. A transaction the cache can't vouch for yet (not
+    cached in the sync's block, not positioned, or not paying what the sync recorded), one below the
+    confirmation threshold (ADR 0041 §5), a wallet with a method tracing doesn't support (§3), two identical
+    outputs to the wallet, or a crossing (of its own wallet's events only) or date change blocks
+    (`UncheckedCoin`), and the wallet is left out. A provably unspendable output is burned, never a coin. Not
+    yet checked: that the chain sync's scan reaches the reference tip for every script of the wallet; a coin
+    in a range not scanned yet isn't seen until it is (#465).
 
   Not yet passed: wallet transactions no stored event names (a consolidation, or an unrecorded
   spend); a spend of a coin one made blocks as `uncovered`.
@@ -103,7 +104,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from itertools import islice
@@ -251,6 +252,8 @@ type Check = Literal[
     "chain_order",
     "chain_date",
     "override_stale",
+    "arrival_date",
+    "arrival_order",
 ]
 
 
@@ -274,9 +277,13 @@ class Unchecked:
     self-transfer into it from a traced wallet, so the wallet blocks whether or not it has spent yet.
     `chain_order` and `chain_date` (ADR 0046 §1, `_ordered`): its ordering moment would reach the
     stored event `other`, of an account its transaction touches, or `other` is an arrival linked to a
-    coin it spends recorded at or after that moment (`_arrives_late`), or the moment would fall on
+    coin it spends that would run after that moment (`_arrives_late`), or the moment would fall on
     another date than its block time (pushed there by the chain event `other`, or by the received
     transaction `other_txid`, which is no stored event), so its account isn't traced in this run.
+    `arrival_order` and `arrival_date` (ADR 0046 §3, `_moves`): a linked arrival recorded at or after its
+    coin's block time can't be moved to just before its coin's transaction, since the move would reorder
+    it against the stored event `other` of one of its accounts, recorded from the coin's block time to
+    the arrival's own, or its tax date is later than its coin's; its wallet isn't traced in this run.
     `override_stale`: the user's override of its transaction's block time (ADR 0046 §6) was set against
     another block than the one the transaction is cached in now (a reorg moved it), or is no longer
     within two hours of its block's time, so it can't be applied, nor silently dropped: the user sets it
@@ -394,6 +401,9 @@ class Traced:
     unnamed: tuple[WalletTx, ...] = ()
     # every block time override that holds, applied or stale, by id: the change-logged records (ADR 0046 §6)
     overrides: tuple[block_times.BlockTime, ...] = ()
+    # each linked arrival moved to just before its coin's transaction (ADR 0046 §3, `_moves`): that
+    # transaction's place, at which the arrival runs
+    moved: Mapping[int, ChainPlace] = field(default_factory=dict)
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
@@ -445,9 +455,18 @@ def traced_wallets(
     # first: a transaction spending the wallet's coins blocks as such (`spends`), not as a receipt
     unnamed = _unnamed(chain, stored, frozenset(starts), blocks)
     receipts = _receipts(chain, links, frozenset(starts), blocks)
-    order = _ordered(_index(stored, links), spends, {**receipts, **unnamed}, chain, blocks)
-    spends, places, moments = order.spends, order.places, order.moments
+    moved = _moves(stored, links, spends, unnamed, chain, blocks)
+    _all_consistent(spends, {**receipts, **unnamed}, {i: links[i][0].link.txid for i in moved}, chain)
     by_id = {s.id: s.event for s in stored}
+    while True:  # each pass blocks a move, or ends
+        index = _index(stored, links, moved)
+        order = _ordered(index, spends, {**receipts, **unnamed}, chain, blocks)
+        found = _reordered(moved, order, {**receipts, **unnamed}, index, chain)
+        if found is None:
+            break
+        blocks.add(*found)
+        del moved[found[0].event]
+    spends, places, moments = order.spends, order.places, order.moments
     # an unnamed transaction's outputs hold its lots too (§2.6)
     spent_txs = {tx.txid for tx in spends.values()} | {
         u.tx.txid for k, u in unnamed.items() if k in order.received
@@ -519,6 +538,7 @@ def traced_wallets(
         paying,
         unnamed_txs,
         overrides,
+        {i: p for i, p in moved.items() if i in coins},  # an arrival whose links were left out isn't moved
     )
 
 
@@ -588,9 +608,9 @@ def _receipts(
     by `txid/account` (ADR 0041 §4). Left out: a wallet already left out, or without a start (it blocks
     already); one that spends any of the user's coins (from the user's own wallets, not outside: a traced
     spend's outputs hold its lots, §2.6, and a coin an untraced one made blocks when spent, `uncovered`);
-    a linked output (the move that runs its arrival first, ADR 0046 §3, isn't built yet: spending it
-    blocks unless its links cover it); and a zero-value output. One the cache can't vouch for, or below
-    the confirmation threshold, blocks, and its wallet is left out (`UncheckedCoin`)."""
+    a linked output (its arrival brings its lots, ADR 0046 §3's move running it first: `_moves`;
+    spending a part its links don't cover blocks); and a zero-value output. One the cache can't vouch
+    for, or below the confirmation threshold, blocks, and its wallet is left out (`UncheckedCoin`)."""
     linked = {h.link.outpoint for held in links.values() for h in held}
     groups: dict[tuple[str, int], list[Receipt]] = {}
     for r in chain.receipts:
@@ -860,22 +880,28 @@ class _Index:
     by_id: Mapping[int, events.Event]
     by_account: Mapping[int, Sequence[tuple[datetime, int]]]
     arrivals: Mapping[str, Sequence[tuple[datetime, int]]]
+    # the arrivals `_moves` moved, each with its coin's transaction's place, just before which it runs
+    moved: Mapping[int, ChainPlace] = field(default_factory=dict)
 
 
-def _index(stored: Sequence[Stored], links: Mapping[int, Sequence[Linked]]) -> _Index:
+def _index(
+    stored: Sequence[Stored], links: Mapping[int, Sequence[Linked]], moved: Mapping[int, ChainPlace]
+) -> _Index:
+    """A moved arrival (`_moves`) counts at its coin's transaction's start, where it runs."""
     by_id = {s.id: s.event for s in stored}
+    when = {s.id: moved[s.id].start if s.id in moved else s.event.at for s in stored}
     by_account: dict[int, list[tuple[datetime, int]]] = {}
     for s in stored:
         for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
-            by_account.setdefault(account, []).append((s.event.at, s.id))
+            by_account.setdefault(account, []).append((when[s.id], s.id))
     for rows in by_account.values():
         rows.sort()
     arrivals: dict[str, list[tuple[datetime, int]]] = {}
     for event_id, held in links.items():
         if event_id in by_id:
             for h in held:
-                arrivals.setdefault(h.link.outpoint, []).append((by_id[event_id].at, event_id))
-    return _Index(by_id, by_account, arrivals)
+                arrivals.setdefault(h.link.outpoint, []).append((when[event_id], event_id))
+    return _Index(by_id, by_account, arrivals, moved)
 
 
 @dataclass(frozen=True)
@@ -936,6 +962,20 @@ def _ordered(
 _CACHE_DAMAGED: Final = "the chain cache {} (T-408): remove the user DB's cache"
 
 
+def _all_consistent(
+    spends: Mapping[int, Tx],
+    receipts: Mapping[str, _Receipt | _Unnamed],
+    moved: Mapping[int, str],
+    chain: Chain,
+) -> None:
+    """Every place the run may order by, the moves' coins' too (`_moves`, which `_ordered`'s own check
+    doesn't see), must agree with the others (`_consistent`, T-207)."""
+    joint: dict[int | str, Tx] = dict(spends.items())
+    joint |= {k: r.tx for k, r in receipts.items()}
+    joint |= {i: tx for i, txid in moved.items() if (tx := _one(chain.txs, txid)) is not None}
+    _consistent(joint, {k: _place(tx, chain) for k, tx in joint.items()})
+
+
 def _consistent(txs: Mapping[int | str, Tx], places: Mapping[int | str, ChainPlace]) -> None:
     """Refuse cached places that can't all be true (ENGINEERING §5.3, T-207): one block at two heights
     or with two block times, two blocks at one height, or two transactions at one position in a block.
@@ -974,8 +1014,9 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
     None: the moment falls on another date in the user's time zone than its block time (`chain_date`,
     naming the chain event whose own block time set the moment, if it is a spend); it reaches (equals or
     passes) an off-chain stored event of an account its transaction touches (`_crossed`); or, for a
-    spend, an event linked to a coin it spends is recorded at or after it, so the coin would be spent
-    before it arrived (`_arrives_late`; ADR 0046 §3's move isn't built yet). The last two are
+    spend, an event linked to a coin it spends would run after it, so the coin would be spent before it
+    arrived (`_arrives_late`: even moved, ADR 0046 §3, where the spend's block is dated before the
+    coin's). The last two are
     `chain_order`."""
     live, taken = chained
     start, at = window
@@ -997,9 +1038,9 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
         if date_moved:
             found = UncheckedCoin(r.account, r.tx.txid, "chain_date", *_named(previous), spends=spends)
             return found, r.account
-        crossed = _crossed(window, touched, index.by_account, live)
+        crossed = _crossed(window, touched, index.by_account, set(live) | _before(index, _place(r.tx, chain)))
         if crossed is None and isinstance(r, _Unnamed):
-            crossed = _arrives_late(r.tx, at, index.arrivals, live)
+            crossed = _arrives_late(r.tx, at, index, live)
         return (
             None
             if crossed is None
@@ -1010,10 +1051,183 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
         return Unchecked(k, "override_stale"), account
     if date_moved:
         return Unchecked(k, "chain_date", *_named(previous)), account
-    crossed = _crossed(window, _touched(index.by_id[k], live[k], chain.owners), index.by_account, live)
+    passed = set(live) | _before(index, _place(live[k], chain))
+    crossed = _crossed(window, _touched(index.by_id[k], live[k], chain.owners), index.by_account, passed)
     if crossed is None:
-        crossed = _arrives_late(live[k], at, index.arrivals, live)
+        crossed = _arrives_late(live[k], at, index, live)
     return None if crossed is None else (Unchecked(k, "chain_order", crossed), account)
+
+
+_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its checks, apart from `_ordered`
+    stored: Sequence[Stored],
+    links: Mapping[int, Sequence[Linked]],
+    spends: Mapping[int, Tx],
+    unnamed: Mapping[str, _Unnamed],
+    chain: Chain,
+    blocks: _Blocks,
+) -> dict[int, ChainPlace]:
+    """The linked arrivals that run just before their coin's transaction (ADR 0046 §3), each with that
+    transaction's place: an allowed link (`_coins`) whose arrival is recorded at or after the
+    transaction's raw block time, within the two-hour allowance (ADR 0041 §1, §2; a later one is a bad
+    link); it runs at the transaction's start (the block time, or the user's override, §6). A move blocks,
+    and leaves the arrival's wallet out, where the user's override of its coin's block time no longer
+    holds (`override_stale`), the arrival's tax date in the user's zone is later than its coin's start's
+    (`arrival_date`), or it would reorder the arrival against another off-chain event of its accounts
+    recorded between the coin's start and the arrival's own time, both included, or against another move
+    from its source account (`_passes`; both `arrival_order`, naming the other event). Chain events are
+    checked once their moments are known (`_reordered`). An arrival whose transaction isn't cached once
+    and positioned, or whose link isn't allowed, isn't moved: it blocks as a link anyway, or as
+    `no_transaction`."""
+    by_id = {s.id: s.event for s in stored}
+    by_account: dict[int, list[tuple[datetime, int]]] = {}
+    for s in stored:
+        if s.id not in spends:
+            for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
+                by_account.setdefault(account, []).append((s.event.at, s.id))
+    for rows in by_account.values():
+        rows.sort()
+    # a link to a traced spend's or an unnamed transaction's output is a bad link (ADR 0041 §2.6)
+    unmovable = {tx.txid for tx in spends.values()} | {u.tx.txid for u in unnamed.values()}
+    candidates: dict[int, tuple[ChainPlace, int, set[int], Tx]] = {}  # place, wallet, accounts, its tx
+    for event_id, held in sorted(links.items()):
+        e = by_id.get(event_id)
+        wallet = None if e is None else e.account if e.kind in ACQUISITIONS else e.to
+        if e is None or wallet is None or wallet in blocks.left_out or not held:
+            continue
+        tx = _one(chain.txs, held[0].link.txid)
+        if tx is None or tx.block_time is None or tx.txid not in chain.places or tx.txid in unmovable:
+            continue
+        if _coins(e, wallet, held, tx, chain.owners) is None:  # a bad link blocks as such, never moves
+            continue
+        place = _place(tx, chain)
+        if not place.block_time <= e.at <= place.block_time + ALLOWANCE:  # the raw block time (§2, §6)
+            continue
+        if _stale_override(tx, chain):  # its coin's start would silently drop the user's override
+            blocks.add(Unchecked(event_id, "override_stale"), wallet)
+            continue
+        if e.at.astimezone(chain.zone).date() != place.start.astimezone(chain.zone).date():
+            blocks.add(Unchecked(event_id, "arrival_date"), wallet)
+            continue
+        candidates[event_id] = (place, wallet, {e.account} if e.to is None else {e.account, e.to}, tx)
+    # arrivals moved to one transaction keep their recorded order there, so they never reorder each
+    # other; one that blocks stays where it is, so the rest are checked again without it
+    while True:
+        for event_id, (place, wallet, its, _) in candidates.items():
+            at = by_id[event_id].at  # a later override can put its coin's start after it
+            # the other candidates are judged at their moved places, below
+            crossed = _crossed(
+                (min(place.start, at), max(place.start, at)), its, by_account, candidates.keys()
+            )
+            if crossed is None:
+                crossed = _passes(event_id, candidates, by_id)
+            if crossed is not None:
+                blocks.add(Unchecked(event_id, "arrival_order", crossed), wallet)
+                del candidates[event_id]
+                break
+        else:
+            return {i: c[0] for i, c in candidates.items()}
+
+
+def _passes(
+    event_id: int,
+    candidates: Mapping[int, tuple[ChainPlace, int, set[int], Tx]],
+    by_id: Mapping[int, events.Event],
+) -> int | None:
+    """The first other candidate move from `event_id`'s source account (a withdrawal's exchange account)
+    whose order with it the two moves would reverse: by recorded time (then id) before, by moved place
+    after (its coin's start, chain place, then recorded time and id, as `engine_events` orders them). In
+    the wallet the chain's own order puts each coin where it is, as in `_reordered`. None if there is
+    none."""
+    place = candidates[event_id][0]
+    e = by_id[event_id]
+    its = _source(e)
+    mine = (place.start, place.height, place.position, e.at, event_id)
+    for j, (other, _, _, _) in sorted(candidates.items()):
+        o = by_id[j]
+        if j == event_id or not its & _source(o):
+            continue
+        if ((e.at, event_id) < (o.at, j)) != (mine < (other.start, other.height, other.position, o.at, j)):
+            return j
+    return None
+
+
+def _source(e: events.Event) -> set[int]:
+    """A linked arrival's source account: a transfer's own account (an exchange's, for a withdrawal);
+    none for an acquisition, which brings coins into its own account."""
+    return set() if e.to is None else {e.account}
+
+
+def _wallet(e: events.Event) -> int | None:
+    """The wallet a linked arrival brings coins into: an acquisition's account, or a transfer's
+    destination."""
+    return e.account if e.kind in ACQUISITIONS else e.to
+
+
+def _chain_touched(
+    k: int | str,
+    chained: tuple[Mapping[int, Tx], Mapping[str, _Receipt | _Unnamed]],
+    index: _Index,
+    chain: Chain,
+) -> set[int]:
+    """The accounts chain event `k` touches (ADR 0046 §1): a spend's (`_touched`), a received coin's
+    wallet, or an unnamed transaction's inputs' and outputs' owners."""
+    live, taken = chained
+    if isinstance(k, int):
+        return _touched(index.by_id[k], live[k], chain.owners)
+    r = taken[k]
+    if isinstance(r, _Receipt):
+        return {r.account}
+    return {r.account} | {
+        chain.owners[o.script_hex]
+        for o in (*r.tx.outputs, *(i.spent for i in r.tx.inputs if i.spent is not None))
+        if o.script_hex in chain.owners
+    }
+
+
+def _reordered(
+    moved: Mapping[int, ChainPlace],
+    order: _Order,
+    receipts: Mapping[str, _Receipt | _Unnamed],
+    index: _Index,
+    chain: Chain,
+) -> tuple[Unchecked, int] | None:
+    """The first move (`_moves`) that would reorder its arrival against a chain event of its accounts (ADR
+    0046 §3, `arrival_order`, naming the chain event), with the wallet it leaves out: one that ran before
+    the arrival at its recorded time (at an equal moment the chain event runs first) and runs after it
+    moved, or the other way round (chain events sort by moment, then chain order, so an equal moment
+    reorders nothing). A chain event before its coin's transaction in chain order counts if it touches
+    either of the arrival's accounts. One after it counts only if it touches the arrival's source (a
+    withdrawal's exchange account): in the wallet, the chain's own order puts the coin first, which is
+    what the move is for (a spend of the coin it brings). A chain event of the coin's own transaction runs
+    after it. None if there is none."""
+    taken = {k: r for k, r in receipts.items() if k in order.received}
+    events: dict[int | str, tuple[ChainPlace, datetime]] = {
+        i: (order.places[i], order.moments[i]) for i in order.spends
+    }
+    events |= dict(order.received.items())
+    for i, m in sorted(moved.items()):
+        e = index.by_id[i]
+        wallet = _wallet(e)
+        if wallet is None:  # pragma: no cover - `_moves` moves only an arrival into a wallet
+            continue
+        source = _source(e)
+        for k, (place, moment) in sorted(
+            events.items(), key=lambda kv: (kv[1][0].height, kv[1][0].position, str(kv[0]))
+        ):
+            slot, coin = (place.height, place.position), (m.height, m.position)
+            if slot == coin:  # its coin's own: after it
+                continue
+            its = source if slot > coin else source | {wallet}
+            if not its & _chain_touched(k, (order.spends, taken), index, chain):
+                continue
+            before = moment <= e.at  # recorded: the chain event first on a tie
+            after_move = (moment, place.height, place.position) < (m.start, m.height, m.position)
+            if before != after_move:
+                return Unchecked(i, "arrival_order", *_named(k)), wallet
+    return None
 
 
 def _place(tx: Tx, chain: Chain) -> ChainPlace:
@@ -1040,10 +1254,11 @@ def _crossed(
     window: tuple[datetime, datetime],
     touched: set[int],
     by_account: Mapping[int, Sequence[tuple[datetime, int]]],
-    live: Mapping[int, Tx],
+    live: Collection[int],
 ) -> int | None:
-    """The first off-chain stored event (any event that isn't a traced spend) of a `touched` account
-    recorded in `window`, from the spend's block time to its ordering moment, both included (ADR 0046
+    """The first off-chain stored event (any event that isn't a traced spend, nor otherwise in `live`)
+    of a `touched` account recorded in `window`, from the chain event's start (its block time, or the
+    user's override of it) to its ordering moment, both included (ADR 0046
     §1: an ordering moment that reaches, equals or passes, such an event blocks). `by_account` holds each
     account's events by time. None if there is none. The engine's own check (`_crossed` there) is a
     defence in depth that can't see acquisitions, which carry no moment: this one does."""
@@ -1060,17 +1275,24 @@ def _crossed(
     return min(found)[1] if found else None
 
 
-def _arrives_late(
-    tx: Tx, at: datetime, arrivals: Mapping[str, Sequence[tuple[datetime, int]]], live: Mapping[int, Tx]
-) -> int | None:
-    """The first off-chain event linked to a coin `tx` spends that is recorded at or after the spend's
-    ordering moment `at`, so it would run after the spend of the coin it brings. None if there is none."""
+def _before(index: _Index, place: ChainPlace) -> set[int]:
+    """The moved arrivals (`_moves`) whose coin's transaction comes before `place` in chain order, or is
+    the transaction at `place`: each runs just before its coin's transaction, so before the chain event
+    at `place`, as it should, whatever its time; never a crossing."""
+    return {j for j, p in index.moved.items() if (p.height, p.position) <= (place.height, place.position)}
+
+
+def _arrives_late(tx: Tx, at: datetime, index: _Index, live: Mapping[int, Tx]) -> int | None:
+    """The first off-chain event linked to a coin `tx` spends that would run after the spend's ordering
+    moment `at`, so after the spend of the coin it brings: one recorded at or after it, or a moved one
+    (`_moves`) whose coin's transaction starts after it (a moved one at the same moment runs first, just
+    before its coin's transaction, which comes before the spend in chain order). None if there is none."""
     late = [
         (when, j)
         for i in tx.inputs
         if i.prevout is not None
-        for when, j in arrivals.get(_outpoint(i.prevout), ())
-        if j not in live and when >= at
+        for when, j in index.arrivals.get(_outpoint(i.prevout), ())
+        if j not in live and (when > at if j in index.moved else when >= at)
     ]
     return min(late)[1] if late else None
 
@@ -1239,6 +1461,7 @@ def engine_events(
     spends = {} if traced is None else traced.spends
     places: Mapping[int, ChainPlace] = {} if traced is None else traced.places
     moments: Mapping[int, datetime] = {} if traced is None else traced.moments
+    moved: Mapping[int, ChainPlace] = {} if traced is None else traced.moved
 
     def order(s: Stored | Received | WalletTx) -> tuple[datetime, tuple[int, ...], int]:
         """A traced spend, a received coin and an unnamed wallet transaction run at its ordering moment,
@@ -1249,6 +1472,10 @@ def engine_events(
             rank = s.rank if isinstance(s, Received) else 0
             return s.at, (0,) if p is None else (0, p.height, p.position, rank), 0
         place = places.get(s.id)
+        if place is None and s.id in moved:  # just before its coin's transaction (ADR 0046 §3), in the
+            m = moved[s.id]  # order recorded among the arrivals moved there
+            recorded = (s.event.at - _EPOCH) // timedelta(microseconds=1)
+            return m.start, (0, m.height, m.position, -1, recorded), s.id
         if place is None:
             return s.event.at, (1,), s.id
         return moments[s.id], (0, place.height, place.position), s.id
@@ -1269,6 +1496,10 @@ def engine_events(
         # the recorded time a choice is judged against: the block time, whatever the override, so an
         # override never makes a late choice look on time, nor an on-time one late (ADR 0046 §2, §6)
         raw_at = None if place is None else place.block_time
+        if s.id in moved:  # a moved arrival runs at its coin's start; recorded at the earlier time (§3)
+            # never after its moment, which an earlier override of its coin's block time sets (§6)
+            moment = moved[s.id].start
+            raw_at = min(e.at, moved[s.id].block_time, moment)
         ident, account = str(s.id), str(e.account)
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
