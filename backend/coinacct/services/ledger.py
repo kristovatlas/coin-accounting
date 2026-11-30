@@ -24,6 +24,47 @@ run (THREAT_MODEL T-501, T-507, T-508).
   ones, which a report shows with a warning, since the user's identification wasn't used.
 - **Methods.** An account's standing order of FIFO is passed on; a standing order of specific
   identification, or none, leaves FIFO, the engine's only standing method and the statutory fallback.
+- **Coin-traced wallets** (ADR 0041; `traced_wallets`). The engine can't tell a self-custody account
+  from an exchange's, so every self-custody account goes to it in `wallets`, with its tracking start
+  (none: the engine blocks it, `no_tracking_start`, §3). Its lots follow its coins, from the chain
+  cache, read in the same snapshot:
+  - **a spend** (any event leaving it: a sale, spend or gift, a deposit or a self-transfer) goes as
+    the `WalletTx` of the transaction its txid names: every input in vin order, with its value and
+    the account that owns its script, and every output. An output of the user's is its owner's (a
+    self-transfer's when it is the destination's, else change or unclassified); any other pays the
+    event (a deposit's, to its exchange account), so an output no event covers, or sats that don't
+    match, block in the engine (§2, §3). A zero-value output (an OP_RETURN, say) pays no event and
+    carries no lots. Its stored choice of lots isn't used: the coins identify them (`Run.traced`),
+    whatever the account's mode (#315's note on #293). A spend that can't be traced leaves its
+    account out of this run's coin-traced wallets, so the account is figured by FIFO, provisionally,
+    and the spend blocks: one with no txid, or whose transaction isn't in the chain cache whole
+    (`no_transaction`; every chain sync caches the confirmed transactions events and links name, a
+    bounded number per sync, `services.named_txs`, and the graph view those it opens); two or more
+    leaving events naming one transaction (`shared_transaction`, §3's more than one leaving event,
+    or several accounts); a deposit or
+    self-transfer whose fee isn't its transaction's (`fee_mismatch`, ADR 0043); and one none of whose
+    transaction's outputs would pay it (`unpaid_output`: a self-transfer's destination script isn't
+    recorded, say, or the transaction pays only the wallet's own scripts). A wallet whose recorded
+    standing method is `specific` isn't traced at all: coin tracing supports only oldest-first (§3,
+    "Other methods"), so each of its spends blocks (`other_method`) and it uses its own method.
+  - **a link** (an arrival's lots on a wallet output, `storage.tracing`) is passed as a `Coin` with
+    the output's value, in the canonical order (largest first, then by script, §2.3), only if the
+    output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
+    a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
+    the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
+    links are left out and it blocks (`bad_link`): its lots stay in the wallet's pool, so spending
+    the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
+    transaction with the same value and script (`identical_outputs`, §3), whichever events link them:
+    the canonical order can't tell them apart, and the lots they'd get may differ. A single
+    acquisition linked to both doesn't: its lots are one lot, so they get the same.
+  - **unconfirmed:** a transaction a spend or link names with fewer confirmations than the user's
+    threshold (`unconfirmed`, ADR 0041 §5, T-207): the `confirmations` setting (`storage.settings`,
+    1 to 100, `DEFAULT_CONFIRMATIONS` until set), read in the same snapshot as the events.
+  - **outpoints** are the chain's: a coin two traced spends name stops the run (T-207).
+
+  Not yet passed: coins received from outside without a link (`Received`, the pool's draws, §4),
+  whose chain order is #299's open question, and wallet transactions no stored event names (a
+  consolidation, or an unrecorded spend); a spend of such a coin blocks as `uncovered`.
 
 The engine refuses input it can't use (`EngineError`); the run then stops with a fixed message naming
 the event when the refusal names one (`refused`), which the API shows as a 422.
@@ -33,30 +74,39 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Final
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
+from coinacct.domain.chain import Outpoint, Tx, TxOut
 from coinacct.services.imports import ImportRefused, db_errors
-from coinacct.storage import accounts, events, settings
-from coinacct.storage.db import Connection
+from coinacct.storage import accounts, chain_cache, events, settings, tracing
+from coinacct.storage.db import Connection, DbBusy, DbError
 from coinacct.storage.events import ACQUISITIONS, DISPOSALS, Choice, Stored
+from coinacct.storage.tracing import Linked, TrackingStart
 from coinacct.tax import engine
+from coinacct.tax import tracing as engine_tracing
 from coinacct.tax.engine import (
     Acquisition,
     Allocation,
+    Coin,
     Disposal,
     Event,
     GiftGiven,
     Method,
     MissingLots,
     Moved,
+    OpeningBasisAdded,
+    OpeningMismatch,
     Pick,
     Result,
+    Spent,
     Transfer,
     UnknownBasis,
     Untraced,
+    Wallet,
+    WalletTx,
 )
 
 # the engine's result types are re-exported for the API, which imports only services (architecture §2)
@@ -67,6 +117,7 @@ __all__ = [
     "MissingLots",
     "Moved",
     "Run",
+    "Unchecked",
     "UnknownBasis",
     "Untraced",
     "automatic_accounts",
@@ -74,7 +125,12 @@ __all__ = [
     "ignored_choices",
     "refused",
     "standing_methods",
+    "traced_wallets",
 ]
+
+DEFAULT_CONFIRMATIONS: Final = settings.DEFAULT_CONFIRMATIONS  # T-207's default, until the user sets one
+ALLOWANCE: Final = timedelta(hours=2)  # a lot may enter this long after its output's block time (ADR 0041 §1)
+_TX: Final = "tx"  # a wallet transaction's engine id is its leaving event's, after this prefix
 
 type Chosen = Mapping[int, tuple[tuple[Choice, ...], datetime]]
 
@@ -101,7 +157,10 @@ _STALE: Final = re.compile(
     re.ASCII,
 )
 # the event an engine refusal names, as `str(id)` of a stored event (`engine_events`)
-_REFUSED: Final = re.compile(r"(?:event|acquisition|disposal|transfer|gift) '([1-9][0-9]{0,18})'", re.ASCII)
+# (a wallet transaction's, `tx` and its leaving event's id)
+_REFUSED: Final = re.compile(
+    r"(?:event|acquisition|disposal|transfer|gift|wallet tx) '(?:tx)?([1-9][0-9]{0,18})'", re.ASCII
+)
 
 
 def _stale_choice(error: engine.EngineError, chosen: Chosen, ignored: set[int]) -> int | None:
@@ -124,17 +183,320 @@ def refused(error: engine.EngineError) -> ImportRefused:
     )
 
 
+type Check = Literal[
+    "bad_link",
+    "identical_outputs",
+    "unconfirmed",
+    "no_transaction",
+    "shared_transaction",
+    "fee_mismatch",
+    "unpaid_output",
+    "other_method",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class Unchecked:
+    """Blocking: what the ledger's own checks of the chain data found (ADR 0041 §1, §3, §5; T-207),
+    naming the stored event. `bad_link`: its links were left out (`traced_wallets`).
+    `identical_outputs`: its links were left out, since an output they name shares value and script
+    with another linked output of its transaction, and more than one event, or one that isn't an
+    acquisition, links them (§3).
+    `unconfirmed`: the transaction it names has fewer confirmations than the user's threshold (`Chain`,
+    T-207). The rest are a spend from a self-custody account that can't be traced, so the account isn't
+    coin-traced in this run and its figures are FIFO's, provisionally: `no_transaction`, its transaction
+    isn't in the chain cache whole (the chain sync caches it once it is confirmed and the node has it,
+    `services.named_txs`); `shared_transaction`, another leaving event names its transaction (§3);
+    `fee_mismatch`, a deposit's or self-transfer's fee isn't its transaction's (ADR 0043);
+    `unpaid_output`, no output of its transaction would pay it (`_pays`), so the engine would refuse it
+    (§2); `other_method`, its wallet's recorded standing method isn't oldest-first (`specific`), which
+    coin tracing doesn't support yet (§3, "Other methods"), so the wallet isn't traced and uses its own
+    method, provisionally: each of its spends blocks, and so does each linked arrival into it and each
+    self-transfer into it from a traced wallet, so the wallet blocks whether or not it has spent yet."""
+
+    event: int
+    reason: Check
+
+
+@dataclass(frozen=True, slots=True)
+class Traced:
+    """The coin-traced wallets' part of the engine's input (`traced_wallets`)."""
+
+    wallets: dict[str, Wallet]  # every self-custody account the run traces, with its tracking start
+    coins: dict[int, tuple[Coin, ...]]  # each arrival's checked links, in the canonical order
+    spends: dict[int, Tx]  # each traced wallet's leaving event: the transaction it names
+    owners: Mapping[str, int]  # each of the user's scripts: the self-custody account that owns it
+    unchecked: tuple[Unchecked, ...]
+
+
+def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
+    """The one cached copy of `txid` with every input's spent output (`Tx.whole`), or None. The chain
+    sync's caching step asks again for a txid whose only copy isn't whole (`services.named_txs`)."""
+    copies = () if txid is None else txs.get(txid, ())
+    if len(copies) != 1 or not copies[0].whole:
+        return None
+    return copies[0]
+
+
+@dataclass(frozen=True, slots=True)
+class Chain:
+    """What the run reads besides the events, in their snapshot: the self-custody accounts, each named
+    txid's cached copies, the self-custody account that owns each of the user's scripts, the
+    self-custody accounts whose recorded standing method isn't oldest-first (ADR 0041 §3), and the
+    confirmation threshold, the `confirmations` setting (T-207)."""
+
+    self_custody: frozenset[int]
+    txs: Mapping[str, Sequence[Tx]]
+    owners: Mapping[str, int]
+    other_method: frozenset[int] = frozenset()
+    confirmations: int = DEFAULT_CONFIRMATIONS
+
+
+def traced_wallets(
+    stored: Sequence[Stored],
+    links: Mapping[int, Sequence[Linked]],
+    starts: Mapping[int, TrackingStart],
+    chain: Chain,
+) -> Traced:
+    """The wallets, links and spends the engine traces, checked against the chain cache (ADR 0041 §1,
+    §3, §5, §6). A spend that can't be traced leaves its account out, blocking (`_spends`). Refused: a
+    coin two cached spends name (T-207)."""
+    unchecked: list[Unchecked] = []
+    spends, left_out = _spends(stored, chain, unchecked)
+    by_id = {s.id: s.event for s in stored}
+    spent_txs = {tx.txid for tx in spends.values()}
+    arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
+    for event_id, held in sorted(links.items()):
+        e = by_id[event_id]
+        wallet = e.account if e.kind in ACQUISITIONS else e.to
+        if wallet is not None and wallet in chain.other_method:  # an untraced method: its arrivals block too
+            unchecked.append(Unchecked(event_id, "other_method"))
+            continue
+        if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
+            continue
+        tx = _one(chain.txs, held[0].link.txid) if held else None
+        # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
+        checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
+        if tx is None or checked is None:
+            unchecked.append(Unchecked(event_id, "bad_link"))
+            continue
+        arrivals[event_id] = (tx, held, checked)
+    same = _identical({i: (tx, held) for i, (tx, held, _) in arrivals.items()}, by_id)
+    coins: dict[int, tuple[Coin, ...]] = {}
+    for event_id, (tx, _, checked) in arrivals.items():
+        if event_id in same:
+            unchecked.append(Unchecked(event_id, "identical_outputs"))
+            continue
+        coins[event_id] = checked
+        if tx.confirmations < chain.confirmations:
+            unchecked.append(Unchecked(event_id, "unconfirmed"))
+    wallets = {
+        str(a): Wallet(None if a not in starts else starts[a].start)
+        for a in sorted(chain.self_custody - left_out)
+    }
+    blocked = tuple(sorted(unchecked, key=lambda u: (u.event, u.reason)))
+    return Traced(wallets, coins, spends, chain.owners, blocked)
+
+
+def _spends(
+    stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]
+) -> tuple[dict[int, Tx], set[int]]:
+    """Each spend from a self-custody account that can be traced, if every spend from that account can,
+    and the accounts left out. A spend can't be traced if its transaction isn't cached whole
+    (`no_transaction`), another leaving event names it (`shared_transaction`, ADR 0041 §3), it is a
+    deposit's or self-transfer's whose fee isn't the transaction's (`fee_mismatch`, ADR 0043), or no
+    output of the transaction would pay it (`unpaid_output`, §2: the engine refuses a leaving event on
+    no output); and none of a wallet's spends is traced if its recorded method isn't oldest-first
+    (`other_method`, §3): such a wallet is left out from the start, and a self-transfer into it from
+    a traced wallet blocks too. Each is listed in `unchecked`, as is the unconfirmed. Refused: a coin
+    two traced spends name (T-207)."""
+    found: dict[int, Tx] = {}
+    # a wallet whose method isn't oldest-first is never traced, whether or not it has spent yet (§3)
+    left_out: set[int] = set(chain.other_method & chain.self_custody)
+    _into_other_method(stored, chain, unchecked)
+    by_id = {s.id: s.event for s in stored}
+    for s in sorted(stored, key=lambda s: s.id):
+        e = s.event
+        if e.account not in chain.self_custody or e.kind in ACQUISITIONS:
+            continue
+        if e.account in chain.other_method:
+            left_out.add(e.account)
+            unchecked.append(Unchecked(s.id, "other_method"))
+            continue
+        tx = _one(chain.txs, e.txid)
+        if tx is None:
+            left_out.add(e.account)
+            unchecked.append(Unchecked(s.id, "no_transaction"))
+        else:
+            found[s.id] = tx
+    named = _leaving_events(stored, found)
+    for i, tx in found.items():
+        if len(named[tx.txid]) > 1:  # more than one leaving event, perhaps of several accounts (§3)
+            left_out.add(by_id[i].account)
+            unchecked.append(Unchecked(i, "shared_transaction"))
+        elif by_id[i].kind not in DISPOSALS and by_id[i].fee_sats != _fee(tx):
+            left_out.add(by_id[i].account)
+            unchecked.append(Unchecked(i, "fee_mismatch"))
+        elif not any(_pays(by_id[i], o, chain.owners) for o in tx.outputs):
+            left_out.add(by_id[i].account)
+            unchecked.append(Unchecked(i, "unpaid_output"))
+    spends = {i: tx for i, tx in found.items() if by_id[i].account not in left_out}
+    spent: set[str] = set()
+    for i, tx in spends.items():
+        outpoints = [_outpoint(vin.prevout) for vin in tx.inputs]
+        if spent.intersection(outpoints) or len(set(outpoints)) != len(outpoints):
+            raise ImportRefused("the chain cache spends one coin twice (T-207): sync again")
+        spent.update(outpoints)
+        if tx.confirmations < chain.confirmations:
+            unchecked.append(Unchecked(i, "unconfirmed"))
+    return spends, left_out
+
+
+def _into_other_method(stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]) -> None:
+    """Each self-transfer from a traced wallet into a wallet whose method isn't oldest-first blocks
+    (`other_method`, ADR 0041 §3): its lots go to a wallet coin tracing doesn't follow."""
+    for s in sorted(stored, key=lambda s: s.id):
+        e = s.event
+        if e.kind == "self_transfer" and e.to in chain.other_method and e.account not in chain.other_method:
+            unchecked.append(Unchecked(s.id, "other_method"))
+
+
+def _fee(tx: Tx) -> int:
+    """The transaction's fee: its inputs' value less its outputs'."""
+    return sum(vin.spent.sats for vin in tx.inputs if vin.spent is not None) - sum(o.sats for o in tx.outputs)
+
+
+def _identical(
+    arrivals: Mapping[int, tuple[Tx, Sequence[Linked]]], by_id: Mapping[int, events.Event]
+) -> set[int]:
+    """The arrivals linked to one of two or more outputs of a transaction that share value and script
+    (ADR 0041 §3), across events: the canonical order can't tell those outputs apart (§2.3), so the lots
+    they get may differ. Not when one acquisition links them all: its lots are one lot. The caller
+    checked each vout is its transaction's."""
+    linked: dict[tuple[str, int, str], dict[int, set[int]]] = {}  # (txid, value, script): vout's events
+    for event_id, (tx, held) in arrivals.items():
+        for h in held:
+            o = tx.outputs[h.link.vout]
+            linked.setdefault((tx.txid, o.sats, o.script_hex), {}).setdefault(h.link.vout, set()).add(
+                event_id
+            )
+    out: set[int] = set()
+    for by_vout in linked.values():
+        if len(by_vout) < 2:  # one output, however many events link it, is no ambiguity
+            continue
+        named = set().union(*by_vout.values())
+        if len(named) > 1 or by_id[min(named)].kind not in ACQUISITIONS:
+            out |= named
+    return out
+
+
+def _coins(
+    e: events.Event, wallet: int, held: Sequence[Linked], tx: Tx, owners: Mapping[str, int]
+) -> tuple[Coin, ...] | None:
+    """An arrival's links as the engine's coins, in the canonical order (ADR 0041 §2.3), or None if one
+    names an output that isn't its wallet's, has no value or is provably unspendable, the event names
+    another transaction, or the lot entered more than two hours after the output's block time (§1)."""
+    if e.txid not in (None, tx.txid) or tx.block_time is None:
+        return None
+    if e.at > datetime.fromtimestamp(tx.block_time, UTC) + ALLOWANCE:
+        return None
+    out: list[tuple[TxOut, Coin]] = []
+    for h in held:
+        if h.link.vout >= len(tx.outputs) or owners.get(tx.outputs[h.link.vout].script_hex) != wallet:
+            return None
+        o = tx.outputs[h.link.vout]
+        if o.sats == 0 or o.unspendable:  # no lots: none (ADR 0041 §2), or burned ones (§3)
+            return None
+        out.append((o, Coin(h.link.outpoint, h.link.sats, o.sats)))
+    out.sort(key=lambda p: (-p[0].sats, bytes.fromhex(p[0].script_hex), p[1].outpoint))
+    return tuple(c for _, c in out)
+
+
+def _wallet_tx(s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced) -> WalletTx:
+    """A traced wallet's spend as its transaction (ADR 0041 §2, §6): every input, in vin order, with its
+    owner among the user's accounts, and every output. An output of the user's is its owner's, and pays
+    a self-transfer when it is the destination's; any other output pays the event (a deposit's, to its
+    exchange account); one no event covers blocks in the engine. A zero-value output (an OP_RETURN, say)
+    pays no event, and is nobody's unless it is the user's. A provably unspendable output with value is
+    nobody's even on the user's script: its sats are burned, so it blocks as an unclassified output."""
+    e = s.event
+    inputs = tuple(
+        Spent(_outpoint(i.prevout), i.spent.sats, _owner(traced.owners, i.spent))
+        for i in tx.inputs
+        if i.prevout is not None and i.spent is not None  # always: `_one` checked them
+    )
+    outputs = []
+    for vout, o in enumerate(tx.outputs):
+        owner = traced.owners.get(o.script_hex)
+        kind: engine_tracing.AccountKind | None = None
+        pays = leaving.id if _pays(e, o, traced.owners) else None
+        if owner is not None and not o.unspendable:  # burned sats are no coin, even on the user's script
+            account, kind = str(owner), "self_custody"
+        elif pays is not None and e.kind == "deposit":
+            account, kind = str(e.to), "custodial"
+        else:  # a disposal's, or nobody's: a zero-value output, or a self-transfer's to someone else
+            account = None
+        outputs.append(engine_tracing.Output(vout, o.sats, bytes.fromhex(o.script_hex), account, pays, kind))
+    return WalletTx(
+        f"{_TX}{s.id}", leaving.account, leaving.on, leaving.at, tx.txid, inputs, tuple(outputs), leaving
+    )
+
+
+def _leaving_events(stored: Sequence[Stored], found: Mapping[int, Tx]) -> dict[str, list[int]]:
+    """The leaving events naming each found spend's transaction: the spends themselves, and any other
+    leaving event with that txid, an exchange's sale or withdrawal say (ADR 0041 §3)."""
+    named: dict[str, list[int]] = {}
+    for i, tx in found.items():
+        named.setdefault(tx.txid, []).append(i)
+    for s in stored:
+        txid = s.event.txid
+        if s.id not in found and s.event.kind not in ACQUISITIONS and txid is not None and txid in named:
+            named[txid].append(s.id)
+    return named
+
+
+def _pays(e: events.Event, o: TxOut, owners: Mapping[str, int]) -> bool:
+    """Whether output `o` pays leaving event `e` (`_wallet_tx`): a self-transfer's is the destination's,
+    a disposal's or deposit's nobody's the user records. A zero-value output pays none
+    (`tracing.check_outputs`), and nor does a provably unspendable one (an OP_RETURN with value, say):
+    its sats are burned, so they are no sale's, spend's or deposit's, and it blocks as an unclassified
+    output (ADR 0041 §3)."""
+    if o.sats == 0 or o.unspendable:
+        return False
+    owner = owners.get(o.script_hex)
+    if owner is not None:
+        return e.kind == "self_transfer" and owner == e.to
+    return e.kind in DISPOSALS or e.kind == "deposit"
+
+
+def _outpoint(prevout: Outpoint | None) -> str:
+    return "" if prevout is None else f"{prevout.txid}:{prevout.vout}"  # never None: `_one` checked it
+
+
+def _owner(owners: Mapping[str, int], spent: TxOut) -> str | None:
+    owner = owners.get(spent.script_hex)
+    return None if owner is None else str(owner)
+
+
 def engine_events(
-    stored: Sequence[Stored], chosen: Chosen, zone: ZoneInfo, ignored: frozenset[int] = frozenset()
+    stored: Sequence[Stored],
+    chosen: Chosen,
+    zone: ZoneInfo,
+    ignored: frozenset[int] = frozenset(),
+    traced: Traced | None = None,
 ) -> list[Event]:
     """The engine's input for `stored` (in the order of their moments), with their choices of lots. An
-    event in `ignored` (`ignored_choices`) takes its account's standing method, whatever choice is stored."""
+    event in `ignored` (`ignored_choices`) takes its account's standing method, whatever choice is stored.
+    With `traced`, an arrival carries its checked links, and a traced wallet's spend goes as its
+    `WalletTx`, choosing no lots."""
     out: list[Event] = []
+    coins = {} if traced is None else traced.coins
+    spends = {} if traced is None else traced.spends
     for s in sorted(stored, key=lambda s: (s.event.at, s.id)):
         e = s.event
         on = e.at.astimezone(zone).date()
         ident, account = str(s.id), str(e.account)
-        choice = None if s.id in ignored else chosen.get(s.id)
+        choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
         identified_at = None if choice is None else choice[1]
         if e.kind in ACQUISITIONS:
@@ -149,29 +511,33 @@ def engine_events(
                     e.fmv,
                     e.donor_acquired,
                     e.donor_always_long,
+                    coins.get(s.id, ()),
                 )
             )
-        elif e.kind in DISPOSALS:
+            continue
+        leaving: Disposal | Transfer
+        if e.kind in DISPOSALS:
             if e.usd is None:  # pragma: no cover - the storage layer requires the proceeds
                 raise engine.EngineError(f"event {ident!r}: a disposal names its proceeds")
-            out.append(Disposal(ident, account, on, e.at, e.kind, e.sats, e.usd, picks, identified_at))  # type: ignore[arg-type]
+            leaving = Disposal(ident, account, on, e.at, e.kind, e.sats, e.usd, picks, identified_at)  # type: ignore[arg-type]
         else:
-            out.append(
-                Transfer(
-                    ident,
-                    account,
-                    str(e.to),
-                    on,
-                    e.at,
-                    e.kind,  # type: ignore[arg-type]  # one of the engine's transfer kinds
-                    e.sats,
-                    e.fee_sats,
-                    picks,
-                    identified_at,
-                    e.missing_basis,
-                    e.missing_acquired,
-                )
+            leaving = Transfer(
+                ident,
+                account,
+                str(e.to),
+                on,
+                e.at,
+                e.kind,  # type: ignore[arg-type]  # one of the engine's transfer kinds
+                e.sats,
+                e.fee_sats,
+                picks,
+                identified_at,
+                e.missing_basis,
+                e.missing_acquired,
+                coins.get(s.id, ()),
             )
+        tx = spends.get(s.id)
+        out.append(leaving if tx is None or traced is None else _wallet_tx(s, leaving, tx, traced))
     return out
 
 
@@ -187,17 +553,41 @@ def standing_methods(tax_accounts: Sequence[accounts.TaxAccount]) -> dict[str, M
     return {str(a.id): "fifo" for a in tax_accounts if a.standing_method == "fifo"}
 
 
+type Blocking = MissingLots | UnknownBasis | Untraced | OpeningMismatch | OpeningBasisAdded | Unchecked
+
+
 @dataclass(frozen=True, slots=True)
 class Run:
     inputs: list[Event]
     result: Result
     automatic: tuple[int, ...]  # events whose stored choice wasn't used: automatic mode (ADR 0021 §1)
     stale: tuple[int, ...]  # events whose stored choice went stale and took the standing method: warn
+    traced: tuple[int, ...] = ()  # wallet spends whose stored choice wasn't used: the coins identify lots
+    unchecked: tuple[Unchecked, ...] = ()  # what the ledger's own chain checks block (`traced_wallets`)
 
     @property
     def ignored(self) -> tuple[int, ...]:
         """Every event whose stored choice of lots wasn't used."""
-        return tuple(sorted(self.automatic + self.stale))
+        return tuple(sorted(self.automatic + self.stale + self.traced))
+
+    @property
+    def blocking(self) -> tuple[Blocking, ...]:
+        """What blocks a report: the engine's, a wallet transaction's named by its leaving event, then
+        the ledger's own checks."""
+        return (
+            tuple(
+                replace(b, event=b.event.removeprefix(_TX)) if isinstance(b, Untraced) else b
+                for b in self.result.blocking
+            )
+            + self.unchecked
+        )
+
+    @property
+    def replay_stopped(self) -> str | None:
+        """The event the late choices' replay stopped at (ADR 0040), as `blocking` names it: a wallet
+        transaction's by its leaving event."""
+        stopped = self.result.replay_stopped
+        return None if stopped is None else stopped.removeprefix(_TX)
 
 
 class Ledger:
@@ -223,17 +613,21 @@ class Ledger:
                 automatic = automatic_accounts(tax_accounts)
                 try:
                     zone = settings.time_zone(reader)
+                    confirmations = settings.confirmations(reader)
                 except settings.SettingsError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
+                traced = _read_wallets(reader, stored, tax_accounts, confirmations)
                 reader.execute("COMMIT")
             finally:
                 reader.close()
-        unused = ignored_choices(stored, chosen, automatic)
+        # a traced wallet's lots come from its coins, not its mode: none of its choices is automatic's
+        unused = ignored_choices(stored, chosen, automatic - {int(w) for w in traced.wallets})
+        follow = tuple(sorted(i for i in chosen if i in traced.spends))
         ignored, stale = set(unused), set[int]()
         while True:  # at most once per stored choice; each run is a whole engine run, accepted
             try:
-                inputs = engine_events(stored, chosen, zone, frozenset(ignored))
-                result = engine.run(inputs, methods)
+                inputs = engine_events(stored, chosen, zone, frozenset(ignored), traced)
+                result = engine.run(inputs, methods, traced.wallets)
             except engine.EngineError as e:
                 event_id = _stale_choice(e, chosen, ignored)
                 if event_id is None:
@@ -241,4 +635,37 @@ class Ledger:
                 ignored.add(event_id)  # the stale choice takes the standing method, and is listed
                 stale.add(event_id)
                 continue
-            return Run(inputs, result, tuple(sorted(unused)), tuple(sorted(stale)))
+            return Run(inputs, result, tuple(sorted(unused)), tuple(sorted(stale)), follow, traced.unchecked)
+
+
+def _read_wallets(
+    reader: Connection,
+    stored: Sequence[Stored],
+    tax_accounts: Sequence[accounts.TaxAccount],
+    confirmations: int,
+) -> Traced:
+    """The tracking starts, links and chain data `traced_wallets` checks, in the reader's snapshot, with
+    the confirmation threshold read there too (T-207). A damaged record or cached row is refused with
+    its remedy (T-408)."""
+    self_custody = frozenset(a.id for a in tax_accounts if a.kind == "self_custody")
+    other_method = frozenset(
+        a.id for a in tax_accounts if a.id in self_custody and a.standing_method == "specific"
+    )
+    try:
+        starts = tracing.tracking_starts(reader)
+        links = tracing.all_links(reader, stored)
+        owners = {
+            a.script_hex: a.tax_account_id for a in accounts.addresses(reader) if a.tax_account_id is not None
+        }
+        named = {s.event.txid for s in stored if s.event.account in self_custody and s.event.txid is not None}
+        named |= {h.link.txid for held in links.values() for h in held}
+        txs = {txid: tuple(chain_cache.cached_txs(reader, txid)) for txid in sorted(named)}
+    except tracing.TracingError as e:  # fixed messages, the remedy for damage (T-408)
+        raise ImportRefused(str(e)) from None
+    except DbBusy:
+        raise
+    except DbError as e:  # the chain cache's fixed messages name the remedy (T-207, T-408)
+        raise ImportRefused(str(e)) from None
+    return traced_wallets(
+        stored, links, starts, Chain(self_custody, txs, owners, other_method, confirmations)
+    )

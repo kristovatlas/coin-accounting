@@ -23,6 +23,7 @@ from coinacct.services import chain_sync, jobs
 from coinacct.services.discovery import Grown
 from coinacct.services.jobs import JobWorker, State, TipPoller
 from coinacct.services.lifecycle import DEADLINE_SECONDS
+from coinacct.services.named_txs import NamedTxs
 from coinacct.storage import chain_cache as cc
 from coinacct.storage.chain_state import Tip, last_tip, record_chain
 from coinacct.storage.datadir import open_data_dir
@@ -579,3 +580,29 @@ def test_discovery_gets_the_unfinished_subjects(
     cancelled.set()
     poller._sync(cancelled)  # cancelled before the sync: nothing runs
     assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    ("named", "again"),
+    [
+        (NamedTxs(cached=1, left=1), True),  # the bound left some: sync again at the next poll
+        (NamedTxs(not_found=1, left=1), False),  # no progress: wait for the next tip
+        (NamedTxs(cached=1), False),
+        (None, False),
+    ],
+)
+def test_a_sync_that_left_named_transactions_uncached_is_queued_again_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, named: NamedTxs | None, again: bool
+) -> None:
+    """More transactions events name than one sync caches (`services.named_txs`'s bound, #372): the next
+    poll syncs again, tip moved or not, while each sync makes progress."""
+    result = chain_sync.SyncResult(None, Tip(bh(500), 500), True, named=named)
+    monkeypatch.setattr(chain_sync, "sync", lambda *a: result)
+    w = JobWorker()
+    w.start()
+    poller = TipPoller(Node(500), conn, w, lambda: [], interval=3600)
+    first = poller.poll()
+    assert first is not None
+    wait_for(lambda: w.job(first).state is State.DONE)  # type: ignore[union-attr]
+    assert (poller.poll() is not None) is again
+    w.stop()
