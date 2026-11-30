@@ -245,7 +245,8 @@ class MakefileOverrideTests(unittest.TestCase):
         ini = configparser.ConfigParser()
         ini.read(backend / "mutation-pytest.ini")
         addopts = ini.get("pytest", "addopts").split()
-        for opt in ("no:pastebin", "no:cacheprovider", "--strict-markers", "hypothesis.extra.pytestplugin"):
+        for opt in ("no:pastebin", "no:cacheprovider", "--strict-markers", "hypothesis.extra.pytestplugin",
+                    "--hypothesis-seed=0"):
             with self.subTest(opt=opt):
                 self.assertIn(opt, addopts)
         self.assertFalse(ini.has_option("pytest", "pythonpath"))
