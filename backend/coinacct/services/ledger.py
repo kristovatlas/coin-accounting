@@ -86,15 +86,16 @@ run (THREAT_MODEL T-501, T-507, T-508).
     wallet without a start (it blocks already), an output its links cover whole (its arrival brings its
     lots, moved to just before its transaction where it is recorded after it, ADR 0046 §3, `_moves`), and a
     zero-value output. An output its links cover only in part goes to the engine whole: the engine takes the
-    linked sats from the arrivals' lots, and the rest draws or blocks as an unlinked coin's (#293). Not
-    passed: such a coin from a transaction spending the user's own coins (from a wallet left out of the run,
-    whose spend blocks already); spending its part blocks as `uncovered`. A transaction the cache can't
-    vouch for yet (not cached in the sync's block, not positioned, or not paying what the sync recorded),
-    one below the confirmation threshold (ADR 0041 §5), a wallet with a method tracing doesn't support (§3),
-    two identical outputs to the wallet, or a crossing (of its own wallet's events only) or date change
-    blocks (`UncheckedCoin`), and the wallet is left out. A provably unspendable output is burned, never a
-    coin. Not yet checked: that the chain sync's scan reaches the reference tip for every script of the
-    wallet; a coin in a range not scanned yet isn't seen until it is (#465).
+    linked sats from the arrivals' lots, and the rest draws or blocks as an unlinked coin's (#293); one the
+    scan hasn't recorded blocks (`unscanned_output`). Not passed: such a coin from a transaction spending
+    the user's own coins (from a wallet left out of the run, whose spend blocks already); spending its part
+    blocks as `uncovered`. A transaction the cache can't vouch for yet (not cached in the sync's block, not
+    positioned, or not paying what the sync recorded), one below the confirmation threshold (ADR 0041 §5), a
+    wallet with a method tracing doesn't support (§3), two identical outputs to the wallet, or a crossing
+    (of its own wallet's events only) or date change blocks (`UncheckedCoin`), and the wallet is left out. A
+    provably unspendable output is burned, never a coin. Not yet checked: that the chain sync's scan reaches
+    the reference tip for every script of the wallet; a coin in a range not scanned yet isn't seen until it
+    is (#465).
 
   - **wallet transactions no stored event names** (§2, `_unnamed`): a consolidation, or an unrecorded
     spend, goes to the engine as a wallet transaction with no leaving event.
@@ -604,8 +605,8 @@ class _Receipt:
 def _covered(chain: Chain, links: Mapping[int, Sequence[Linked]]) -> set[str]:
     """The linked outputs their links cover whole (links over a coin's value block as bad links): their
     arrivals account for them. One its links cover only in part is left out, to be checked and passed as
-    a receipt (§4, #293), judged by its cached copy's value, else by the sync's row: so a partly linked
-    output the scan hasn't recorded blocks its transaction as `unscanned_output`."""
+    a receipt (§4, #293), judged by its cached copy's value, else by the sync's row: a partly linked
+    output the scan hasn't recorded blocks its transaction as `unscanned_output` (`_unrecorded_parts`)."""
     cover: dict[str, int] = {}
     for held in links.values():
         for h in held:
@@ -617,6 +618,37 @@ def _covered(chain: Chain, links: Mapping[int, Sequence[Linked]]) -> set[str]:
         if len(copies) == 1 and vout.isdigit() and int(vout) < len(copies[0].outputs):
             value[outpoint] = copies[0].outputs[int(vout)].sats
     return {o for o, n in cover.items() if o not in value or n >= value[o]}
+
+
+def _block_unrecorded_parts(
+    chain: Chain,
+    links: Mapping[int, Sequence[Linked]],
+    linked: Set[str],
+    started: frozenset[int],
+    blocks: _Blocks,
+) -> None:
+    """Block each `(txid, account)` with an output its links cover only in part that the sync has no row
+    for, whatever else it recorded of the transaction: its cached copy pays it to a self-custody account,
+    so its uncovered part would hold no lot (§4, #293). The scan hasn't reached it (a script added after
+    it passed that block): it blocks as `unscanned_output`, and the wallet is left out. Left out, as for
+    receipts: a wallet already left out or without a start (unless its method is one tracing doesn't
+    support), and a transaction that spends the user's own coins."""
+    recorded = {f"{r.txid}:{r.vout}" for r in chain.receipts}
+    out: set[tuple[str, int]] = set()
+    for outpoint in {h.link.outpoint for held in links.values() for h in held} - linked - recorded:
+        txid, _, vout = outpoint.partition(":")
+        copies = chain.txs.get(txid, ())
+        if len(copies) != 1 or not vout.isdigit() or int(vout) >= len(copies[0].outputs):
+            continue
+        tx = copies[0]
+        if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
+            continue
+        owner = chain.owners.get(tx.outputs[int(vout)].script_hex)
+        if owner is not None and owner in chain.self_custody:
+            out.add((txid, owner))
+    for txid, account in sorted(out):
+        if account not in blocks.left_out and (account in started or account in chain.other_method):
+            blocks.add(UncheckedCoin(account, txid, "unscanned_output"), account)
 
 
 def _receipts(
@@ -635,6 +667,7 @@ def _receipts(
     an unrecorded receipt, as an unlinked coin's does (§4, #293). One the cache can't vouch
     for, or below the confirmation threshold, blocks, and its wallet is left out (`UncheckedCoin`)."""
     linked = _covered(chain, links)
+    _block_unrecorded_parts(chain, links, linked, started, blocks)
     groups: dict[tuple[str, int], list[Receipt]] = {}
     for r in chain.receipts:
         groups.setdefault((r.txid, r.account), []).append(r)

@@ -861,3 +861,40 @@ def test_a_row_understating_a_partly_linked_output_blocks_as_a_cache_mismatch_29
     _bought(conn, chain, 2_000, 2_000)
     run = ledger.run()
     assert UncheckedCoin(chain.wallet, h(50), "cache_mismatch") in run.unchecked
+
+
+def test_a_partly_linked_output_in_a_transaction_the_scan_recorded_nothing_of_blocks_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """No row for the transaction at all (the scan hasn't reached its block for this script), but it's
+    cached and a link covers its output in part: the ledger can see the shortfall, so it blocks."""
+    conn, ledger = db
+    chain.tx(
+        h(50),
+        120,
+        ARRIVED,
+        ((Outpoint(h(98), 0), TxOut(9_000, STRANGER, KEYHASH)),),
+        (TxOut(3_000, WALLET_SCRIPT, KEYHASH), TxOut(5_990, STRANGER, KEYHASH)),
+    )
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert UncheckedCoin(chain.wallet, h(50), "unscanned_output") in run.unchecked
+    assert received(run) == []
+
+
+def test_a_partly_linked_output_of_a_spend_of_the_users_own_coin_isnt_blocked_as_unscanned_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A transaction spending the user's own coin isn't a receipt from outside (the residual: its leaving
+    event's checks cover it, or its wallet blocks already), so no row is missing for it."""
+    conn, ledger = db
+    chain.tx(
+        h(50),
+        120,
+        ARRIVED,
+        ((Outpoint(h(98), 0), TxOut(9_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(3_000, WALLET_SCRIPT, KEYHASH), TxOut(5_990, STRANGER, KEYHASH)),
+    )
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert not [u for u in run.unchecked if isinstance(u, UncheckedCoin) and u.reason == "unscanned_output"]
