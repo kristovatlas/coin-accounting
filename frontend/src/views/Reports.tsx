@@ -8,15 +8,22 @@
 // USD amounts are the API's exact-cent text, shown as given, and sats go through `btc`'s integer
 // arithmetic.
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+// Exports (ADR 0045, architecture §6): each built report can be saved to the data directory's exports
+// folder, on the volume, or downloaded; a download first warns that the browser saves it outside the
+// volume, usually in plain Downloads (T-108, R-5), and goes ahead only when the user confirms.
 
 import {
   type AuditTrail,
   type Blocking,
   btc,
   type Built,
+  downloadExport,
+  type ExportFormat,
+  type ExportWhich,
   type Envelope,
   type Form8949,
   getAuditTrail,
+  saveExport,
   getHoldingsReport,
   getIncomeReport,
   getReport8949,
@@ -79,6 +86,8 @@ function blocking(b: Blocking): string {
         : `Event ${b.event} can't be traced: ${b.reason}`;
     case "reorged":
       return `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
+    default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
+      return `Blocked: ${(b as { kind: string }).kind}.`;
   }
 }
 
@@ -172,8 +181,90 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
   );
 }
 
+/** A report's export buttons: save to the volume, or download after the destination warning. */
+function ExportControls(props: { session: string; which: ExportWhich; year: string; formats: ExportFormat[] }) {
+  const [format, setFormat] = useState<ExportFormat>(props.formats[0] ?? "csv");
+  const [confirming, setConfirming] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const run = async (task: () => Promise<string>) => {
+    setWorking(true);
+    setNote(null);
+    try {
+      setNote(await task());
+    } catch (e) {
+      setNote(message(e));
+    } finally {
+      setWorking(false);
+    }
+  };
+  const save = () =>
+    run(async () => {
+      const { name } = await saveExport(props.session, props.which, props.year, format);
+      return `Saved as ${name} in the exports folder of the data directory.`;
+    });
+  const download = () =>
+    run(async () => {
+      setConfirming(false);
+      const { name, blob } = await downloadExport(props.session, props.which, props.year, format);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name;
+      link.click();
+      URL.revokeObjectURL(url);
+      return `Downloaded as ${name}.`;
+    });
+  return (
+    <div className="report-export">
+      {props.formats.length > 1 && (
+        <select
+          autoComplete="off"
+          className="export-format"
+          value={format}
+          onChange={(e) => setFormat(e.target.value as ExportFormat)}
+        >
+          {props.formats.map((f) => (
+            <option key={f} value={f}>
+              {f.toUpperCase()}
+            </option>
+          ))}
+        </select>
+      )}{" "}
+      <button className="export-save" type="button" disabled={working} onClick={() => void save()}>
+        Save to the data folder
+      </button>{" "}
+      <button className="export-download" type="button" disabled={working} onClick={() => setConfirming(true)}>
+        Download…
+      </button>
+      {confirming && (
+        <div className="report-warning export-confirm">
+          <p>
+            The browser saves a download where it saves every download, usually your Downloads folder. That is
+            outside the encrypted data volume, so anyone who can read that disk can read this report. Saving to the
+            data folder keeps it on the volume.
+          </p>
+          <button className="export-confirm-download" type="button" onClick={() => void download()}>
+            Download anyway
+          </button>{" "}
+          <button className="export-cancel" type="button" onClick={() => setConfirming(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {note !== null && <p className="export-note">{note}</p>}
+    </div>
+  );
+}
+
 /** One report: its warnings and envelope, then its figures, or what blocks it. */
-function ReportSection<T>(props: { id: string; title: string; report: Report<T>; children: (r: Built & T) => ReactNode }) {
+function ReportSection<T>(props: {
+  id: string;
+  title: string;
+  report: Report<T>;
+  exports?: ReactNode;
+  children: (r: Built & T) => ReactNode;
+}) {
   const r = props.report;
   return (
     <section id={props.id} className="report">
@@ -194,6 +285,7 @@ function ReportSection<T>(props: { id: string; title: string; report: Report<T>;
       ) : (
         <>
           <Notices r={r} />
+          {props.exports}
           {props.children(r as Built & T)}
         </>
       )}
@@ -298,6 +390,7 @@ function MovementEntry({ m }: { m: Movement }) {
       <p>
         <strong>
           Event {m.event}, {m.kind}
+          {m.leaving_kind !== undefined && ` (${m.leaving_kind})`}
         </strong>{" "}
         on {m.on}, account #{m.account}, {btc(m.sats)} BTC
       </p>
@@ -387,10 +480,14 @@ export function Reports({ session }: { session: string }) {
               on them.
             </p>
           )}
-          <ReportSection id="report-8949" title={`Form 8949, ${loaded.year}`} report={loaded.f8949}>
+          <ReportSection
+            exports={<ExportControls session={session} which="8949" year={loaded.year} formats={["csv"]} />}
+            id="report-8949" title={`Form 8949, ${loaded.year}`} report={loaded.f8949}>
             {(r) => <Form8949View r={r} />}
           </ReportSection>
-          <ReportSection id="report-income" title={`Income, ${loaded.year}`} report={loaded.income}>
+          <ReportSection
+            exports={<ExportControls session={session} which="income" year={loaded.year} formats={["csv"]} />}
+            id="report-income" title={`Income, ${loaded.year}`} report={loaded.income}>
             {(r) => (
               <table>
                 <thead>
@@ -420,7 +517,9 @@ export function Reports({ session }: { session: string }) {
               </table>
             )}
           </ReportSection>
-          <ReportSection id="report-summary" title={`Year summary, ${loaded.year}`} report={loaded.summary}>
+          <ReportSection
+            exports={<ExportControls session={session} which="summary" year={loaded.year} formats={["csv"]} />}
+            id="report-summary" title={`Year summary, ${loaded.year}`} report={loaded.summary}>
             {(r) => (
               <table>
                 <thead>
@@ -445,7 +544,9 @@ export function Reports({ session }: { session: string }) {
               </table>
             )}
           </ReportSection>
-          <ReportSection id="report-holdings" title={`Lots held at the end of ${loaded.year}`} report={loaded.holdings}>
+          <ReportSection
+            exports={<ExportControls session={session} which="holdings" year={loaded.year} formats={["csv"]} />}
+            id="report-holdings" title={`Lots held at the end of ${loaded.year}`} report={loaded.holdings}>
             {(r) => (
               <table>
                 <caption>As of {r.as_of}, without a price</caption>
@@ -483,9 +584,26 @@ export function Reports({ session }: { session: string }) {
               </table>
             )}
           </ReportSection>
-          <ReportSection id="report-audit-trail" title={`Audit trail, ${loaded.year}`} report={loaded.trail}>
+          <ReportSection
+            exports={<ExportControls session={session} which="audit-trail" year={loaded.year} formats={["csv", "json"]} />}
+            id="report-audit-trail" title={`Audit trail, ${loaded.year}`} report={loaded.trail}>
             {(r) => (
               <>
+                {r.pool.length > 0 && (
+                  <div className="report-warning audit-pool">
+                    <p>
+                      Some lots are on no coin at the end of {r.tax_year}: probably a duplicate purchase or an
+                      unrecorded sale (ADR 0041 §4). Check these accounts&apos; events.
+                    </p>
+                    <ul>
+                      {r.pool.map((p) => (
+                        <li key={`${p.account}:${p.lot}`}>
+                          Account #{p.account}: lot {p.lot}, {btc(p.sats)} BTC
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {r.movements.length === 0 ? (
                   <p>No events in {r.tax_year}.</p>
                 ) : (

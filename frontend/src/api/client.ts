@@ -526,6 +526,7 @@ export type HoldingsReport = {
 export type Pick = { lot: string; sats: number };
 export type Movement = {
   kind: string;
+  leaving_kind?: string; // a coin-traced wallet's transaction: its leaving event's kind (ADR 0041 §2)
   event: number;
   account: number;
   on: string;
@@ -551,7 +552,10 @@ export type Movement = {
   standing_order: boolean;
   txid: string | null;
 };
-export type AuditTrail = { tax_year: number; movements: Movement[]; not_recorded: string[] };
+// `pool`: a coin-traced wallet's lots on no coin at the year's end, probably a duplicate buy or an
+// unrecorded sale (ADR 0041 §4)
+export type PoolLot = { account: number; lot: string; sats: number };
+export type AuditTrail = { tax_year: number; movements: Movement[]; pool: PoolLot[]; not_recorded: string[] };
 /** A report as a route returns it: the envelope, and either its figures or what blocks it. */
 export type Report<T> = Envelope & (Blocked | (Built & T));
 
@@ -568,3 +572,41 @@ export const getHoldingsReport = (session: string, year: string) =>
   call<Report<HoldingsReport>>(session, "GET", `/api/reports/holdings?as_of=${encodeURIComponent(`${year}-12-31`)}`);
 export const getAuditTrail = (session: string, year: string) =>
   call<Report<AuditTrail>>(session, "GET", `/api/reports/audit-trail?year=${encodeURIComponent(year)}`);
+
+// --- Report exports (services/exports; PLAN §8, M7, ADR 0045, architecture §6, T-108, T-702) ------------
+
+export type ExportWhich = "8949" | "income" | "summary" | "holdings" | "audit-trail";
+export type ExportFormat = "csv" | "json";
+/** A tax year's export; holdings are the lots held on its last day, December 31. */
+export const exportBody = (which: ExportWhich, year: string, format: ExportFormat) =>
+  which === "holdings" ? { as_of: `${year}-12-31`, format } : { year, format };
+const EXPORT_BLOCKED = "This report is blocked, so it can't be exported. Resolve what it shows first.";
+const EXPORT_NAME = /^attachment; filename="([a-z0-9][a-z0-9._-]{0,99}\.(?:csv|json))"$/;
+
+/** Writes the export under the data directory's exports folder, on the volume; the file's name. */
+export async function saveExport(session: string, which: ExportWhich, year: string, format: ExportFormat) {
+  try {
+    return await call<{ name: string }>(session, "POST", `/api/exports/${which}`, exportBody(which, year, format));
+  } catch (e) {
+    throw e instanceof ApiError && e.status === 409 ? new ApiError(409, EXPORT_BLOCKED) : e;
+  }
+}
+
+/** The export as a file for the browser to save: a POST with the bearer header, never a GET link
+ * (architecture §6, T-108). The name is the app's own, checked before it is used. */
+export async function downloadExport(session: string, which: ExportWhich, year: string, format: ExportFormat) {
+  const response = await fetch(`/api/exports/${which}/download`, {
+    method: "POST",
+    headers: { ...auth(session), "Content-Type": "application/json" },
+    body: JSON.stringify(exportBody(which, year, format)),
+  });
+  if (response.status === 401) throw new SessionError("The session was not accepted. Restart the app.");
+  if (response.status === 409) throw new ApiError(409, EXPORT_BLOCKED);
+  if (!response.ok) {
+    const data: unknown = await response.json().catch(() => ({}));
+    const error = (data as { error?: unknown }).error;
+    throw new ApiError(response.status, typeof error === "string" ? error : `The app refused (${response.status}).`);
+  }
+  const name = EXPORT_NAME.exec(response.headers.get("Content-Disposition") ?? "")?.[1] ?? `export.${format}`;
+  return { name, blob: await response.blob() };
+}
