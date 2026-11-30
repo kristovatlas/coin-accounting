@@ -17,7 +17,7 @@ import pytest
 from coinacct.chain import reorg, txs
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.rpc import RpcCallError, RpcTransportError
-from coinacct.services import chain_sync
+from coinacct.services import chain_sync, named_txs
 from coinacct.services.named_txs import MAX_CALLS, MAX_FETCHES, NamedTxs, cache_named, named_txids
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
@@ -645,6 +645,30 @@ def test_each_cached_transaction_gets_its_position_and_one_block_is_asked_once(
     assert [c for c in chain.calls if c.startswith("block ")] == [f"block {bh(400)}"]  # once for both
     assert (cc.position(conn, LINKED, bh(400)), cc.position(conn, SPEND, bh(400))) == (1, 2)
     assert named_txids(conn) == []
+
+
+def test_a_step_keeps_only_its_batchs_positions_from_a_block_list_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A block's list can hold 100,000 txids: the step keeps the positions of the txids it may ask
+    about and drops the rest, so what it holds stays one position per txid of its batch."""
+    chain = FakeChain(monkeypatch)
+    crowd = [f"{n:064x}" for n in range(10_000, 10_500)]  # other transactions in the same block
+    chain.block_txids = lambda rpc, blockhash: (COINBASE, *crowd, *listed(blockhash, chain.known)[1:])  # type: ignore[method-assign]
+    monkeypatch.setattr(txs, "block_txids", chain.block_txids)
+    steps: list[named_txs._Calls] = []
+    real = named_txs._Calls
+
+    def kept(budget: int, batch: Any = ()) -> named_txs._Calls:
+        steps.append(real(budget, batch))
+        return steps[-1]
+
+    monkeypatch.setattr(named_txs, "_Calls", kept)
+    assert cache_named(NO_RPC, conn) == NamedTxs(cached=2)
+    (step,) = steps
+    # each block: the batch's own txid only, at its place after the crowd
+    assert step.blocks == {bh(400): {LINKED: 501}, bh(450): {SPEND: 501}}
+    assert (cc.position(conn, LINKED, bh(400)), cc.position(conn, SPEND, bh(450))) == (501, 501)
 
 
 def test_a_block_that_left_the_active_chain_gives_no_position_t207(

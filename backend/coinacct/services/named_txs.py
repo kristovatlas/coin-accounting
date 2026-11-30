@@ -12,8 +12,9 @@ of every chain sync (`services.chain_sync.sync`), caches the rest of what the le
   known: asking again could add nothing.
 - **Positions (ADR 0046 §5):** the ledger orders chain events by height, then position in the block.
   Once a named transaction is cached, each copy whose position isn't known yet gets it from its
-  block's txid list (`txs.block_txids`, one `getblock` per distinct block in a step, kept for the
-  rest of the step), stored against the cache's reference tip (`storage.chain_cache.put_position`).
+  block's txid list (`txs.block_txids`, one `getblock` per distinct block in a step; the step keeps
+  only the positions of its own batch's txids, T-205), stored against the cache's reference tip
+  (`storage.chain_cache.put_position`).
   A block that left the active chain is skipped (`not_found`); a list without the transaction, or a
   position the cache refuses, is `refused`. A copy
   missing spent outputs (one an older graph view cached as Core sent it) is asked for again, and
@@ -52,7 +53,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -101,10 +102,13 @@ class NamedTxs:
 class _Calls:
     """The node calls a step has left (`MAX_CALLS`, T-205), counted as `chain/` makes them."""
 
-    def __init__(self, budget: int) -> None:
+    def __init__(self, budget: int, batch: Collection[str] = ()) -> None:
         self.budget = budget
         self.left = budget
-        self.blocks: dict[str, tuple[str, ...]] = {}  # each block's txids, asked once a step
+        self.batch = frozenset(batch)  # the txids this step may ask about
+        # each block asked this step: the positions of the batch's txids it lists, and no others, so a
+        # step holds at most one position per txid however long the blocks' lists are (T-205)
+        self.blocks: dict[str, dict[str, int]] = {}
 
     def spend(self, n: int) -> None:
         self.left -= n
@@ -186,7 +190,7 @@ def cache_named(
     start = 0 if tip is None else (tip.height * limit) % len(wanted)
     order = wanted[start:] + wanted[:start]
     counts: Counter[str] = Counter()
-    budget = _Calls(calls)
+    budget = _Calls(calls, order[:limit])
     asked = 0
     stopped = False
     try:
@@ -262,18 +266,19 @@ def _place(  # noqa: PLR0911, PLR0913 - one outcome per way it can end; as `_one
                 return "budget", tip
             budget.spend(BLOCK_CALLS)
             try:
-                blocks[blockhash] = txs.block_txids(rpc, blockhash)
+                keep = budget.batch | {txid}
+                blocks[blockhash] = {t: i for i, t in enumerate(txs.block_txids(rpc, blockhash)) if t in keep}
             except txs.StaleBlockError:
                 return "not_found", tip
             except txs.MalformedTxError as e:
                 log.warning("a block's transaction list was refused (%s); no position", type(e).__name__)
                 return "refused", tip
-        listed = blocks[blockhash]
-        if txid not in listed:
+        found = blocks[blockhash].get(txid)
+        if found is None:
             log.warning("a cached transaction isn't in its block's list; no position")
             return "refused", tip
         try:
-            chain_cache.put_position(conn, txid, blockhash, listed.index(txid), tip)
+            chain_cache.put_position(conn, txid, blockhash, found, tip)
         except chain_cache.StaleTipError:
             return "moved", tip
         except DbBusy:

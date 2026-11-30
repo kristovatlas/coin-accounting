@@ -28,7 +28,7 @@ import json
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 
 from coinacct.domain.chain import MAX_SATS, Outpoint, Tx, TxIn, TxOut, is_hash, is_hex
 from coinacct.storage.chain_state import Tip, last_tip, set_tip
@@ -204,6 +204,9 @@ def _completes(txid: str, blockhash: str, stored: str, new: str) -> bool:
     )
 
 
+MAX_POSITION: Final = 99_999  # the last index in the longest block list `chain.txs` takes (MAX_BLOCK_TXS)
+
+
 def put_position(conn: sqlite3.Connection, txid: str, blockhash: str, position: int, at: Tip) -> None:
     """Record where the cached transaction `txid` sits in block `blockhash` (its index in the block's
     transaction list, ADR 0046 §5), computed against tip `at`, which must still be the reference tip
@@ -216,8 +219,8 @@ def put_position(conn: sqlite3.Connection, txid: str, blockhash: str, position: 
         or not isinstance(position, int)
     ):
         raise ValueError("a position names a txid, a block hash and an index")
-    if position < 0:
-        raise ValueError("a position in a block is never negative")
+    if not 0 <= position <= MAX_POSITION:
+        raise ValueError("a position in a block is between 0 and the longest list's last index")
     with transaction(conn):
         row = conn.execute(
             "SELECT height, data, position FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
@@ -238,11 +241,17 @@ def put_position(conn: sqlite3.Connection, txid: str, blockhash: str, position: 
 
 def position(conn: sqlite3.Connection, txid: str, blockhash: str) -> int | None:
     """The cached transaction's position in its block, or None if it isn't cached there or the
-    position isn't known yet."""
+    position isn't known yet. A stored position `put_position` couldn't have written (0 for anything but
+    a coinbase, or not 0 for one) is refused (T-408); the schema refuses one out of range."""
     row = conn.execute(
-        "SELECT position FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
+        "SELECT data, position FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
     ).fetchone()
-    return None if row is None or row[0] is None else int(row[0])
+    if row is None or row[1] is None:
+        return None
+    found = int(row[1])  # m0018's CHECK holds it to 0..MAX_POSITION
+    if _decode(txid, blockhash, 1, str(row[0])).coinbase != (found == 0):
+        raise DbError("a cached transaction's stored position is damaged (T-408)")
+    return found
 
 
 def get_tx(conn: sqlite3.Connection, txid: str, blockhash: str) -> Tx | None:
