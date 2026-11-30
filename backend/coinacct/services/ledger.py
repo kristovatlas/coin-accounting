@@ -345,8 +345,10 @@ class Chain:
     confirmations: int = DEFAULT_CONFIRMATIONS
     # each named txid's one cached copy's block height and position, where known (ADR 0046 §5)
     places: Mapping[str, tuple[int, int]] = field(default_factory=dict)
-    zone: tzinfo = UTC  # the user's time zone, for a chain event's tax date (ADR 0046 §1)
     receipts: Sequence[Receipt] = ()  # every output the chain sync saw paying a self-custody script
+    # the user's time zone, for a chain event's tax date and the date check (ADR 0046 §1): required, so
+    # the check never runs in another zone than `engine_events`' tax dates
+    zone: tzinfo = field(kw_only=True)
 
 
 def traced_wallets(
@@ -1123,7 +1125,7 @@ def _read_wallets(
     stored: Sequence[Stored],
     tax_accounts: Sequence[accounts.TaxAccount],
     confirmations: int,
-    zone: tzinfo = UTC,
+    zone: tzinfo,
 ) -> Traced:
     """The tracking starts, links and chain data `traced_wallets` checks, in the reader's snapshot, with
     the confirmation threshold read there too (T-207). A damaged record or cached row is refused with
@@ -1167,5 +1169,5 @@ def _read_wallets(
         stored,
         links,
         starts,
-        Chain(self_custody, txs, owners, other_method, confirmations, places, zone, receipts),
+        Chain(self_custody, txs, owners, other_method, confirmations, places, receipts, zone=zone),
     )

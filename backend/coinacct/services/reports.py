@@ -327,12 +327,21 @@ def _payload(run: Run) -> str:
         "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
         "txids": _canonical(sorted(run.txids.items())),
         "reorged": _canonical(sorted(run.reorged)),
+        # sorted on keys that never compare None with a number (a `TypeError` would escape `_Unhashable`)
         "unchecked": _canonical(
-            sorted([u.event, u.reason, u.other] for u in run.unchecked if isinstance(u, Unchecked))
+            sorted(
+                ([u.event, u.reason, u.other] for u in run.unchecked if isinstance(u, Unchecked)),
+                key=lambda x: (x[0], x[1], -1 if x[2] is None else x[2]),
+            )
         ),
         "unchecked_coins": _canonical(
             sorted(
-                [u.account, u.txid, u.reason, u.other] for u in run.unchecked if isinstance(u, UncheckedCoin)
+                (
+                    [u.account, u.txid, u.reason, u.other]
+                    for u in run.unchecked
+                    if isinstance(u, UncheckedCoin)
+                ),
+                key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3]),
             )
         ),
         "wallets": None

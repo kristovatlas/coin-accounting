@@ -24,7 +24,7 @@ import pytest
 from coinacct.domain.version import APP_VERSION
 from coinacct.services import reports as service
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, Unchecked, run_upto
+from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, run_upto
 from coinacct.services.reports import Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
@@ -308,6 +308,32 @@ def test_the_input_hash_is_stable_across_runs_t503() -> None:
 )
 def test_the_input_hash_changes_when_any_input_changes_t503(changed: dict[str, object]) -> None:
     assert service.input_hash(_run(**changed)) != service.input_hash(_run())
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        UncheckedCoin(3, "cd" * 32, "no_transaction"),
+        UncheckedCoin(2, "ce" * 32, "no_transaction"),
+        UncheckedCoin(2, "cd" * 32, "identical_outputs"),
+        UncheckedCoin(2, "cd" * 32, "chain_order", 5),
+    ],
+    ids=["account", "txid", "reason", "other"],
+)
+def test_the_input_hash_covers_a_received_coins_block_adr0041(other: UncheckedCoin) -> None:
+    def hashed(u: UncheckedCoin) -> str:
+        return service.input_hash(_run(unchecked=(u,)))
+
+    assert hashed(other) != hashed(UncheckedCoin(2, "cd" * 32, "no_transaction"))
+
+
+def test_the_input_hash_sorts_blocks_that_differ_only_in_a_missing_other_event() -> None:
+    """None and a number are never compared, which would raise past the hash's fixed refusal (T-403)."""
+    blocks = (Unchecked(2, "chain_date", 3), Unchecked(2, "chain_date"))
+    coins = (UncheckedCoin(2, "cd" * 32, "chain_date", 3), UncheckedCoin(2, "cd" * 32, "chain_date"))
+    assert service.input_hash(_run(unchecked=blocks + coins)) == service.input_hash(
+        _run(unchecked=tuple(reversed(blocks + coins)))
+    )
 
 
 def test_the_input_hash_covers_the_other_event_a_chain_order_block_names_adr0046() -> None:

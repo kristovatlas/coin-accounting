@@ -15,7 +15,7 @@ from coinacct.api.app import _blocking, _usd, create_app
 from coinacct.api.session import Sessions
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
-from coinacct.services.ledger import Ledger, Unchecked
+from coinacct.services.ledger import Ledger, Unchecked, UncheckedCoin, Untraced
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache, tracing
@@ -481,4 +481,31 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world
 )
 def test_a_chain_order_block_names_the_other_event_adr0046(item: Unchecked, shown: dict[str, object]) -> None:
     """The ledger's chain-order blocks name the stored event they'd cross (ADR 0046 §1); the others don't."""
+    assert _blocking(item) == shown
+
+
+TXID = "ab" * 32
+
+
+@pytest.mark.parametrize(
+    ("item", "shown"),
+    [
+        (
+            UncheckedCoin(2, TXID, "no_transaction"),
+            {"kind": "untraced", "account": 2, "txid": TXID, "reason": "no_transaction"},
+        ),
+        (
+            UncheckedCoin(2, TXID, "chain_order", 9),
+            {"kind": "untraced", "account": 2, "txid": TXID, "reason": "chain_order", "other": 9},
+        ),
+        (
+            Untraced(f"rx{TXID}:1", "unrecorded_receipt", "the engine's detail"),
+            {"kind": "untraced", "outpoint": f"{TXID}:1", "reason": "unrecorded_receipt"},
+        ),
+    ],
+)
+def test_a_received_coins_block_names_its_wallet_and_transaction_or_its_coin_adr0041(
+    item: object, shown: dict[str, object]
+) -> None:
+    """Never the engine's detail, free text the API doesn't promise (T-403)."""
     assert _blocking(item) == shown
