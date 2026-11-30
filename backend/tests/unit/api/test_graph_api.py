@@ -16,6 +16,7 @@ from coinacct.api.session import Sessions
 from coinacct.chain import txs
 from coinacct.chain.spenders import Spend, SpendState
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
+from coinacct.services import tags as tag_service
 from coinacct.services.graph import Graph
 from coinacct.services.imports import Imports
 from coinacct.services.startup import NodeStatus
@@ -202,7 +203,9 @@ def test_a_transaction_comes_with_its_co_spend_suggestions_t504(
     assert body["cospend"]["withheld"] is None
     (s,) = body["cospend"]["suggestions"]
     assert s["script"] == STRANGER and s["address"] == STRANGER_TEXT
-    assert set(s) == {"script", "address"}  # the candidates come once, for the whole transaction
+    # the candidates come once, for the whole transaction; a suggestion names only its rejected ones
+    assert set(s) == {"script", "address", "rejected", "all_rejected"}
+    assert (s["rejected"], s["all_rejected"]) == ([], False)
     assert body["cospend"]["candidates"] == [{"entity_id": ME, "tax_account_ids": [wallet_of(conn)]}]
     chain.txs[(h(2), h(490))] = tx(2)  # the user receives here, spends nothing: nothing co-spent
     assert world.post("/api/graph/tx", {"txid": h(2), "blockhash": h(490)}).json()["cospend"] == {
@@ -315,3 +318,151 @@ def test_a_transaction_waiting_for_review_after_a_reorg_suggests_nothing_through
     conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (h(1),))
     body = world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()
     assert body["cospend"]["withheld"] == "queued_for_review" and body["cospend"]["suggestions"] == []
+
+
+# --- Remembered rejections (ADR 0047) ---------------------------------------------------------------
+
+
+def _reject(tag_world: TagWorld, entity_id: int = ME) -> Reply:
+    return tag_world.post(
+        "/api/tags/cospend/reject",
+        {"txid": h(1), "blockhash": h(490), "script": STRANGER, "entity_id": entity_id},
+    )
+
+
+@pytest.mark.parametrize(
+    "path", ["/api/tags/cospend/reject", "/api/tags/rejections/withdraw", "/api/tags/rejections"]
+)
+def test_the_rejection_routes_need_the_session(tag_world: TagWorld, path: str) -> None:
+    assert call(tag_world.app, "POST", path, json_body={}).status == 401
+
+
+def test_a_rejection_is_remembered_shown_with_its_undo_and_withdrawn_adr0047(
+    tag_world: TagWorld, chain: FakeChain, conn: sqlite3.Connection
+) -> None:
+    chain.txs[(h(1), h(490))] = cospent(1)
+    reply = _reject(tag_world)
+    assert reply.status == 200, reply.body
+    rid = reply.json()["id"]
+    (s,) = tag_world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()["cospend"][
+        "suggestions"
+    ]
+    assert (s["rejected"], s["all_rejected"]) == ([{"entity_id": ME, "rejection_id": rid}], True)
+    # the same address co-spent in another transaction: the same answer holds there
+    chain.txs[(h(3), h(490))] = cospent(3)
+    (t,) = tag_world.post("/api/graph/tx", {"txid": h(3), "blockhash": h(490)}).json()["cospend"][
+        "suggestions"
+    ]
+    assert t["rejected"] == [{"entity_id": ME, "rejection_id": rid}]
+    listed = tag_world.post("/api/tags/rejections", {}).json()
+    assert listed == {
+        "rejections": [
+            {
+                "id": rid,
+                "kind": "cospend",
+                "script": STRANGER,
+                "entity_id": ME,
+                "source_txid": h(1),
+                "rejected_at": "2026-11-29T12:00:00+00:00",
+            }
+        ],
+        "next": None,
+    }
+    again = _reject(tag_world)
+    assert (again.status, again.json()) == (422, {"error": tags.HOLDS})
+    accepted = tag_world.post(
+        "/api/tags/cospend",
+        {
+            "txid": h(1),
+            "blockhash": h(490),
+            "script": STRANGER,
+            "entity_id": ME,
+            "tax_account_id": wallet_of(conn),
+        },
+    )
+    assert (accepted.status, accepted.json()) == (422, {"error": tags.REJECTED})
+    assert tag_world.post("/api/tags/rejections/withdraw", {"id": rid}).json() == {"id": rid}
+    (s,) = tag_world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()["cospend"][
+        "suggestions"
+    ]
+    assert (s["rejected"], s["all_rejected"]) == ([], False)
+    assert tag_world.post("/api/tags/rejections", {}).json() == {"rejections": [], "next": None}
+    twice = tag_world.post("/api/tags/rejections/withdraw", {"id": rid})
+    assert (twice.status, twice.json()) == (422, {"error": tags.NOT_HOLDING})
+    # the address's history keeps both, as the user's
+    history = tag_world.post("/api/tags/history", {"kind": "address_tag", "subject": STRANGER}).json()
+    assert [(c["kind"], c["origin"]) for c in history["changes"]] == [
+        ("suggestion_rejection", "user"),
+        ("suggestion_rejection", "user"),
+    ]
+
+
+def test_only_a_candidate_the_heuristic_suggests_now_can_be_rejected_adr0047(
+    tag_world: TagWorld, chain: FakeChain, conn: sqlite3.Connection
+) -> None:
+    chain.txs[(h(1), h(490))] = cospent(1)
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    refused = _reject(tag_world, exchange)  # not among this transaction's owners
+    assert (refused.status, refused.json()) == (
+        422,
+        {"error": "that owner isn't one this address was co-spent with"},
+    )
+    tags.set_mixing(conn, h(1), True, at="2026-11-29T12:00:00+00:00")  # withheld: nothing is suggested
+    withheld = _reject(tag_world)
+    assert (withheld.status, withheld.json()) == (
+        422,
+        {"error": "that address isn't suggested for this transaction"},
+    )
+    assert tag_world.post("/api/tags/rejections", {}).json()["rejections"] == []
+
+
+def test_a_rejection_overtaken_by_an_edit_is_refused_t504(
+    tag_world: TagWorld, chain: FakeChain, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain.txs[(h(1), h(490))] = cospent(1)
+    real = Graph.tx
+
+    def then_flagged(self: Graph, txid: str, blockhash: str | None) -> Any:
+        view = real(self, txid, blockhash)
+        tags.set_mixing(conn, txid, True, at="2026-11-29T12:00:00+00:00")  # another tab, meanwhile
+        return view
+
+    monkeypatch.setattr(Graph, "tx", then_flagged)
+    reply = _reject(tag_world)
+    assert (reply.status, reply.json()) == (
+        422,
+        {"error": "what that suggestion rested on changed since: reload the transaction"},
+    )
+    assert conn.execute("SELECT count(*) FROM suggestion_rejection").fetchone() == (0,)
+
+
+def test_the_list_of_rejections_is_paged_by_id_t205(
+    tag_world: TagWorld, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tag_service, "REJECTIONS_PAGE", 2)
+    for n in range(1, 4):
+        conn.execute(
+            "INSERT INTO suggestion_rejection (kind, script_hex, entity_id, source_txid, rejected_at)"
+            " VALUES ('cospend', ?, 1, ?, '2026-11-29T12:00:00+00:00')",
+            (f"0014{n:040x}", h(n)),
+        )
+    first = tag_world.post("/api/tags/rejections", {}).json()
+    assert [r["id"] for r in first["rejections"]] == [1, 2] and first["next"] == 2
+    second = tag_world.post("/api/tags/rejections", {"after": first["next"]}).json()
+    assert [r["id"] for r in second["rejections"]] == [3] and second["next"] is None
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/api/tags/cospend/reject", {"txid": "zz", "script": STRANGER, "entity_id": 1}),
+        ("/api/tags/cospend/reject", {"txid": "ab" * 32, "script": "XY", "entity_id": 1}),
+        ("/api/tags/cospend/reject", {"txid": "ab" * 32, "script": STRANGER, "entity_id": 0}),
+        ("/api/tags/cospend/reject", {"txid": "ab" * 32, "script": STRANGER, "entity_id": 1, "account": 2}),
+        ("/api/tags/rejections/withdraw", {"id": 0}),
+        ("/api/tags/rejections/withdraw", {"id": "1"}),
+        ("/api/tags/rejections", {"after": -1}),
+    ],
+)
+def test_a_malformed_rejection_request_is_a_422(tag_world: TagWorld, path: str, body: dict[str, Any]) -> None:
+    assert tag_world.post(path, body).status == 422

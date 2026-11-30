@@ -41,7 +41,7 @@ from coinacct.chain import reorg, spenders, txs
 from coinacct.chain.spenders import BIP30_OVERWRITTEN, Spend, SpendState
 from coinacct.chain.txs import ChainRpc, NodeError
 from coinacct.domain.chain import Outpoint, Tx, TxOut
-from coinacct.doxx.cospend import CoSpend, CoSpendInput, looks_like_mix, suggest_cospend
+from coinacct.doxx.cospend import COSPEND_LIMIT, CoSpend, CoSpendInput, looks_like_mix, suggest_cospend
 from coinacct.services.imports import ImportRefused, OfflineError, db_errors
 from coinacct.storage import accounts, chain_cache, tags
 from coinacct.storage.accounts import ME
@@ -191,10 +191,19 @@ class Graph:
     def tx(self, txid: str, blockhash: str | None) -> TxView:
         """One transaction, with its inputs' and outputs' owners."""
         found = self._fetch(txid, blockhash)
-        owners, flag, queued = self._read(
-            lambda r: (_owners(r), tags.mixing(r, found.txid), chain_cache.queued_for_review(r, found.txid))
-        )
-        view = _view(found, owners)
+
+        def read(r: Connection) -> tuple[TxView, bool | None, bool, list[tags.Rejection]]:
+            view = _view(found, _owners(r))
+            unrecorded = [i.script_hex for i in view.inputs if i.script_hex and i.owner is None]
+            return (
+                view,
+                tags.mixing(r, found.txid),
+                chain_cache.queued_for_review(r, found.txid),
+                # read with the owners, so a suggestion and its rejections are of one moment (ADR 0047)
+                tags.holding_rejections(r, unrecorded, COSPEND_LIMIT),
+            )
+
+        view, flag, queued, held = self._read(read)
         owned = [
             i.owner is not None and i.owner.entity_id == ME for i in view.inputs if i.prevout is not None
         ]
@@ -203,9 +212,11 @@ class Graph:
             and view.blockhash is not None  # as the planner, which reads only confirmed transactions
             and looks_like_mix([o.sats for o in view.outputs], owned)
         )
-        return dataclasses.replace(
-            view, mixing=flag, mixing_detected=detected, cospend=_cospend(view, flag, queued=queued)
-        )
+        rejected: dict[str, dict[int, int]] = {}
+        for h in held:
+            rejected.setdefault(h.script_hex, {})[h.entity_id] = h.id
+        cospend = _cospend(view, flag, queued=queued, rejected=rejected)
+        return dataclasses.replace(view, mixing=flag, mixing_detected=detected, cospend=cospend)
 
     def spender(self, txid: str, blockhash: str | None, n: int) -> SpendView:
         """What spent output `n` of the transaction. A confirmed spend comes from the cache when it
@@ -282,7 +293,9 @@ class Graph:
         raise OfflineError("the chain changed during the lookup; try again in a moment")
 
 
-def _cospend(view: TxView, mixing: bool | None, *, queued: bool) -> CoSpend:
+def _cospend(
+    view: TxView, mixing: bool | None, *, queued: bool, rejected: dict[str, dict[int, int]] | None = None
+) -> CoSpend:
     """The common-input suggestions for a transaction: suggestions only, never applied (T-504)."""
     inputs = [
         CoSpendInput(
@@ -294,7 +307,9 @@ def _cospend(view: TxView, mixing: bool | None, *, queued: bool) -> CoSpend:
         for i in view.inputs
     ]
     confirmed = view.blockhash is not None and view.confirmations >= 1
-    return suggest_cospend(inputs, [o.sats for o in view.outputs], mixing, confirmed=confirmed, queued=queued)
+    return suggest_cospend(
+        inputs, [o.sats for o in view.outputs], mixing, confirmed=confirmed, queued=queued, rejected=rejected
+    )
 
 
 def _owners(conn: Connection) -> dict[str, Owner]:

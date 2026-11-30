@@ -18,11 +18,15 @@ import {
   getAccounts,
   type GraphOwner,
   getGraphTx,
+  getRejections,
   getSpender,
   getTagHistory,
+  type Rejection,
+  rejectCospend,
   setMixing,
   type Spender,
   tagAddress,
+  withdrawRejection,
 } from "../api/client";
 import {
   addTx,
@@ -113,6 +117,7 @@ const WITHHELD: Record<string, string> = {
     "This looks like a CoinJoin (several outputs of one value), so its other inputs aren't suggested. Only" +
     " if you know it isn't a mix: saving it as not a mixing transaction is recorded, and lets its other" +
     " inputs be suggested as an owner's.",
+  too_many: "This transaction has too many inputs and remembered rejections to list here, so none are suggested.",
 };
 
 type Choice = { entity: number; account: number | null };
@@ -171,13 +176,46 @@ function CoSpendPanel(props: {
     id === ME ? "You" : (accounts?.entities.find((e) => e.id === id)?.name ?? `owner ${id}`);
   const choiceName = (c: Choice) =>
     c.account === null ? entityName(c.entity) : `${entityName(c.entity)}, in ${accountName(c.account)}`;
-  const options = choices(cospend?.candidates ?? []);
+  // A suggestion's choices leave out the owners the user rejected for it (ADR 0047).
+  const optionsOf = (sug: CoSpendSuggestion): Choice[] =>
+    choices(cospend?.candidates ?? []).filter((c) => !sug.rejected.some((r) => r.entity_id === c.entity));
   // The one choice, or the user's pick: never a default among several.
-  const picked = (script: string): Choice | undefined =>
-    options.length === 1 ? options[0] : options.find((c) => choiceKey(c) === chosen[script]);
+  const picked = (sug: CoSpendSuggestion): Choice | undefined => {
+    const options = optionsOf(sug);
+    return options.length === 1 ? options[0] : options.find((c) => choiceKey(c) === chosen[sug.script]);
+  };
+
+  // Each write reloads the suggestions, hidden meanwhile, so nothing stale can be sent twice.
+  async function write(task: () => Promise<string>) {
+    if (pending || busy) return;
+    setResult(null);
+    setPending(true);
+    try {
+      setResult(await task());
+    } catch (e) {
+      setResult(message(e));
+    }
+    setCospend(null);
+    setPending(false);
+    setReloads((n) => n + 1);
+  }
+
+  const reject = (sug: CoSpendSuggestion) => {
+    const choice = picked(sug);
+    if (choice === undefined) return;
+    void write(async () => {
+      await rejectCospend(session, { txid: node.txid, blockhash: node.blockhash, script: sug.script, entity_id: choice.entity });
+      return `Remembered that ${sug.address ?? "the address"} isn't ${entityName(choice.entity) === "You" ? "yours" : `${entityName(choice.entity)}'s`}. It won't be suggested as theirs again, here or in any other transaction.`;
+    });
+  };
+  const undo = (sug: CoSpendSuggestion, id: number) =>
+    void write(async () => {
+      await withdrawRejection(session, id);
+      return `Undid the rejection for ${sug.address ?? "the address"}.`;
+    });
 
   async function accept(sug: CoSpendSuggestion) {
-    const choice = picked(sug.script);
+    const choice = picked(sug);
     if (choice === undefined || pending || busy) return;
     setResult(null);
     setPending(true);
@@ -234,51 +272,152 @@ function CoSpendPanel(props: {
           {cospend.suggestions.map((sug) => (
             <li key={sug.script} className="graph-cospend-item">
               <span className="address">{sug.address ?? sug.script}</span>{" "}
-              {options.length === 1 ? (
-                <span className="graph-cospend-owner">Perhaps {choiceName(options[0] as Choice)}</span>
-              ) : (
-                <label>
-                  Perhaps{" "}
-                  <select
-                    className="graph-cospend-owner"
-                    aria-label={`Owner of ${sug.address ?? sug.script}`}
-                    value={chosen[sug.script] ?? ""}
-                    onChange={(e) => setChosen((c) => ({ ...c, [sug.script]: e.target.value }))}
+              {sug.rejected.map((r) => (
+                <span key={r.rejection_id} className="graph-cospend-rejected">
+                  Not {entityName(r.entity_id) === "You" ? "yours" : `${entityName(r.entity_id)}'s`} (you rejected
+                  it){" "}
+                  <button
+                    type="button"
+                    className="graph-cospend-undo"
+                    disabled={pending || busy}
+                    onClick={() => undo(sug, r.rejection_id)}
                   >
-                    <option value="">Choose an owner…</option>
-                    {options.map((c) => (
-                      <option key={choiceKey(c)} value={choiceKey(c)}>
-                        {choiceName(c)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}{" "}
-              <label>
-                Label{" "}
-                <input
-                  className="graph-cospend-label"
-                  aria-label={`Label for ${sug.address ?? sug.script}`}
-                  maxLength={200}
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={labels[sug.script] ?? ""}
-                  onChange={(e) => setLabels((l) => ({ ...l, [sug.script]: e.target.value }))}
-                />
-              </label>{" "}
-              <button
-                type="button"
-                className="graph-cospend-accept"
-                disabled={pending || busy || picked(sug.script) === undefined}
-                onClick={() => void accept(sug)}
-              >
-                Accept
-              </button>
+                    Undo
+                  </button>{" "}
+                </span>
+              ))}
+              {!sug.all_rejected && (
+                <>
+                  {optionsOf(sug).length === 1 ? (
+                    <span className="graph-cospend-owner">Perhaps {choiceName(optionsOf(sug)[0] as Choice)}</span>
+                  ) : (
+                    <label>
+                      Perhaps{" "}
+                      <select
+                        className="graph-cospend-owner"
+                        aria-label={`Owner of ${sug.address ?? sug.script}`}
+                        value={chosen[sug.script] ?? ""}
+                        onChange={(e) => setChosen((c) => ({ ...c, [sug.script]: e.target.value }))}
+                      >
+                        <option value="">Choose an owner…</option>
+                        {optionsOf(sug).map((c) => (
+                          <option key={choiceKey(c)} value={choiceKey(c)}>
+                            {choiceName(c)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}{" "}
+                  <label>
+                    Label{" "}
+                    <input
+                      className="graph-cospend-label"
+                      aria-label={`Label for ${sug.address ?? sug.script}`}
+                      maxLength={200}
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={labels[sug.script] ?? ""}
+                      onChange={(e) => setLabels((l) => ({ ...l, [sug.script]: e.target.value }))}
+                    />
+                  </label>{" "}
+                  <button
+                    type="button"
+                    className="graph-cospend-accept"
+                    disabled={pending || busy || picked(sug) === undefined}
+                    onClick={() => void accept(sug)}
+                  >
+                    Accept
+                  </button>{" "}
+                  <button
+                    type="button"
+                    className="graph-cospend-reject"
+                    disabled={pending || busy || picked(sug) === undefined}
+                    onClick={() => reject(sug)}
+                  >
+                    Reject
+                  </button>
+                </>
+              )}
             </li>
           ))}
         </ul>
       )}
       {result !== null && <p id="graph-cospend-result">{result}</p>}
+    </section>
+  );
+}
+
+// Every remembered rejection (ADR 0047), with its undo: it needs no transaction open, so a rejection whose
+// transaction a reorg removed stays reachable. A page at a time, by id (T-205).
+function Rejections({ session, accounts }: { session: string; accounts: Accounts | null }) {
+  const [page, setPage] = useState<Rejection[] | null>(null);
+  const [after, setAfter] = useState(0);
+  const [next, setNext] = useState<number | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [reloads, setReloads] = useState(0);
+  const [pending, setPending] = useState(false);
+  const loads = useRef(0);
+
+  useEffect(() => {
+    const mine = ++loads.current;
+    getRejections(session, after).then(
+      (r) => {
+        if (mine === loads.current) {
+          setPage(r.rejections);
+          setNext(r.next);
+        }
+      },
+      (e: unknown) => {
+        if (mine === loads.current) setNote(message(e));
+      },
+    );
+  }, [session, after, reloads]);
+
+  const entityName = (id: number) =>
+    id === ME ? "you" : (accounts?.entities.find((e) => e.id === id)?.name ?? `owner ${id}`);
+
+  async function undo(r: Rejection) {
+    if (pending) return;
+    setPending(true);
+    try {
+      await withdrawRejection(session, r.id);
+      setNote(`Undid the rejection for ${r.script}.`);
+    } catch (e) {
+      setNote(message(e));
+    }
+    setPending(false);
+    setReloads((n) => n + 1);
+  }
+
+  return (
+    <section id="graph-rejections">
+      <h3>Rejected suggestions</h3>
+      {page !== null && page.length === 0 && after === 0 && <p id="graph-rejections-none">None remembered.</p>}
+      {page !== null && page.length > 0 && (
+        <ul id="graph-rejections-list">
+          {page.map((r) => (
+            <li key={r.id} className="graph-rejection" data-rejection={r.id}>
+              <span className="address">{r.script}</span> isn't {entityName(r.entity_id)}
+              {entityName(r.entity_id) === "you" ? "rs" : "'s"} (rejected {r.rejected_at}, from transaction{" "}
+              <span className="txid">{r.source_txid}</span>){" "}
+              <button type="button" className="graph-rejection-undo" disabled={pending} onClick={() => void undo(r)}>
+                Undo
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {after > 0 && (
+        <button id="graph-rejections-first" type="button" onClick={() => setAfter(0)}>
+          First page
+        </button>
+      )}{" "}
+      {next !== null && (
+        <button id="graph-rejections-next" type="button" onClick={() => setAfter(next)}>
+          Next page
+        </button>
+      )}
+      {note !== null && <p id="graph-rejections-note">{note}</p>}
     </section>
   );
 }
@@ -716,6 +855,7 @@ export function Graph({ session }: { session: string }) {
           )}
         </aside>
       </div>
+      <Rejections session={session} accounts={accounts} />
       <ul id="graph-nodes" className="graph-nodes">
         {[...graph.nodes.values()].map((n) => (
           <li key={n.id}>

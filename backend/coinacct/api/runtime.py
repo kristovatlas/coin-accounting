@@ -20,6 +20,7 @@ from coinacct.services import (
     discovery,
     doxx,
     events,
+    exports,
     graph,
     history,
     imports,
@@ -72,11 +73,13 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
     shutdown: Shutdown | None = None,
     bundle: Mapping[str, bytes] | None = None,
     open_reader: Callable[[], Any] | None = None,
+    data_dir: Any = None,
 ) -> Runtime:
     """`rpc` is `config.RpcConfig`, `volume` is `storage.volume.VolumeStatus` and `db` the open user
     DB, passed as values (architecture §2: `api/` imports none of them). `open_reader` opens a
     read-only connection to the same DB (architecture §3); with it, the account and import routes
-    are served. Raises `StorageRefused` when
+    are served. `data_dir` is the verified `storage.datadir.DataDir`; with it too, the report export
+    routes are, refused once shutdown has begun (ADR 0045). Raises `StorageRefused` when
     the storage policy forbids running (T-401); a node problem, including a chain other than the
     one recorded in the DB (T-206), only means offline mode.
     """
@@ -105,6 +108,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
     settings_service = None
     planner = None
     report_service = None
+    export_service = None
     if open_reader is not None:
         import_service = imports.service(
             db, open_reader, rpc.host, rpc.port, rpc.user, rpc.password, online=status.online
@@ -115,6 +119,9 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
         event_service = events.Events(db, open_reader)
         ledger_service = ledger.Ledger(open_reader)
         report_service = reports.Reports(ledger_service)
+        if data_dir is not None:
+            stopping = shutdown  # the coordinator: once a shutdown is requested, exports are refused
+            export_service = exports.Exports(data_dir, lambda: stopping.requested)
         price_reader = price_cache.PriceReader(open_reader)
         tracing_service = tracing.Tracing(db, open_reader)
         settings_service = settings.Settings(db, open_reader)
@@ -136,6 +143,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
         settings=settings_service,
         planner=planner,
         reports=report_service,
+        exports=export_service,
     )
     starter = None
     if status.online:

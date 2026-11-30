@@ -245,9 +245,18 @@ export type GraphTx = {
 // Co-spend suggestions (doxx/cospend.py, PLAN §3, T-504): an unrecorded address spent alongside a recorded
 // one, perhaps that owner's. Only suggestions: none is applied until the user accepts it.
 export type CoSpendCandidate = { entity_id: number; tax_account_ids: number[] }; // accounts: the user's only
-export type CoSpendSuggestion = { script: string; address: string | null };
+// A rejected owner is left out of a suggestion's choices, with the id that undoes it (ADR 0047);
+// `all_rejected`: every candidate is, so the suggestion is shown only for its undo.
+export type CoSpendRejected = { entity_id: number; rejection_id: number };
+export type CoSpendSuggestion = {
+  script: string;
+  address: string | null;
+  rejected: CoSpendRejected[];
+  all_rejected: boolean;
+};
 export type CoSpend = {
-  withheld: "mixing_flag" | "unconfirmed" | "queued_for_review" | "looks_like_coinjoin" | null; // why none are suggested
+  // why none are suggested; too_many: past the reply's limit (T-205)
+  withheld: "mixing_flag" | "unconfirmed" | "queued_for_review" | "looks_like_coinjoin" | "too_many" | null;
   candidates: CoSpendCandidate[]; // the recorded inputs' owners: whose each suggestion may be
   suggestions: CoSpendSuggestion[];
 };
@@ -297,6 +306,28 @@ export const acceptCospend = (
     label: string;
   },
 ) => call<{ new: boolean }>(session, "POST", "/api/tags/cospend", body);
+
+// A rejection: "this address is not that owner's", wherever it is co-spent (ADR 0047). The server reads the
+// transaction again and stores it only for an owner it suggests now.
+export const rejectCospend = (
+  session: string,
+  body: { txid: string; blockhash: string | null; script: string; entity_id: number },
+) => call<{ id: number }>(session, "POST", "/api/tags/cospend/reject", body);
+
+export const withdrawRejection = (session: string, id: number) =>
+  call<{ id: number }>(session, "POST", "/api/tags/rejections/withdraw", { id });
+
+export type Rejection = {
+  id: number;
+  kind: "cospend";
+  script: string;
+  entity_id: number;
+  source_txid: string;
+  rejected_at: string;
+};
+// Every holding rejection, a page at a time by id; `next` is the `after` of the next page (T-205).
+export const getRejections = (session: string, after = 0) =>
+  call<{ rejections: Rejection[]; next: number | null }>(session, "POST", "/api/tags/rejections", { after });
 
 export const setMixing = (session: string, txid: string, mixing: boolean) =>
   call<{ mixing: boolean }>(session, "POST", "/api/tags/mixing", { txid, mixing });
@@ -403,3 +434,181 @@ export type Plan = {
 };
 
 export const getSellPlan = (session: string) => call<Plan>(session, "GET", "/api/sell-planner");
+
+// --- Reports (services/reports; PLAN §8, M7, ADR 0040, ADR 0044, T-503, T-507, T-508) -------------------
+// USD amounts are the API's exact-cent text and are shown as given, never parsed into numbers.
+
+export type StaleWarning = { event: number; method: string; standing_order: boolean; warning: string };
+export type AccountSetting = {
+  id: number;
+  kind: string;
+  standing_method: string | null;
+  automatic: boolean;
+  issues_1099da: boolean;
+};
+/** What every report carries, blocked or not (PLAN §8, T-503, T-507), with the stale warnings (T-508). */
+export type Envelope = {
+  stale: StaleWarning[];
+  automatic: number[];
+  app_version: string;
+  ruleset: string;
+  settings: { time_zone: string; confirmations: number; accounts: AccountSetting[] };
+  input_hash: string;
+  input_hash_format: number;
+  unsupported: string[];
+  /** The stated tax positions (PLAN §8), ADR 0040's among them: on a blocked report too (PLAN M7). */
+  positions: string[];
+};
+export type Blocking =
+  | { kind: "missing_lots"; event: number; sats: number; proceeds: string }
+  | { kind: "unknown_basis"; lot: string }
+  // a wallet with no tracking start names its account; every other untraced block, its event (ADR 0041)
+  | { kind: "untraced"; account: number; reason: "no_tracking_start" }
+  | { kind: "untraced"; event: number; reason: string }
+  | { kind: "reorged"; event: number };
+/** A lot part as the ledger shows it: an allocation, a gift given or a moved part. */
+export type Part = {
+  lot: string;
+  sats: number;
+  basis: string;
+  acquired: string;
+  event: number;
+  proceeds?: string;
+  long_term?: boolean;
+  into?: string;
+  to?: number;
+  carried_fee?: number;
+  carried_from?: string[];
+};
+export type Late = { event: number; identified_at: string; replayed: boolean; standing: Part[] };
+/** A built report's shared fields (ADR 0040: the late warnings and a stopped replay); a blocked run has
+ * no figures, so it has neither. */
+export type Built = { late: Late[]; replay_stopped: number | null };
+export type Blocked = { blocked: Blocking[] };
+export type Term = { rows: number; proceeds: string; basis: string; gain: string };
+export type Form8949 = {
+  tax_year: number;
+  rows: {
+    box: string;
+    description: string;
+    acquired: string;
+    inherited: boolean;
+    sold: string;
+    proceeds: string;
+    basis: string;
+    gain: string;
+    long_term: boolean;
+    event: number;
+    lot: string;
+    late: boolean;
+    late_replayed: boolean;
+  }[];
+  totals: ({ box: string } & Term)[];
+};
+export type IncomeSummary = {
+  tax_year: number;
+  rows: { event: number; received: string; sats: number; fmv: string }[];
+  total: string;
+};
+export type YearSummary = { tax_year: number; short: Term; long: Term };
+export type HoldingsReport = {
+  as_of: string;
+  rows: {
+    lot: string;
+    account: number;
+    acquired: string;
+    sats: number;
+    basis: string;
+    loss_basis: string | null;
+    loss_from: string | null;
+    long_term: boolean;
+    loss_long_term: boolean | null;
+  }[];
+};
+export type Pick = { lot: string; sats: number };
+export type Movement = {
+  kind: string;
+  leaving_kind?: string; // a coin-traced wallet's transaction: its leaving event's kind (ADR 0041 §2)
+  event: number;
+  account: number;
+  on: string;
+  sats: number;
+  at?: string;
+  picks?: Pick[] | null;
+  identified_at?: string | null;
+  proceeds?: string;
+  basis?: string | null;
+  fmv?: string | null;
+  to?: number;
+  fee_sats?: number;
+  allocations: Part[];
+  gifts: Part[];
+  moves: Part[];
+  created: { lot: string; acquired: string; sats: number; basis: string; unknown_basis: boolean }[];
+  method: string | null;
+  late: Late | null;
+  stale: boolean;
+  dropped_picks: Pick[] | null;
+  dropped_at: string | null;
+  ignored_by_automatic: boolean;
+  standing_order: boolean;
+  txid: string | null;
+};
+// `pool`: a coin-traced wallet's lots on no coin at the year's end, probably a duplicate buy or an
+// unrecorded sale (ADR 0041 §4)
+export type PoolLot = { account: number; lot: string; sats: number };
+export type AuditTrail = { tax_year: number; movements: Movement[]; pool: PoolLot[]; not_recorded: string[] };
+/** A report as a route returns it: the envelope, and either its figures or what blocks it. */
+export type Report<T> = Envelope & (Blocked | (Built & T));
+
+export const isBlocked = <T,>(r: Report<T>): r is Envelope & Blocked => "blocked" in r;
+
+export const getReport8949 = (session: string, year: string) =>
+  call<Report<Form8949>>(session, "GET", `/api/reports/8949?year=${encodeURIComponent(year)}`);
+export const getIncomeReport = (session: string, year: string) =>
+  call<Report<IncomeSummary>>(session, "GET", `/api/reports/income?year=${encodeURIComponent(year)}`);
+export const getSummaryReport = (session: string, year: string) =>
+  call<Report<YearSummary>>(session, "GET", `/api/reports/summary?year=${encodeURIComponent(year)}`);
+/** The lots held on the tax year's last day, December 31. */
+export const getHoldingsReport = (session: string, year: string) =>
+  call<Report<HoldingsReport>>(session, "GET", `/api/reports/holdings?as_of=${encodeURIComponent(`${year}-12-31`)}`);
+export const getAuditTrail = (session: string, year: string) =>
+  call<Report<AuditTrail>>(session, "GET", `/api/reports/audit-trail?year=${encodeURIComponent(year)}`);
+
+// --- Report exports (services/exports; PLAN §8, M7, ADR 0045, architecture §6, T-108, T-702) ------------
+
+export type ExportWhich = "8949" | "income" | "summary" | "holdings" | "audit-trail";
+export type ExportFormat = "csv" | "json";
+/** A tax year's export; holdings are the lots held on its last day, December 31. */
+export const exportBody = (which: ExportWhich, year: string, format: ExportFormat) =>
+  which === "holdings" ? { as_of: `${year}-12-31`, format } : { year, format };
+const EXPORT_BLOCKED = "This report is blocked, so it can't be exported. Resolve what it shows first.";
+const EXPORT_NAME = /^attachment; filename="([a-z0-9][a-z0-9._-]{0,99}\.(?:csv|json))"$/;
+
+/** Writes the export under the data directory's exports folder, on the volume; the file's name. */
+export async function saveExport(session: string, which: ExportWhich, year: string, format: ExportFormat) {
+  try {
+    return await call<{ name: string }>(session, "POST", `/api/exports/${which}`, exportBody(which, year, format));
+  } catch (e) {
+    throw e instanceof ApiError && e.status === 409 ? new ApiError(409, EXPORT_BLOCKED) : e;
+  }
+}
+
+/** The export as a file for the browser to save: a POST with the bearer header, never a GET link
+ * (architecture §6, T-108). The name is the app's own, checked before it is used. */
+export async function downloadExport(session: string, which: ExportWhich, year: string, format: ExportFormat) {
+  const response = await fetch(`/api/exports/${which}/download`, {
+    method: "POST",
+    headers: { ...auth(session), "Content-Type": "application/json" },
+    body: JSON.stringify(exportBody(which, year, format)),
+  });
+  if (response.status === 401) throw new SessionError("The session was not accepted. Restart the app.");
+  if (response.status === 409) throw new ApiError(409, EXPORT_BLOCKED);
+  if (!response.ok) {
+    const data: unknown = await response.json().catch(() => ({}));
+    const error = (data as { error?: unknown }).error;
+    throw new ApiError(response.status, typeof error === "string" ? error : `The app refused (${response.status}).`);
+  }
+  const name = EXPORT_NAME.exec(response.headers.get("Content-Disposition") ?? "")?.[1] ?? `export.${format}`;
+  return { name, blob: await response.blob() };
+}

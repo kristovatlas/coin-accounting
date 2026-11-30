@@ -5,8 +5,9 @@ run (THREAT_MODEL T-501, T-507, T-508).
   text, so a lot an acquisition makes is named by that id, and a part of it moved on by `<id>@…`, as the
   stored choices of lots name them (`storage.events`).
 - **Tax dates.** An event's tax date is the date of its moment in the user's time zone (PLAN §7), the
-  `time_zone` setting (`storage.settings`), read in the same snapshot as the events. Events go to the
-  engine in the order of their moments, which keeps their tax dates in order too.
+  `time_zone` setting (`storage.settings`), read in the same snapshot as the events; the run keeps its
+  name (`Run.time_zone`) for the report envelope. Events go to the engine in the order of their
+  moments, which keeps their tax dates in order too.
 - **Fees.** A buy's fee was withheld from the sats bought (ADR 0043): its lot holds the sats credited, the
   sats less the fee, at the full cash paid. A movement's fee is the engine's `fee_sats`.
 - **Choices.** An event's stored choice of lots becomes its picks, with when it was made; an event
@@ -21,7 +22,10 @@ run (THREAT_MODEL T-501, T-507, T-508).
   transfer's choice that leaves too few other sats for its fee: its lots are still held, and the
   standing method for the whole transfer would move other lots (ADR 0043). A choice naming a lot the
   run does make stands. The run lists both apart: automatic mode's unused choices, and the stale
-  ones, which a report shows with a warning, since the user's identification wasn't used.
+  ones, which a report shows with a warning, since the user's identification wasn't used. The run
+  keeps every stored choice (`Run.chosen`), so the audit trail can show a stale one's dropped picks.
+- **Txids.** The engine's events carry none; the run keeps each stored event's txid by its id
+  (`Run.txids`), for the audit trail (T-503).
 - **Methods.** An account's standing order of FIFO is passed on; a standing order of specific
   identification, or none, leaves FIFO, the engine's only standing method and the statutory fallback.
 - **Reorgs.** The run lists the stored events whose txid a reorg removed and the review queue still
@@ -79,7 +83,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
@@ -116,6 +120,7 @@ from coinacct.tax.engine import (
 
 # the engine's result types are re-exported for the API, which imports only services (architecture §2)
 __all__ = [
+    "REFUSED",
     "Allocation",
     "GiftGiven",
     "Ledger",
@@ -163,6 +168,8 @@ _STALE: Final = re.compile(
     r"|transfer '(?P<transfer>[1-9][0-9]{0,18})': an account without lots has none to choose)",
     re.ASCII,
 )
+# the fixed refusal when the stored events can't be used and no event can be named (T-403)
+REFUSED: Final = "the lot engine can't use the stored events: check them, or restore from a backup"
 # the event an engine refusal names, as `str(id)` of a stored event (`engine_events`)
 # (a wallet transaction's, `tx` and its leaving event's id)
 _REFUSED: Final = re.compile(
@@ -182,12 +189,20 @@ def refused(error: engine.EngineError) -> ImportRefused:
     repeat stored lot ids and kinds (T-403)."""
     match = _REFUSED.match(str(error))
     if match is None:
-        return ImportRefused(
-            "the lot engine can't use the stored events: check them, or restore from a backup"
-        )
+        return ImportRefused(REFUSED)
     return ImportRefused(
         f"the lot engine can't use event {int(match.group(1))} as stored: check it, its accounts and its lots"
     )
+
+
+# Every USD amount here (`usd`, `fmv`, `missing_basis`) is storage's, in exact cents at exponent -2 with
+# no negative zero (`storage.events._row`, `_event`), and is passed on unchanged: the report envelope's
+# input hash takes no other spelling and refuses the report otherwise (`services.reports._canonical`;
+# `test_ledger.py` `test_every_usd_amount_from_storage_is_in_exact_cents_395`). Coin tracing's inputs
+# (`traced_wallets`) carry sats and chain data only; a wallet transaction's leaving event is a stored
+# event's. When opening allocations are passed to the engine (#293), each of their amounts must reach it
+# in that form too: pass it through `domain.money.signed_usd` (or `usd`), which quantizes to the cent,
+# refuses anything finer and maps -0.00 to 0.00, or every report over such an input is refused.
 
 
 type Check = Literal[
@@ -574,6 +589,10 @@ class Run:
     tax_accounts: tuple[accounts.TaxAccount, ...] = ()  # from the same snapshot: kinds and methods
     reorged: tuple[int, ...] = ()  # events whose txid a reorg removed, still in the review queue
     wallets: Mapping[str, Wallet] | None = None  # the coin-traced wallets the run passed the engine
+    chosen: Chosen = field(default_factory=dict)  # every stored choice, a stale one's too: the trail's
+    txids: Mapping[int, str] = field(default_factory=dict)  # each stored event's txid, where it has one
+    time_zone: str = settings.DEFAULT_TIME_ZONE  # the zone the tax dates were taken in, same snapshot
+    confirmations: int = DEFAULT_CONFIRMATIONS  # the threshold the chain checks used, same snapshot
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -654,6 +673,7 @@ class Ledger:
                 stale.add(event_id)
                 continue
             reorged = tuple(sorted(s.id for s in stored if s.event.txid in queued))
+            txids = {s.id: s.event.txid for s in stored if s.event.txid is not None}
             return Run(
                 inputs,
                 result,
@@ -664,6 +684,10 @@ class Ledger:
                 tuple(tax_accounts),
                 reorged,
                 traced.wallets,
+                chosen,
+                txids,
+                zone.key,
+                confirmations,
             )
 
 

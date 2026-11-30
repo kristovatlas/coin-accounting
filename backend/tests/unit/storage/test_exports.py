@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import errno
 import io
+import json
 import os
 import re
 import secrets
@@ -19,7 +20,13 @@ import pytest
 
 from coinacct.storage import exports
 from coinacct.storage.datadir import DataDir, open_data_dir
-from coinacct.storage.exports import Column, ExportError, Kind, Rendered, render, write_export
+from coinacct.storage.exports import Column, ExportError, Kind, Rendered, join, render, render_json
+
+
+def write_export(data_dir: DataDir, name: str, export: Rendered, *, stopping: bool = False) -> Path:
+    """The write, before shutdown unless `stopping`."""
+    return exports.write_export(data_dir, name, export, stopping=lambda: stopping)
+
 
 SECRET = "zz-cell-9137"  # a marker that must never appear in an error message (T-403)
 COLUMNS = (
@@ -988,3 +995,86 @@ def test_without_hard_links_a_claim_whose_name_cant_be_checked_says_a_file_may_b
     monkeypatch.setattr(os, "stat", real_stat)
     assert os.listdir(dd.tmp) == []
     assert (dd.root / "exports" / "a.csv").read_bytes() == b""  # the claim is what is left
+
+
+# --- JSON exports, joined parts and the shutdown refusal (ADR 0045) ------------------------------------
+
+
+def test_a_json_export_is_ascii_indented_in_the_order_given(dd: DataDir) -> None:
+    value = {"tax_year": 2025, "b": [1, True, None], "a": "café", "nested": {"k": "=1+1"}}
+    out = render_json(value)
+    assert out.text.endswith("}\n")
+    assert out.text.isascii()  # é is escaped
+    assert list(json.loads(out.text)) == ["tax_year", "b", "a", "nested"]
+    assert json.loads(out.text) == value  # no formula escaping: JSON isn't read as cells
+    path = write_export(dd, "audit-trail-2025.json", out)
+    assert path.read_bytes() == out.text.encode("ascii")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        1.5,  # architecture §2: no floats
+        {"x": float("nan")},
+        (1, 2),  # a tuple would be written as a list: one way only
+        {1: "a"},  # a key JSON would turn into text
+        {"x": Decimal("1.00")},
+        {"x": date(2025, 1, 1)},
+        {"x": b"\x00"},
+    ],
+)
+def test_a_json_export_refuses_what_json_cant_hold_one_way(value: object) -> None:
+    with pytest.raises(ExportError, match=r"^a JSON export holds only"):
+        render_json(value)
+
+
+def test_joined_parts_are_one_export_with_a_blank_line_between(dd: DataDir) -> None:
+    rows = render([Column("gain", Kind.DECIMAL)], [[Decimal("-1.50")]])
+    envelope = render([Column("field", Kind.TEXT), Column("value", Kind.TEXT)], [["ruleset", "=x"]])
+    out = join(rows, envelope)
+    assert out.text == '"gain"\r\n-1.50\r\n\r\n"field","value"\r\n"ruleset","\'=x"\r\n'
+    assert write_export(dd, "a.csv", out).read_bytes() == out.text.encode("utf-8")
+
+
+@pytest.mark.parametrize("parts", [(), ("text",), (doc("x"), "text")])
+def test_only_rendered_parts_are_joined(parts: tuple[object, ...]) -> None:
+    with pytest.raises(ExportError, match=r"^an export's text comes only from render$"):
+        join(*parts)  # type: ignore[arg-type]
+
+
+def test_an_export_is_refused_once_shutdown_has_begun_nothing_staged(dd: DataDir) -> None:
+    with pytest.raises(ExportError, match=f"^{exports.STOPPING}$"):
+        write_export(dd, "a.csv", doc("x"), stopping=True)
+    assert os.listdir(dd.tmp) == []
+    assert not (dd.root / "exports" / "a.csv").exists()
+
+
+def test_shutdown_begun_while_an_export_is_written_removes_it(dd: DataDir) -> None:
+    """The second check, after the temp file is written and before it is moved in."""
+    asked: list[int] = []
+
+    def stopping() -> bool:
+        asked.append(len(os.listdir(dd.tmp)))
+        return len(asked) > 1  # shutdown begins once the temp file is staged
+
+    with pytest.raises(ExportError, match=f"^{exports.STOPPING}$"):
+        exports.write_export(dd, "a.csv", doc("x"), stopping=stopping)
+    assert asked == [0, 1]  # asked before staging, and again with the temp file there
+    assert os.listdir(dd.tmp) == []
+    assert not (dd.root / "exports" / "a.csv").exists()
+
+
+def test_a_json_name_is_allowed_and_other_endings_are_not(dd: DataDir) -> None:
+    assert write_export(dd, "a.json", render_json({})).name == "a.json"
+    for name in ("a.txt", "a.csv.txt", "a.jsonl"):
+        with pytest.raises(ExportError, match=r"end in \.csv or \.json"):
+            write_export(dd, name, doc("x"))
+
+
+def test_an_optional_columns_none_is_an_empty_field_and_only_there() -> None:
+    columns = [Column("basis", Kind.DECIMAL, optional=True), Column("on", Kind.DATE)]
+    assert render(columns, [[None, date(2025, 1, 1)], [Decimal("1.00"), date(2025, 1, 2)]]).text == (
+        '"basis","on"\r\n,2025-01-01\r\n1.00,2025-01-02\r\n'
+    )
+    with pytest.raises(ExportError, match=r"^row 0, column 1 \(on\): a date column takes a date$"):
+        render(columns, [[None, None]])
