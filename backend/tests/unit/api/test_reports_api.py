@@ -24,7 +24,7 @@ from coinacct.storage import chain_cache, tracing
 from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
-from coinacct.storage.settings import set_time_zone
+from coinacct.storage.settings import set_confirmations, set_time_zone
 from coinacct.tax.reports import NOT_RECORDED, POSITIONS
 from coinacct.tax.rules import RULESET
 
@@ -252,7 +252,7 @@ def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
             "automatic": [],
         }
         assert envelope["unsupported"] == list(UNSUPPORTED)
-        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 2)
+        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 3)
 
 
 def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World) -> None:
@@ -626,6 +626,7 @@ def _settings(w: World, time_zone: str = "UTC") -> dict[str, Any]:
 
     return {
         "time_zone": time_zone,
+        "confirmations": 6,
         "accounts": [
             account(w.wallet, "self_custody", False),
             account(w.exchange, "custodial", True),
@@ -650,7 +651,7 @@ def test_every_report_carries_the_envelope_t507(world: World) -> None:
         out = world.get(route).json()
         assert "blocked" not in out, route
         assert out["app_version"] == APP_VERSION, route
-        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 2), route
+        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 3), route
         assert out["settings"] == _settings(world, "America/New_York"), route
         assert out["unsupported"] == list(UNSUPPORTED), route
         hashes.add(_hash(out))
@@ -671,16 +672,21 @@ def test_a_blocked_report_carries_the_envelope_t507(world: World) -> None:
             out["settings"],
             out["input_hash_format"],
             out["unsupported"],
-        ) == (APP_VERSION, RULESET, _settings(world), 2, list(UNSUPPORTED)), route
+        ) == (APP_VERSION, RULESET, _settings(world), 3, list(UNSUPPORTED)), route
         assert type(out["input_hash_format"]) is int, route
         _hash(out)
 
 
 def test_the_input_hash_follows_the_input_t503(world: World) -> None:
-    """The hash changes with an event, the time zone and an account's setting, and comes back when
-    the input does."""
+    """The hash changes with an event, the time zone, the confirmation threshold and an account's
+    setting, and comes back when the input does."""
     _sales(world)
     first = _hash(world.get(ROUTES[2]).json())
+    set_confirmations(world.db, 1)
+    out = world.get(ROUTES[2]).json()
+    assert (out["settings"]["confirmations"], _hash(out) != first) == (1, True)
+    set_confirmations(world.db, 6)
+    assert _hash(world.get(ROUTES[2]).json()) == first
     set_time_zone(world.db, "Pacific/Auckland")
     zoned = _hash(world.get(ROUTES[2]).json())
     set_time_zone(world.db, "UTC")
