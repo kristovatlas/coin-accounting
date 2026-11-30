@@ -247,8 +247,10 @@ class Unchecked:
     method, provisionally: each of its spends blocks, and so does each linked arrival into it and each
     self-transfer into it from a traced wallet, so the wallet blocks whether or not it has spent yet.
     `chain_order` and `chain_date` (ADR 0046 §1, `_ordered`): its ordering moment would reach the
-    stored event `other`, of an account its transaction touches, or fall on another date than its
-    block time (pushed there by the chain event `other`), so its account isn't traced in this run."""
+    stored event `other`, of an account its transaction touches, or `other` is an arrival linked to a
+    coin it spends recorded at or after that moment (`_arrives_late`), or the moment would fall on
+    another date than its block time (pushed there by the chain event `other`), so its account isn't
+    traced in this run."""
 
     event: int
     reason: Check

@@ -80,6 +80,8 @@ function untraced(event: number, reason: string, other?: number): string {
     return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time, or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
     return `Event ${event}'s transaction would run after event ${other}'s, which is in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+  if (reason === "chain_order") // the engine's own check, which names no other event
+    return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time. Correct one of their timestamps, or unlink or correct the other event.`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
 }
 
