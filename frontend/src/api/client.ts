@@ -472,8 +472,9 @@ export type Envelope = {
 export type Blocking =
   | { kind: "missing_lots"; event: number; sats: number; proceeds: string }
   | { kind: "unknown_basis"; lot: string }
-  // a wallet with no tracking start names its account; every other untraced block, its event (ADR 0041)
-  | { kind: "untraced"; account: number; reason: "no_tracking_start" }
+  // a wallet with no tracking start, or whose unconfirmed transactions the last mempool pass couldn't
+  // check, names its account; every other untraced block, its event (ADR 0041)
+  | { kind: "untraced"; account: number; reason: "no_tracking_start" | "mempool_unchecked" }
   // a chain-order or date block also names the other event (ADR 0046 §1)
   | { kind: "untraced"; event: number; reason: string; other?: number; other_txid?: string }
   // a transaction from outside paying a traced wallet coins the run can't pass (ADR 0041 §4)

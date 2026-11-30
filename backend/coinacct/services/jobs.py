@@ -32,10 +32,11 @@ from dataclasses import dataclass, field
 from typing import Final
 
 from coinacct.chain import node_checks
+from coinacct.chain.mempool import MempoolView
 from coinacct.chain.scans import Scan
 from coinacct.chain.txs import ChainRpc
 from coinacct.domain.secret import Secret
-from coinacct.services import chain_sync
+from coinacct.services import chain_sync, imports
 from coinacct.services.discovery import Grown
 from coinacct.storage.chain_cache import scan_marker
 from coinacct.storage.db import Connection
@@ -183,10 +184,28 @@ class JobWorker:
 Discover = Callable[[ChainRpc, Connection, Collection[str], Callable[[], bool]], Grown]
 
 
+class LastMempool:
+    """The last mempool pass a sync finished, for the ledger (ADR 0041 §5, T-207): in memory only,
+    never stored (PLAN §1, the pass is ephemeral). None until a sync finishes one, as when offline. A
+    pass the tip moved under keeps the one before: the next sync, which the move queues, replaces it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._view: MempoolView | None = None
+
+    def get(self) -> MempoolView | None:
+        with self._lock:
+            return self._view
+
+    def set(self, view: MempoolView) -> None:
+        with self._lock:
+            self._view = view
+
+
 class TipPoller:
     """Polls the node's tip and queues a tip-change job when it moves (§3, §8.4)."""
 
-    def __init__(  # noqa: PLR0913 - the node, the DB, the worker, what to scan, and discovery
+    def __init__(  # noqa: PLR0913 - the node, the DB, the worker, what to scan, discovery and the mempool
         self,
         rpc: ChainRpc,
         conn: Connection,
@@ -195,9 +214,11 @@ class TipPoller:
         *,
         interval: float = POLL_SECONDS,
         discover: Discover | None = None,
+        mempool: LastMempool | None = None,
     ) -> None:
         self._rpc, self._conn, self._worker, self._subjects = rpc, conn, worker, subjects
         self._discover = discover
+        self._mempool = mempool
         self._interval = interval
         self._last: object = None
         self._requested = threading.Event()
@@ -237,11 +258,14 @@ class TipPoller:
         if cancelled.is_set():
             self._last = None
             return None
+        scans = self._subjects()
         try:
-            result = chain_sync.sync(self._rpc, self._conn, self._subjects(), cancelled.is_set)
+            result = chain_sync.sync(self._rpc, self._conn, scans, cancelled.is_set)
         except BaseException:
             self._last = None  # failed: the next poll queues the sync again, tip moved or not
             raise
+        if self._mempool is not None and result.pending is not None:
+            self._mempool.set(MempoolView(result.pending, self._refused(scans, result.mempool_refused)))
         if not result.complete and (result.waiting or not result.over_budget):
             self._last = None  # unfinished: the next poll queues the sync again
         elif result.target is not None:
@@ -254,6 +278,14 @@ class TipPoller:
         if result.named is not None and result.named.more:
             self.request_sync()  # more transactions events name than one sync caches (#372)
         return result
+
+    def _refused(self, scans: Sequence[Scan], refused: Sequence[str]) -> frozenset[str] | None:
+        """The scripts the pass couldn't cover; None, covering none, if the DB can't say (fail closed)."""
+        try:
+            return imports.refused_scripts(self._conn, scans, refused)
+        except Exception as e:
+            log.warning("mapping the mempool pass's refused subjects failed: %s", type(e).__name__)
+            return None
 
     def _grow_windows(
         self, discover: Discover, result: chain_sync.SyncResult, cancelled: threading.Event
@@ -346,7 +378,7 @@ def no_subjects() -> Sequence[Scan]:
     return ()
 
 
-def start_chain_jobs(  # noqa: PLR0913 - the endpoint, its credentials, the DB, the subjects and discovery
+def start_chain_jobs(  # noqa: PLR0913 - the endpoint, its credentials, the DB, the subjects, discovery and the mempool
     host: str,
     port: int,
     user: str,
@@ -355,12 +387,13 @@ def start_chain_jobs(  # noqa: PLR0913 - the endpoint, its credentials, the DB, 
     db: Connection,
     subjects: Callable[[], Sequence[Scan]] = no_subjects,
     discover: Discover | None = None,
+    mempool: LastMempool | None = None,
 ) -> ChainJobs:
     """Start the job worker and the tip poller against the configured node (online mode only)."""
     rpc = node_checks.connect(host, port, user, password)
     abort_rpc = node_checks.connect(host, port, user, password, timeout=ABORT_SECONDS)
     worker = JobWorker()
-    poller = TipPoller(rpc, db, worker, subjects, discover=discover)
+    poller = TipPoller(rpc, db, worker, subjects, discover=discover, mempool=mempool)
     worker.start()
     poller.start()
     return ChainJobs(abort_rpc, db, worker, poller)

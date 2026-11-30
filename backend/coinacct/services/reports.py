@@ -14,9 +14,10 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   shows it (`Run.blocking`: the engine's conditions, a wallet transaction's named by its leaving event,
   then the ledger's own checks of coin-traced wallets' chain data, an unconfirmed transaction
   included, ADR 0041), and the stored events built on a transaction a reorg removed while the review
-  queue holds it (`Reorged`). Not yet passed: unconfirmed transactions only the mempool holds, which
-  no event or link names in the chain cache (#293). A blocking condition of any year blocks every
-  report (`Blocked`).
+  queue holds it (`Reorged`). Unconfirmed transactions only the mempool holds block their traced
+  wallets from the chain jobs' last mempool pass, and so does a traced wallet that pass couldn't
+  cover; with no pass known yet (offline, or before the first sync), none blocks. A blocking
+  condition of any year blocks every report (`Blocked`).
 - **Stale choices** (ADR 0044, #323): every report, blocked or not, lists each event whose stored
   choice of lots the engine couldn't apply (`Stale`), with the warning that the user's identification
   wasn't used and the method that was: the account's FIFO standing order, or FIFO otherwise (the
@@ -61,6 +62,7 @@ from coinacct.services.ledger import (
     Run,
     Unchecked,
     UncheckedCoin,
+    UncheckedWallet,
     named,
     refused,
     run_upto,
@@ -209,9 +211,10 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 6  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+_HASH_FORMAT: Final = 7  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
 # 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
-# and the reorged txids no event names; 6: the unnamed wallet transactions' blocks (`spends`)
+# and the reorged txids no event names; 6: the unnamed wallet transactions' blocks (`spends`); 7: the
+# wallets whose unconfirmed transactions the last mempool pass couldn't check
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,6 +372,9 @@ def _payload(run: Run) -> str:
                 ),
                 key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3], x[4] or "", x[5]),
             )
+        ),
+        "unchecked_wallets": _canonical(
+            sorted([u.account, u.reason] for u in run.unchecked if isinstance(u, UncheckedWallet))
         ),
         "wallets": None
         if run.wallets is None

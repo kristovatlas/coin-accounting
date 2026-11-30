@@ -15,13 +15,13 @@ import pytest
 
 from coinacct import launcher
 from coinacct.chain import node_checks
-from coinacct.chain.mempool import PendingActivity
+from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.chain.scans import Scan
 from coinacct.domain.secret import Secret
 from coinacct.rpc import RpcTransportError
 from coinacct.services import chain_sync, jobs
 from coinacct.services.discovery import Grown
-from coinacct.services.jobs import JobWorker, State, TipPoller
+from coinacct.services.jobs import JobWorker, LastMempool, State, TipPoller
 from coinacct.services.lifecycle import DEADLINE_SECONDS
 from coinacct.services.named_txs import NamedTxs
 from coinacct.storage import chain_cache as cc
@@ -606,3 +606,28 @@ def test_a_sync_that_left_named_transactions_uncached_is_queued_again_t205(
     wait_for(lambda: w.job(first).state is State.DONE)  # type: ignore[union-attr]
     assert (poller.poll() is not None) is again
     w.stop()
+
+
+def test_a_finished_mempool_pass_is_kept_for_the_ledger_adr0041(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In memory only (PLAN §1); a pass the tip moved under (None) keeps the one before, and one whose
+    gaps can't be mapped covers no script (ADR 0041 §5, T-205)."""
+    pending = (PendingActivity("receive", "0014" + "aa" * 20, "11" * 32, 0, 5),)
+    results = iter(
+        [
+            chain_sync.SyncResult(None, Tip(bh(500), 500), True, pending=pending),
+            chain_sync.SyncResult(None, Tip(bh(501), 501), False, pending=None),
+            chain_sync.SyncResult(None, Tip(bh(502), 502), True, pending=(), mempool_refused=("addrs:0:x",)),
+        ]
+    )
+    monkeypatch.setattr(chain_sync, "sync", lambda *a: next(results))
+    last = LastMempool()
+    poller = TipPoller(Node(500), conn, JobWorker(), lambda: [], interval=3600, mempool=last)
+    assert last.get() is None
+    poller._sync(threading.Event())
+    assert last.get() == MempoolView(pending, frozenset())
+    poller._sync(threading.Event())
+    assert last.get() == MempoolView(pending, frozenset())
+    poller._sync(threading.Event())
+    assert last.get() == MempoolView((), None)  # the subject isn't among the scans the sync ran

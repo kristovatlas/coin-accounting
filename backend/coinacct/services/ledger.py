@@ -110,6 +110,7 @@ from itertools import islice
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
+from coinacct.chain.mempool import MempoolView
 from coinacct.domain.chain import Outpoint, Tx, TxOut
 from coinacct.services.imports import ImportRefused, db_errors
 from coinacct.storage import accounts, chain_cache, events, settings, tracing
@@ -155,6 +156,7 @@ __all__ = [
     "Run",
     "Unchecked",
     "UncheckedCoin",
+    "UncheckedWallet",
     "UnknownBasis",
     "Untraced",
     "automatic_accounts",
@@ -322,7 +324,18 @@ class UncheckedCoin:
     spends: bool = False
 
 
-Blocked = Unchecked | UncheckedCoin
+@dataclass(frozen=True, slots=True)
+class UncheckedWallet:
+    """Blocking: traced wallet `account`'s unconfirmed transactions aren't known (ADR 0041 §5, T-207,
+    T-205): the last mempool pass couldn't cover one of its scripts (a busy script over the limit, or a
+    pass the node refused or garbled), so a spend or receipt below the threshold could be missed. The
+    next sync's pass mends it. The account isn't traced in this run."""
+
+    account: int
+    reason: Literal["mempool_unchecked"] = "mempool_unchecked"
+
+
+Blocked = Unchecked | UncheckedCoin | UncheckedWallet
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +411,7 @@ class Chain:
     places: Mapping[str, tuple[int, int]] = field(default_factory=dict)
     receipts: Sequence[Receipt] = ()  # every output the chain sync saw paying a self-custody script
     spendings: Sequence[Spending] = ()  # every coin of a self-custody script the chain sync saw spent
+    mempool: MempoolView | None = None  # the last mempool pass a sync finished; None: none known yet
     # the user's time zone, for a chain event's tax date and the date check (ADR 0046 §1): required, so
     # the check never runs in another zone than `engine_events`' tax dates
     zone: tzinfo = field(kw_only=True)
@@ -415,6 +429,7 @@ def traced_wallets(
     unchecked: list[Blocked] = []
     spends, left_out = _spends(stored, chain, unchecked)
     blocks = _Blocks(unchecked, left_out)
+    _unconfirmed(chain, frozenset(starts), blocks)
     # first: a transaction spending the wallet's coins blocks as such (`spends`), not as a receipt
     unnamed = _unnamed(chain, stored, frozenset(starts), blocks)
     receipts = _receipts(chain, links, frozenset(starts), blocks)
@@ -512,6 +527,8 @@ def _unnamed_tx(key: str, u: _Unnamed, place: ChainPlace, moment: datetime, chai
 def _blocked_key(u: Blocked) -> tuple[int, int, str, str]:
     if isinstance(u, Unchecked):
         return 0, u.event, "", u.reason
+    if isinstance(u, UncheckedWallet):
+        return 2, u.account, "", u.reason
     return 1, u.account, u.txid, u.reason
 
 
@@ -653,6 +670,33 @@ def _unnamed(
             continue
         out[f"{UNNAMED}{txid}"] = _Unnamed(account, tx)
     return out
+
+
+def _unconfirmed(chain: Chain, started: frozenset[int], blocks: _Blocks) -> None:
+    """Every transaction the last mempool pass saw paying or spending a traced wallet's script blocks
+    that wallet (ADR 0041 §5: below the threshold, as every mempool transaction is; T-207), and so does
+    a traced wallet whose scripts the pass couldn't cover (`UncheckedWallet`). Traced: a self-custody
+    account with a tracking start, or whose method tracing doesn't support (it blocks anyway). No pass
+    known yet (offline, or before the first sync finishes one) blocks nothing: the cache alone is all
+    the run can know then, as before the mempool pass existed."""
+    view = chain.mempool
+    if view is None:
+        return
+    traced = (started | chain.other_method) & chain.self_custody
+    if view.refused is None:  # the pass's gaps couldn't be mapped to scripts: none is covered
+        uncovered = set(traced)
+    else:
+        uncovered = {a for s in view.refused if (a := chain.owners.get(s)) in traced}
+    for account in sorted(uncovered):
+        blocks.add(UncheckedWallet(account), account)
+    found: dict[tuple[int, str], bool] = {}
+    for p in view.pending:
+        owner = chain.owners.get(p.script_hex)
+        if owner is not None and owner in traced:
+            key = (owner, p.txid)
+            found[key] = found.get(key, False) or p.kind == "spend"
+    for (account, txid), spends in sorted(found.items()):
+        blocks.add(UncheckedCoin(account, txid, "unconfirmed", spends=spends), account)
 
 
 def _spends_own(tx: Tx, r: Spending, owners: Mapping[str, int]) -> bool:
@@ -1253,7 +1297,14 @@ def standing_methods(tax_accounts: Sequence[accounts.TaxAccount]) -> dict[str, M
 
 
 type Blocking = (
-    MissingLots | UnknownBasis | Untraced | OpeningMismatch | OpeningBasisAdded | Unchecked | UncheckedCoin
+    MissingLots
+    | UnknownBasis
+    | Untraced
+    | OpeningMismatch
+    | OpeningBasisAdded
+    | Unchecked
+    | UncheckedCoin
+    | UncheckedWallet
 )
 
 
@@ -1312,8 +1363,14 @@ def named(result: Result) -> Result:
 class Ledger:
     """The engine's run of everything stored, for the API's ledger and report routes."""
 
-    def __init__(self, open_reader: Callable[[], Connection]) -> None:
+    def __init__(
+        self,
+        open_reader: Callable[[], Connection],
+        mempool: Callable[[], MempoolView | None] = lambda: None,
+    ) -> None:
+        """`mempool` gives the chain jobs' last mempool pass (`services.jobs.LastMempool`), or None."""
         self._open_reader = open_reader
+        self._mempool = mempool
 
     def run(self) -> Run:
         """The engine's input, from one snapshot of the user DB, its run, and the events whose stored
@@ -1337,7 +1394,7 @@ class Ledger:
                     confirmations = settings.confirmations(reader)
                 except settings.SettingsError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
-                traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone)
+                traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone, self._mempool())
                 reader.execute("COMMIT")
             finally:
                 reader.close()
@@ -1393,12 +1450,13 @@ def run_upto(run: Run, as_of: date) -> Result:
         raise refused(e) from None
 
 
-def _read_wallets(
+def _read_wallets(  # noqa: PLR0913, PLR0917 - the snapshot, what it holds, the settings and the mempool
     reader: Connection,
     stored: Sequence[Stored],
     tax_accounts: Sequence[accounts.TaxAccount],
     confirmations: int,
     zone: tzinfo,
+    mempool: MempoolView | None = None,
 ) -> Traced:
     """The tracking starts, links and chain data `traced_wallets` checks, in the reader's snapshot, with
     the confirmation threshold read there too (T-207). A damaged record or cached row is refused with
@@ -1451,5 +1509,16 @@ def _read_wallets(
         stored,
         links,
         starts,
-        Chain(self_custody, txs, owners, other_method, confirmations, places, receipts, spendings, zone=zone),
+        Chain(
+            self_custody,
+            txs,
+            owners,
+            other_method,
+            confirmations,
+            places,
+            receipts,
+            spendings,
+            mempool,
+            zone=zone,
+        ),
     )

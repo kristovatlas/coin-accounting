@@ -1005,6 +1005,8 @@ def _blocking(item: Any) -> dict[str, Any]:
         }
     if isinstance(item, ledger_service.UnknownBasis):
         return {"kind": "unknown_basis", "lot": item.lot}
+    if isinstance(item, ledger_service.UncheckedWallet):  # its unconfirmed transactions aren't known
+        return {"kind": "untraced", "account": item.account, "reason": item.reason}
     if isinstance(item, ledger_service.Untraced | ledger_service.Unchecked | ledger_service.UncheckedCoin):
         return _untraced(item)
     if isinstance(item, report_service.Reorged):  # a report's only, from the review queue (T-506)

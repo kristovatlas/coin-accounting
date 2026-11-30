@@ -13,8 +13,10 @@ import pytest
 
 from coinacct.api.app import _blocking, _stopped, _usd, create_app
 from coinacct.api.session import Sessions
+from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
+from coinacct.services.jobs import LastMempool
 from coinacct.services.ledger import Ledger, Unchecked, UncheckedCoin, Untraced
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
@@ -44,13 +46,14 @@ class World:
         exchange = ac.add_entity(self.db, "Some exchange", "exchange")
         self.exchange = ac.add_tax_account(self.db, "Exchange", "custodial", entity_id=exchange)
         reader = lambda: open_reader(data)  # noqa: E731 - one opener for both services
+        self.mempool = LastMempool()  # the chain jobs' last pass: none until a test sets one
         self.app = create_app(
             port=PORT,
             sessions=Sessions(TOKEN),
             status=lambda: NodeStatus(online=False, chain="regtest", reasons=()),
             on_quit=lambda: None,
             events=Events(self.db, reader, now=lambda: NOW),
-            ledger=Ledger(reader),
+            ledger=Ledger(reader, self.mempool.get),
         )
         session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
         self.auth = {"Authorization": f"Bearer {session}"}
@@ -541,3 +544,18 @@ def test_the_replay_stop_names_a_stored_event_or_a_received_coin_adr0040(
     stopped: str | None, shown: object
 ) -> None:
     assert _stopped(stopped) == shown
+
+
+def test_unconfirmed_activity_and_an_uncovered_wallet_block_by_account_adr0041(world: World) -> None:
+    """The last mempool pass (ADR 0041 §5, T-207, T-205): a transaction below the threshold paying a
+    traced wallet blocks naming its txid; a wallet whose scripts the pass couldn't cover, its account."""
+    script = "0014" + "77" * 20
+    ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
+    world.mempool.set(MempoolView((PendingActivity("receive", script, "ab" * 32, 0, 5_000),), None))
+    reply = world.ledger()
+    assert reply.status == 200
+    assert reply.json()["blocking"] == [
+        {"kind": "untraced", "account": world.wallet, "txid": "ab" * 32, "reason": "unconfirmed"},
+        {"kind": "untraced", "account": world.wallet, "reason": "mempool_unchecked"},
+        {"kind": "untraced", "account": world.manual, "reason": "mempool_unchecked"},
+    ]

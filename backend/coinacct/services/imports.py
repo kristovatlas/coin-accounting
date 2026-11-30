@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final
@@ -296,6 +296,32 @@ def _digest(*parts: str) -> str:
 def descriptor_subject(d: accounts.Descriptor) -> str:
     """The scan subject of a descriptor's current window (see the module docstring)."""
     return f"desc:{_digest(d.text, str(d.range_end), str(d.start_height))}"
+
+
+def refused_scripts(
+    conn: Connection, scans: Sequence[Scan], refused: Collection[str]
+) -> frozenset[str] | None:
+    """The scripts of the subjects in `refused`, from the `scans` a sync ran (`subjects`): an address
+    bucket's own `raw()` members, and a descriptor's derived scripts. None if a refused subject isn't
+    among them, or holds anything else: the caller then covers no script (ADR 0041 §5)."""
+    names = set(refused)
+    if not names:
+        return frozenset()
+    by_subject = {descriptor_subject(d): d for d in accounts.descriptors(conn)}
+    out: set[str] = set()
+    for scan in scans:
+        if scan.subject not in names:
+            continue
+        names.discard(scan.subject)
+        d = by_subject.get(scan.subject)
+        if d is not None:
+            out.update(script for _, script in accounts.descriptor_scripts(conn, d.id))
+            continue
+        for o in scan.scanobjects:
+            if not (isinstance(o, str) and o.startswith("raw(") and o.endswith(")")):
+                return None
+            out.add(o[4:-1])
+    return None if names else frozenset(out)
 
 
 def subjects(conn: Connection) -> list[Scan]:

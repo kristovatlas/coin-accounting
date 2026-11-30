@@ -235,7 +235,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "d36cfbdbe69913aff827aa34a503c608ba7eaf4cd17fcfc02a61fc2232ab5298"
+PINNED = "b8d328c7f55d9b9e75f628cece8ce1d1bccbffea7e6bcd6366a6f25b52956267"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -653,7 +653,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 6  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 7  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -689,7 +689,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            6,
+            7,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,

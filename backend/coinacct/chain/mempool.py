@@ -42,6 +42,17 @@ class PendingActivity:
     prevout: Outpoint | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MempoolView:
+    """The last finished mempool pass, as the ledger checks traced wallets against it (ADR 0041 §5,
+    T-207): its unconfirmed activity, and the scripts it couldn't cover (a subject over the limit, or a
+    pass the node refused or garbled). `refused` is None when a refused subject couldn't be mapped to its
+    scripts: then no traced wallet counts as covered. Kept in memory only, never stored (PLAN §1)."""
+
+    pending: tuple[PendingActivity, ...]
+    refused: frozenset[str] | None = frozenset()
+
+
 def pending_activity(rpc: ChainRpc, scanobjects: Sequence[Any], tip: Tip) -> list[PendingActivity]:
     """The mempool's activity for `scanobjects` on top of `tip`, the reference tip the cache has
     caught up to."""

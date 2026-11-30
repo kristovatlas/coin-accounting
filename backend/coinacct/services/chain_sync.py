@@ -13,8 +13,9 @@ T-207, T-210, T-212).
   Every `SyncResult` reports the whole queue.
 - Before the target becomes the last-seen tip, the mempool pass is rebuilt at that tip, one subject
   at a time (§8.4; `chain.mempool`), so one busy script over the limit only hides its own unconfirmed
-  activity (T-205); `mempool_refused` names the subjects without a pass. The pass is display-only:
-  a refused or failed pass never holds up confirmed progress. Only a tip that moved during it leaves
+  activity (T-205); `mempool_refused` names the subjects without a pass. The pass never holds up
+  confirmed progress: a refused or failed one only leaves the ledger blocking the traced wallets it
+  couldn't cover (`services.jobs.LastMempool`, ADR 0041 §5). Only a tip that moved during it leaves
   the catch-up unfinished.
 - Last, the transactions the stored events and lot links name are cached, up to a bound per sync
   (`services.named_txs`, #372), so the ledger can trace wallet spends and check links. Like the

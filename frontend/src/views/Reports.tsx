@@ -188,9 +188,11 @@ function blocking(b: Blocking): string {
           : receivedTx(b.account, b.txid, b.reason, b.other, b.other_txid);
       if ("transaction" in b) return unrecorded(b.transaction, b.reason);
       if ("outpoint" in b) return receivedCoin(b.outpoint, b.reason);
-      return "account" in b
-        ? `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`
-        : untraced(b.event, b.reason, b.other, b.other_txid);
+      if ("account" in b)
+        return b.reason === "mempool_unchecked"
+          ? `Wallet account ${b.account}'s unconfirmed transactions couldn't be checked: the last mempool pass didn't cover one of its addresses (a very busy address, or a node error). Sync again.`
+          : `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`;
+      return untraced(b.event, b.reason, b.other, b.other_txid);
     case "unknown_basis":
       return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "reorged":
