@@ -15,6 +15,7 @@ from coinacct.tax.engine import (
     Acquisition,
     ChainPlace,
     Coin,
+    CoinLot,
     Disposal,
     EngineError,
     Event,
@@ -439,3 +440,26 @@ def test_a_moved_withdrawal_under_an_earlier_override_sets_the_opening_deadline_
     )
     result = run([HELD[0], HELD[1], allocation, moved], wallets=WALLETS)
     assert result.opening_late == (LateOpening("open", NOON - timedelta(minutes=30), early, "wd"),)
+
+
+def test_a_moved_withdrawal_near_the_calendars_end_is_checked_without_overflow() -> None:
+    """The range check compares differences, so a moment within two hours of the last representable
+    time is refused with the engine's own error, never an overflow."""
+    end = datetime.max.replace(tzinfo=UTC) - timedelta(hours=1)
+    moved = Transfer(
+        "wd",
+        "x",
+        "w",
+        end.date(),
+        end,
+        "withdrawal",
+        1_000,
+        100,
+        coins=(Coin("c:0", 900, 900),),
+        raw_at=end + timedelta(minutes=30),
+    )
+    late = replace(moved, at=end - timedelta(hours=2), raw_at=end + timedelta(minutes=30))
+    with pytest.raises(EngineError, match="recorded time is after its moment"):
+        run([Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")), late], wallets=WALLETS)
+    result = run([Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")), moved], wallets=WALLETS)
+    assert result.coins == (CoinLot("c:0", "e1@wd", 900),)

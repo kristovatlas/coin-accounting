@@ -2104,7 +2104,8 @@ def _raw(event: Disposal | Transfer | WalletTx | Received) -> datetime:
 
 def _deadline_time(event: Disposal | Transfer | WalletTx | Received) -> datetime:
     """The time an event counts at for the opening allocation's deadline (ADR 0046 §2, §6): its raw
-    time, or a chain event's override if earlier."""
+    time, or a chain event's override if earlier, or for a linked arrival moved to its coin (§3) its
+    moment (the coin's override) if earlier."""
     raw = _raw(event)
     if (
         isinstance(event, WalletTx | Received)
@@ -2205,12 +2206,18 @@ def _checked_moment(event: Disposal | Transfer | WalletTx | Received, last: date
     # a linked arrival moved to its coin (ADR 0046 §3) is recorded at the earlier of its own time and
     # its coin's block time, which an earlier override of that block time (§6, at most two hours off)
     # can put after the moment (#485)
-    if isinstance(event, Transfer) and event.coins and event.raw_at is not None:
-        latest = event.at + OVERRIDE_RANGE
+    moved = isinstance(event, Transfer) and bool(event.coins) and event.raw_at is not None
     for e in leaving:
         if isinstance(e, Disposal | Transfer) and e.raw_at is not None:
             _check_moment(e.raw_at, f"event {e.id!r}: its recorded time")
-            if e.raw_at > e.at and (latest is None or e.raw_at > max(latest, e.at)):
+            # differences, not sums: a moment near the calendar's end can't overflow
+            allowed = OVERRIDE_RANGE if moved else None
+            past = e.raw_at > e.at and (
+                e.raw_at - e.at > allowed
+                if allowed is not None
+                else latest is None or e.raw_at > max(latest, e.at)
+            )
+            if past:
                 raise EngineError(f"event {e.id!r}: its recorded time is after its moment")
     if abs((event.on - event.at.date()).days) > 1:
         raise EngineError(f"event {event.id!r}: its tax date is more than a day from its moment")

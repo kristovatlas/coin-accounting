@@ -1496,9 +1496,10 @@ def engine_events(
         # the recorded time a choice is judged against: the block time, whatever the override, so an
         # override never makes a late choice look on time, nor an on-time one late (ADR 0046 §2, §6)
         raw_at = None if place is None else place.block_time
-        if s.id in moved:  # a moved arrival runs at its coin's start; recorded at the earlier time (§3)
-            # of the exchange's time and the block time, whatever an override of the coin's block time
-            # says (§6: an override never makes an on-time choice late; the engine allows it, #485)
+        # a moved arrival runs at its coin's start, recorded at the earlier of the exchange's time and the
+        # block time, whatever an override says (§3, §6: an override never makes an on-time choice late;
+        # the engine allows it, #485)
+        if s.id in moved:
             moment = moved[s.id].start
             raw_at = min(e.at, moved[s.id].block_time)
         ident, account = str(s.id), str(e.account)
