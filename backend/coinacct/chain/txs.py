@@ -26,7 +26,17 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any, Final, Protocol, TypeIs
 
-from coinacct.domain.chain import MAX_SATS, Outpoint, Tx, TxIn, TxOut, btc_to_sats, is_hash, is_hex
+from coinacct.domain.chain import (
+    MAX_BLOCK_TIME,
+    MAX_SATS,
+    Outpoint,
+    Tx,
+    TxIn,
+    TxOut,
+    btc_to_sats,
+    is_hash,
+    is_hex,
+)
 from coinacct.rpc import RpcCallError, RpcError
 
 # Core's RPC_INVALID_ADDRESS_OR_KEY, returned when getrawtransaction doesn't know the txid.
@@ -205,7 +215,7 @@ def parse_tx(raw: object) -> Tx:
     if not _is_int(confirmations) or confirmations < 0 or (blockhash is None and confirmations):
         raise MalformedTxError("confirmations don't match the block")
     block_time = obj.get("blocktime")
-    if block_time is not None and (not _is_int(block_time) or block_time < 0):
+    if block_time is not None and (not _is_int(block_time) or not 0 <= block_time <= MAX_BLOCK_TIME):
         raise MalformedTxError("blocktime isn't a timestamp")
     vin, vout = obj.get("vin"), obj.get("vout")
     if not isinstance(vin, list) or not vin or not isinstance(vout, list) or not vout:

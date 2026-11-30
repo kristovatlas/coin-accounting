@@ -30,7 +30,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from coinacct.domain.chain import MAX_SATS, Outpoint, Tx, TxIn, TxOut, is_hash, is_hex
+from coinacct.domain.chain import MAX_BLOCK_TIME, MAX_SATS, Outpoint, Tx, TxIn, TxOut, is_hash, is_hex
 from coinacct.storage.chain_state import Tip, last_tip, set_tip
 from coinacct.storage.db import DbError, transaction
 
@@ -525,7 +525,7 @@ def _decode(txid: str, blockhash: str, confirmations: int, data: str) -> Tx:
         if not isinstance(d, dict) or set(d) != {"time", "in", "out"}:
             raise TypeError
         time = d["time"]
-        if time is not None and (type(time) is not int or time < 0):
+        if time is not None and (type(time) is not int or not 0 <= time <= MAX_BLOCK_TIME):
             raise TypeError
         inputs = tuple(_decode_in(i) for i in d["in"])
         outputs = tuple(_decode_out(o) for o in d["out"])

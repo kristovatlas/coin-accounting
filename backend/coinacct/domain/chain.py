@@ -25,6 +25,7 @@ from typing import Final, TypeIs
 
 SATS_PER_BTC: Final = 100_000_000
 MAX_SATS: Final = 21_000_000 * SATS_PER_BTC
+MAX_BLOCK_TIME: Final = 0xFFFFFFFF  # a block header's time is a 32-bit unsigned count of seconds
 # Core's MAX_SCRIPT_SIZE: a longer output script can never be spent, so it never enters the UTXO set.
 MAX_SCRIPT_BYTES: Final = 10_000
 OP_RETURN: Final = "6a"
