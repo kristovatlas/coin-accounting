@@ -411,8 +411,11 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
    - **Basis and holding period** in the sell planner wait for M6's coin tracing (#293); the planner shows doxx sets only.
    - **Mixing:** detection only suggests; the user's flag alone changes the plan (ADR 0010). Auto-*setting* the flag (`source` `auto`) is left to the owner (T-504).
    - **Receipts** from income and gifts name no payer yet (T-511).
+   - **Graph badges:** the graph doesn't show doxx sets or draw certain and inferred links differently; only the sell planner view does (#493).
+   - **Suggested events:** receipt suggestions are a read-only list in the sell planner; none becomes an event, or can be accepted or rejected, and there is no suggestions inbox (#493).
+   - **Stored doxx tags:** doxx sets are computed on every plan, not stored as PLAN §2's `doxx_tag`; only the user's overrides are stored (`doxx_override`, m0017).
 
-   What M4 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-504, T-505, T-511) and the `review-panel` issues #300, #303, #348, #402, #403, #405, #406, #409, #411–#413, #415, #416, #429–#434, #447, #448, #450, #451 and #453–#455.
+   What M4 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-504, T-505, T-511) and the `review-panel` issues #300, #303, #348, #402, #403, #405, #406, #409, #411–#413, #415, #416, #429–#434, #447, #448, #450, #451, #453–#455 and #493.
 6. **M5 prices:** USD from Coin Metrics' daily reference rate with Bitstamp as the cross-check (ADR 0039), display FX for all pairs, proxy support.
 7. **M6 lot engine:**
    - events, per-account basis
