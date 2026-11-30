@@ -16,6 +16,7 @@ import pytest
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin
+from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
 from coinacct.storage import tracing as tr
@@ -228,20 +229,20 @@ def test_a_receipt_at_the_confirmation_threshold_runs(
     assert run.unchecked == () and len(received(run)) == 1
 
 
-@pytest.mark.parametrize("second", ["other-block", "same-output"])
-def test_two_activity_rows_for_one_output_block_its_wallet_t207(
+@pytest.mark.parametrize("second", ["other-block", "other-output"])
+def test_activity_rows_the_cached_copy_doesnt_bear_out_block_its_wallet_t207(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, second: str
 ) -> None:
-    """A stale row from another block, or the same output twice: the sync's record can't be trusted."""
+    """A stale row for the output from another block, or the wallet's row moved onto an output that
+    pays someone else: the sync's record can't be trusted. (Two rows for one output in one block can't
+    be stored: the activity table's key holds the block.)"""
     conn, ledger = db
     receive(chain)
-    row = cc.Activity(
-        "receive", WALLET_SCRIPT, h(50), 0, 2_000, h(77) if second == "other-block" else h(10_120), 125
-    )
-    if second == "same-output":
+    if second == "other-block":
+        row = cc.Activity("receive", WALLET_SCRIPT, h(50), 0, 2_000, h(77), 125)
+        cc.put_activity(conn, [row], chain.tip)
+    else:
         conn.execute("UPDATE activity SET n = 1 WHERE txid = ? AND n = 0", (h(50),))
-        row = cc.Activity("receive", WALLET_SCRIPT, h(50), 0, 2_000, h(10_120), 120)
-    cc.put_activity(conn, [row], chain.tip)
     assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "cache_mismatch"),)
 
 
@@ -529,3 +530,35 @@ def test_a_receipt_isnt_blocked_by_another_wallets_event_its_transaction_also_pa
     run = ledger.run()
     assert run.unchecked == ()
     assert [r.outpoint for r in received(run)] == [f"{h(50)}:0", f"{h(51)}:0"]
+
+
+def test_an_output_paying_the_wallet_that_no_row_records_blocks_as_cache_damage_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Two outputs pay the wallet, but the sync's rows hold one: the other coin would neither draw
+    from the pool nor block, so the transaction can't be trusted."""
+    conn, ledger = db
+    receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, WALLET_SCRIPT, KEYHASH)))
+    conn.execute("DELETE FROM activity WHERE txid = ? AND n = 1", (h(50),))
+    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "cache_mismatch"),)
+
+
+def test_a_row_naming_another_script_of_the_same_wallet_blocks_as_cache_damage_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Ownership alone isn't enough: the row's script is the output's (T-207)."""
+    conn, ledger = db
+    second = "0014" + "55" * 20
+    ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    receive(chain)
+    conn.execute("UPDATE activity SET script_hex = ? WHERE txid = ?", (second, h(50)))
+    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "cache_mismatch"),)
+
+
+def test_a_zero_value_output_doesnt_block_while_its_transaction_isnt_cached(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """It is no coin (§3), so there's nothing to wait for."""
+    _conn, ledger = db
+    receive(chain, outputs=(TxOut(0, WALLET_SCRIPT, KEYHASH), TxOut(8_990, STRANGER, KEYHASH)), cached=False)
+    assert ledger.run().unchecked == ()

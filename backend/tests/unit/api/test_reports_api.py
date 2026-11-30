@@ -265,7 +265,11 @@ def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World
     world.db.execute("INSERT INTO review_queue (txid) VALUES (?)", (txid,))  # as a reorg leaves it
     world.db.execute("INSERT INTO review_queue (txid) VALUES (?)", ("cd" * 32,))  # no event's
     for route in ROUTES:
-        assert world.get(route).json()["blocked"] == [{"kind": "reorged", "event": event}]
+        assert world.get(route).json()["blocked"] == [
+            {"kind": "reorged", "event": event},
+            # a received coin's or a link's: what was built on it can't be told any more (ADR 0041 §5)
+            {"kind": "reorged", "txid": "cd" * 32},
+        ]
 
 
 def test_a_wallet_spend_below_the_confirmation_threshold_blocks_every_report_t207(world: World) -> None:

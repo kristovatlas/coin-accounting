@@ -491,7 +491,9 @@ export type Blocking =
   | { kind: "untraced"; transaction: string; reason: string }
   // a received coin no link covers, after its wallet's tracking start (ADR 0041 §3)
   | { kind: "untraced"; outpoint: string; reason: string }
-  | { kind: "reorged"; event: number };
+  | { kind: "reorged"; event: number }
+  // a removed transaction no stored event names: a received coin's, or a link's (T-506)
+  | { kind: "reorged"; txid: string };
 /** A lot part as the ledger shows it: an allocation, a gift given or a moved part. */
 export type Part = {
   lot: string;

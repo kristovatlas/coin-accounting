@@ -99,13 +99,13 @@ function receivedTx(account: number, txid: string, reason: string, other?: numbe
   const tx = `Transaction ${txid}, paying wallet account ${account},`;
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
   if (reason === "cache_mismatch")
-    return `${tx} is cached in a form that contradicts what the chain sync recorded, which syncing again can't mend. Remove the chain cache from your data, then sync again.`;
+    return `${tx} is cached in a form that contradicts what the chain sync recorded, which syncing again can't mend. There is no in-app fix for a damaged chain cache yet (issue #467); don't delete your data to clear it.`;
   if (reason === "unconfirmed")
     return `${tx} has fewer confirmations than your threshold. Wait for more blocks, then sync again.`;
   if (reason === "other_method")
-    return `${tx} pays a wallet whose standing method isn't oldest-first or whole-wallet FIFO, which coin tracing doesn't support yet. Record and link each coin it received, or change the wallet's standing method.`;
+    return `${tx} pays a wallet whose standing method isn't oldest-first or whole-wallet FIFO, which coin tracing doesn't support yet. Change the wallet's standing method to oldest-first (FIFO).`;
   if (reason === "identical_outputs")
-    return `${tx} pays it two outputs of the same value and script, so which one takes which lots can't be told apart. Record each of these coins (where it came from) and link it.`;
+    return `${tx} pays it two outputs of the same value and script, so which one takes which lots can't be told apart. Record one purchase covering these coins and link it to each of them.`;
   if (reason === "chain_order" && other !== undefined)
     return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time. Correct that event's timestamp.`;
   if (reason === "chain_date" && other !== undefined)
@@ -175,7 +175,9 @@ function blocking(b: Blocking): string {
     case "unknown_basis":
       return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "reorged":
-      return `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
+      return "txid" in b
+        ? `Transaction ${b.txid}, which paid or spent coins of your wallets, was reorganized out of the chain. Review the coins it received and the links to it.`
+        : `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }

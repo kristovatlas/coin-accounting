@@ -157,6 +157,10 @@ def test_a_reorged_events_block_is_listed_with_the_engines(db: tuple[sqlite3.Con
     out = Reports(ledger).summary(2025)
     assert out.report == service.Blocked((service.Reorged(bought),))
     assert (out.stale, out.automatic) == ((), ())
+    # a queued txid no event names (a received coin's, or a link's) blocks too (ADR 0041 §5)
+    conn.execute("INSERT INTO review_queue (txid) VALUES (?)", ("cd" * 32,))
+    again = Reports(ledger).summary(2025)
+    assert again.report == service.Blocked((service.Reorged(bought), service.ReorgedTx("cd" * 32)))
 
 
 # --- the report envelope (PLAN §8; T-503, T-507) ---------------------------------------------------------
@@ -230,7 +234,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "89ceaccbd22c6b6a5ad118455291ec424c8501e4ac785a964ec63d9da383057b"
+PINNED = "d36cfbdbe69913aff827aa34a503c608ba7eaf4cd17fcfc02a61fc2232ab5298"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -297,6 +301,7 @@ def test_the_input_hash_is_stable_across_runs_t503() -> None:
         pytest.param({"txids": {1: "ac" * 32}}, id="txid"),
         pytest.param({"txids": {1: "ab" * 32, 2: "cd" * 32}}, id="txid-added"),
         pytest.param({"reorged": (1,)}, id="reorged"),
+        pytest.param({"reorged_txids": ("cd" * 32,)}, id="reorged-txid"),
         # what the ledger's own chain checks block: the same engine input, blocked or not (T-207)
         pytest.param({"unchecked": (Unchecked(2, "unconfirmed"),)}, id="unconfirmed"),
         pytest.param({"unchecked": (Unchecked(2, "bad_link"),)}, id="bad-link"),
