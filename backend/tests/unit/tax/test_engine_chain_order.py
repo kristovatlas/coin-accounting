@@ -122,6 +122,8 @@ def test_coins_one_transaction_pays_come_in_their_canonical_rank_after_its_walle
         run([*COIN, received("r1", NOON, place, 1), received("r0", NOON, place, 0)], wallets=WALLETS)
     with pytest.raises(EngineError, match="out of chain order"):
         run([*COIN, received("r0", NOON, place, 0), wallet_tx], wallets=WALLETS)
+    with pytest.raises(EngineError, match="out of chain order"):  # two at one place and rank
+        run([*COIN, received("r0", NOON, place, 0), received("r1", NOON, place, 0)], wallets=WALLETS)
     for rank in (-1, True):
         with pytest.raises(EngineError, match="rank"):
             run([*COIN, received("r0", NOON, place, rank)], wallets=WALLETS)
