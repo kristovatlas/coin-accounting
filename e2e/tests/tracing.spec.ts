@@ -53,7 +53,7 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await expect(row).toHaveCount(1);
     await expect(row.locator("td").nth(1)).toHaveText("none");
     await expect(row.locator(".clear-start")).toHaveCount(0);
-    await row.getByLabel("Tracking start for Cold wallet (UTC)").fill("2025-01-01T00:00:00");
+    await row.getByLabel("Tracking start for Cold wallet (UTC)").fill("2025-01-01T00:00");
     await row.locator(".set-start").click();
     await expect(row.locator("td").nth(1)).toHaveText(/^2025-01-01T00:00:00(\+00:00|Z)$/);
     await row.locator(".clear-start").click();
@@ -161,11 +161,11 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
       page.locator("#graph-open").click(),
     ]);
     await expect(page.locator("#graph-panel-txid")).toHaveText(txid);
-    // The override's time comes from the cached block's own time (one minute later), never the wall clock.
+    // The override's time comes from the cached block's own time (one minute later, to the minute), never the wall clock.
     const blockTime = ((await opened.json()) as { block_time: number | null }).block_time;
     expect(typeof blockTime).toBe("number");
     await page.locator("#override-txid").fill(txid);
-    await page.locator("#override-at").fill(new Date(((blockTime ?? 0) + 60) * 1000).toISOString().slice(0, 19));
+    await page.locator("#override-at").fill(new Date(((blockTime ?? 0) + 60) * 1000).toISOString().slice(0, 16)); // minutes: `fill` takes no seconds
     await page.locator("#override-set").click();
     const override = page.locator("#block-times tbody tr");
     await expect(override).toHaveCount(1);
