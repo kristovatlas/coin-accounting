@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import re
 import sqlite3
 import tomllib
+import types
+import typing
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -19,7 +22,7 @@ import pytest
 from coinacct.domain.version import APP_VERSION
 from coinacct.services import reports as service
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, Unchecked, run_upto
+from coinacct.services.ledger import REFUSED, Ledger, Run, Unchecked, run_upto
 from coinacct.services.reports import Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
@@ -30,6 +33,7 @@ from coinacct.storage.db import open_db, open_reader
 from coinacct.storage.settings import set_time_zone
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
+from coinacct.tax.rules import RULESET
 from coinacct.tax.tracing import Output
 
 AT = "2026-10-14T12:00:00+00:00"
@@ -346,6 +350,15 @@ def test_the_input_hash_leaves_out_what_isnt_tax_input() -> None:
     [
         (_event(0, basis=10.0), "can't take a float"),  # architecture §2: no floats in tax figures
         (_event(1, at=NOON.replace(tzinfo=None)), "timezone-aware moments only"),
+        # #393: a USD amount is in exact cents at one exponent, as storage gives it; any other way of
+        # writing an equal amount is refused rather than hashed apart from it
+        (_event(0, basis=D("10")), "exact cents, written one way"),
+        (_event(0, basis=D("10.0")), "exact cents, written one way"),
+        (_event(0, basis=D("10.000")), "exact cents, written one way"),
+        (_event(0, basis=D("1E+1")), "exact cents, written one way"),
+        (_event(1, proceeds=D("-0.00")), "exact cents, written one way"),
+        (_event(2, missing_basis=D("NaN")), "exact cents, written one way"),
+        (_event(0, basis=object()), "can't take a object"),
     ],
 )
 def test_the_input_hash_refuses_a_value_it_cant_serialize_one_way(inputs: object, match: str) -> None:
@@ -353,12 +366,124 @@ def test_the_input_hash_refuses_a_value_it_cant_serialize_one_way(inputs: object
         service.input_hash(_run(inputs=inputs))
 
 
+def test_storages_usd_amounts_hash_at_one_exponent_393(db: tuple[sqlite3.Connection, Ledger]) -> None:
+    """`Decimal("10")` and `Decimal("10.00")` are stored alike, so the engine's input carries the same
+    amount at exponent -2 either way and hashes alike; `D("10")` itself is refused (above)."""
+    conn, ledger = db
+    wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    hashes = []
+    for basis in (D("10"), D("10.00"), D("10.000")):
+        bought = ev.add_event(
+            conn, ev.Event("buy", wallet, datetime(2025, 1, 2, tzinfo=UTC), 1_000, basis), at=AT
+        )
+        run = ledger.run()
+        (acquisition,) = run.inputs
+        assert isinstance(acquisition, engine.Acquisition)
+        assert acquisition.basis is not None and acquisition.basis.as_tuple().exponent == -2
+        hashes.append(
+            service.input_hash(dataclasses.replace(run, inputs=[dataclasses.replace(acquisition, id="1")]))
+        )
+        conn.execute("DELETE FROM event WHERE id = ?", (bought,))
+    assert hashes[0] == hashes[1] == hashes[2]
+    assert service.input_hash(_run(inputs=_event(1, proceeds=D("0.00")))) != PINNED  # a zero is taken
+
+
+@pytest.mark.parametrize("unhashable", [D("10"), 10.0])
+def test_an_input_the_hash_cant_take_is_the_fixed_refusal_t403(
+    db: tuple[sqlite3.Connection, Ledger], monkeypatch: pytest.MonkeyPatch, unhashable: object
+) -> None:
+    """#393: a `TypeError` from `input_hash` is the fixed refusal an engine error without an event
+    gets, on every report, never the type's or the value's text."""
+    conn, ledger = db
+    _sale(conn, ac.add_tax_account(conn, "Wallet", "self_custody"), 2025)
+    run = ledger.run()
+    # the builders don't read a txid as a number
+    bad = dataclasses.replace(run, txids={1: unhashable})  # type: ignore[dict-item]
+    monkeypatch.setattr(ledger, "run", lambda: bad)
+    reports = Reports(ledger)
+    for build in (
+        lambda: reports.form_8949(2025),
+        lambda: reports.income(2025),
+        lambda: reports.summary(2025),
+        lambda: reports.holdings(date(2025, 12, 31)),
+        lambda: reports.audit_trail(2025),
+    ):
+        with pytest.raises(ImportRefused) as e:
+            build()
+        assert str(e.value) == REFUSED
+        assert e.value.__cause__ is None and e.value.__suppress_context__
+
+
+def _samples(hint: object) -> list[object]:
+    """A value of each shape `hint` allows: every member of a union, every literal, and a dataclass
+    built from the first sample of each field."""
+    if isinstance(hint, typing.TypeAliasType):
+        return _samples(hint.__value__)
+    origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if origin in (types.UnionType, typing.Union):
+        return [s for a in args for s in _samples(a)]
+    if origin is typing.Literal:
+        return list(args)
+    if origin is tuple:
+        return [(), *((s,) for s in _samples(args[0]))]
+    samples: dict[object, list[object]] = {
+        type(None): [None],
+        bool: [True],
+        int: [1],
+        str: ["a"],
+        bytes: [b"\x00\xff"],
+        Decimal: [D("1.00"), D("0.00")],
+        date: [date(2025, 1, 2)],
+        datetime: [NOON],
+    }
+    if hint in samples:
+        return samples[hint]
+    assert isinstance(hint, type) and dataclasses.is_dataclass(hint), f"no sample for {hint!r}"
+    hints = typing.get_type_hints(hint)
+    return [hint(**{f.name: _samples(hints[f.name])[0] for f in dataclasses.fields(hint)})]
+
+
+def _event_types() -> list[type]:
+    """Every dataclass an engine event can hold, the events' own types first."""
+    found: list[type] = []
+    pending: list[object] = [engine.Event]
+    while pending:
+        hint = pending.pop(0)
+        if isinstance(hint, typing.TypeAliasType):
+            pending.append(hint.__value__)
+        elif isinstance(hint, type) and dataclasses.is_dataclass(hint):
+            if hint not in found:
+                found.append(hint)
+                pending.extend(typing.get_type_hints(hint).values())
+        else:
+            pending.extend(typing.get_args(hint))
+    return found
+
+
+def test_the_hash_takes_every_field_of_every_engine_event_393() -> None:
+    """Each field of each engine event dataclass, and of each dataclass they hold, takes every shape
+    its annotation allows, so no event the ledger passes later is refused by the hash by surprise."""
+    found = _event_types()
+    names = {t.__name__ for t in found}
+    assert {"Acquisition", "Disposal", "Transfer", "WalletTx", "Received", "OpeningAllocation"} <= names
+    assert {"Pick", "Coin", "OpeningLot", "Output", "Spent"} <= names  # the walk reaches nested types
+    for kind in found:
+        hints = typing.get_type_hints(kind)
+        base = {f.name: _samples(hints[f.name])[0] for f in dataclasses.fields(kind)}
+        for f in dataclasses.fields(kind):
+            for sample in _samples(hints[f.name]):
+                value = kind(**(base | {f.name: sample}))
+                canonical = service._canonical(value)
+                assert isinstance(canonical, dict) and canonical["type"] == kind.__name__, (kind, f.name)
+
+
 def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.Connection, Ledger]) -> None:
     conn, ledger = db
     wallet = ac.add_tax_account(conn, "Wallet", "self_custody", standing_method="fifo", automatic=False)
     entity = ac.add_entity(conn, "Some exchange", "exchange")
     exchange = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=entity, issues_1099da=True)
-    _sale(conn, wallet, 2025)
+    _sale(conn, exchange, 2025)  # on the exchange: a wallet's sale needs its transaction (ADR 0041)
+    tracing.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)  # else it blocks
     set_time_zone(conn, "Europe/Amsterdam")
     reports = Reports(ledger)
     run = ledger.run()
@@ -384,14 +509,54 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
+        assert out.input_hash_format == 3  # the format `PINNED` was pinned in
+        assert not isinstance(out.report, service.Blocked)
+        assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
     assert reports.summary(2025).input_hash != service.input_hash(run)
 
 
+def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Connection, Ledger]) -> None:
+    """#393: the hash's format and the rule set, known before the run, are on a blocked report too."""
+    conn, ledger = db
+    wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    ev.add_event(
+        conn,
+        ev.Event(
+            "gift_in",
+            wallet,
+            datetime(2024, 1, 2, tzinfo=UTC),
+            1_000,
+            None,
+            fmv=D("10.00"),
+            donor_acquired=date(2020, 1, 1),
+        ),
+        at=AT,
+    )
+    reports = Reports(ledger)
+    run = ledger.run()
+    for out in (
+        reports.form_8949(2025),
+        reports.income(2025),
+        reports.summary(2025),
+        reports.holdings(date(2025, 12, 31)),
+        reports.audit_trail(2025),
+    ):
+        assert isinstance(out.report, service.Blocked)
+        assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
+            service.input_hash(run),
+            3,
+            RULESET,
+            APP_VERSION,
+            service.UNSUPPORTED,
+        )
+
+
 def test_the_input_hash_holds_no_path_t503(tmp_path: Path) -> None:
-    """The same stored data in two data directories hashes the same: no path enters the hash."""
-    hashes = []
-    for name in ("one", "two"):
+    """The same stored data in two data directories hashes the same: no path enters the hashed text."""
+    hashes, texts = [], []
+    names = ("datadir-alpha", "datadir-beta")
+    for name in names:
         d = tmp_path / name
         d.mkdir(mode=0o700)
         data = open_data_dir(str(d))
@@ -399,9 +564,14 @@ def test_the_input_hash_holds_no_path_t503(tmp_path: Path) -> None:
         record_chain(conn, "regtest")
         _sale(conn, ac.add_tax_account(conn, "Wallet", "self_custody"), 2025)
         conn.close()
-        hashes.append(Reports(Ledger(functools.partial(open_reader, data))).summary(2025).input_hash)
+        ledger = Ledger(functools.partial(open_reader, data))
+        hashes.append(Reports(ledger).summary(2025).input_hash)
+        texts.append(service._payload(ledger.run()))
     assert hashes[0] == hashes[1]
-    assert str(tmp_path) not in hashes[0]
+    assert texts[0] == texts[1]
+    for text in texts:
+        assert str(tmp_path) not in text
+        assert not any(name in text for name in names)
 
 
 def test_the_app_version_is_the_projects() -> None:
@@ -409,10 +579,29 @@ def test_the_app_version_is_the_projects() -> None:
     assert APP_VERSION == tomllib.loads(pyproject.read_text())["project"]["version"]
 
 
+# Each item of PLAN §7's out-of-scope list, as PLAN words it, and the `UNSUPPORTED` entry it is
+PLAN_ITEMS = {
+    "lost/stolen coins": "lost or stolen coins (PLAN §7)",
+    "forks/airdrops": "forks and airdrops (PLAN §7)",
+    "state taxes": "state taxes: only US federal tax is figured (PLAN §7)",
+    "§1015(d) gift-tax basis adjustments": "gift-tax basis adjustments under §1015(d) (PLAN §7)",
+}
+_OUT_OF_SCOPE = re.compile(r"- \*\*Out of scope for v1\*\* \([^)]*\): (?P<items>[^.]+)\. ")
+
+
 def test_the_unsupported_list_is_plans_out_of_scope_list_t507() -> None:
+    """#393: both ways. Every item PLAN lists maps to exactly one entry, and every entry citing PLAN maps
+    back to one of its items, so an item added to PLAN, or an entry added here, fails until mapped."""
     plan = (Path(__file__).resolve().parents[4] / "PLAN.md").read_text()
     (line,) = [x for x in plan.splitlines() if x.startswith("- **Out of scope for v1**")]
-    for item in ("lost/stolen coins", "forks/airdrops", "state taxes", "§1015(d) gift-tax basis adjustments"):
-        assert item in line  # each item below is still PLAN's
-    assert len(service.UNSUPPORTED) == 5
-    assert all(s.endswith(("(PLAN §7)", "(tax/rules)")) for s in service.UNSUPPORTED)
+    match = _OUT_OF_SCOPE.match(line)
+    assert match is not None, line
+    items = [i.strip() for i in match["items"].split(",")]
+    assert len(items) == len(set(items)) == 4
+    assert set(items) == set(PLAN_ITEMS)  # every PLAN item is mapped, and the table names no other
+    assert len(set(PLAN_ITEMS.values())) == len(PLAN_ITEMS)  # one entry per item
+    from_plan = [s for s in service.UNSUPPORTED if s.endswith("(PLAN §7)")]
+    assert sorted(from_plan) == sorted(PLAN_ITEMS.values())  # every PLAN-sourced entry maps back
+    others = [s for s in service.UNSUPPORTED if s not in from_plan]
+    assert others == ["tax years outside 2013 to 2026, which have no rule set (tax/rules)"]
+    assert len(service.UNSUPPORTED) == len(set(service.UNSUPPORTED))

@@ -39,7 +39,7 @@ ROUTES = (
     "/api/reports/holdings?as_of=2025-12-31",
     "/api/reports/audit-trail?year=2025",
 )
-ENVELOPE = ("app_version", "settings", "input_hash", "unsupported")
+ENVELOPE = ("app_version", "ruleset", "settings", "input_hash", "input_hash_format", "unsupported")
 # synthetic scripts: the wallet's own, someone else's, and an exchange's deposit address
 WALLET_SCRIPT, STRANGER, EXCHANGE_SCRIPT = ("0014" + byte * 20 for byte in ("11", "33", "44"))
 KEYHASH = "witness_v0_keyhash"
@@ -252,6 +252,7 @@ def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
             "automatic": [],
         }
         assert envelope["unsupported"] == list(UNSUPPORTED)
+        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 3)
 
 
 def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World) -> None:
@@ -650,6 +651,7 @@ def test_every_report_carries_the_envelope_t507(world: World) -> None:
         out = world.get(route).json()
         assert "blocked" not in out, route
         assert out["app_version"] == APP_VERSION, route
+        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 3), route
         assert out["settings"] == _settings(world, "America/New_York"), route
         assert out["unsupported"] == list(UNSUPPORTED), route
         hashes.add(_hash(out))
@@ -664,11 +666,14 @@ def test_a_blocked_report_carries_the_envelope_t507(world: World) -> None:
     for route in ROUTES:
         out = world.get(route).json()
         assert out["blocked"][0]["kind"] == "unknown_basis", route
-        assert (out["app_version"], out["settings"], out["unsupported"]) == (
-            APP_VERSION,
-            _settings(world),
-            list(UNSUPPORTED),
-        ), route
+        assert (
+            out["app_version"],
+            out["ruleset"],
+            out["settings"],
+            out["input_hash_format"],
+            out["unsupported"],
+        ) == (APP_VERSION, RULESET, _settings(world), 3, list(UNSUPPORTED)), route
+        assert type(out["input_hash_format"]) is int, route
         _hash(out)
 
 
