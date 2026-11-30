@@ -401,7 +401,7 @@ def test_a_cached_transaction_missing_a_spent_coin_is_listed_as_partial_t511(wor
     assert h(32) not in plan.uncached
 
 
-def test_a_wholly_cached_world_lists_no_partial_transaction(world: World) -> None:
+def test_a_world_whose_cached_transactions_are_whole_lists_none_as_partial(world: World) -> None:
     assert world.planner.plan().partial == ()
 
 
@@ -582,6 +582,7 @@ def test_two_outputs_of_one_value_dont_look_like_a_coinjoin(data: DataDir) -> No
     w.conn.close()
 
 
-def test_a_flagged_two_output_transaction_isnt_listed_as_a_detected_mix(world: World) -> None:
-    """tx7 looks like nothing (two outputs) and is flagged; the uncached ones' coins aren't known."""
+def test_the_world_has_no_transaction_that_looks_like_a_mix(world: World) -> None:
+    """tx7 looks like nothing (two outputs); the uncached ones' coins aren't known. A flagged likely mix
+    isn't listed either: `test_the_users_flag_settles_the_suggestion_either_way_t504`."""
     assert world.planner.plan().detected_mixes == ()

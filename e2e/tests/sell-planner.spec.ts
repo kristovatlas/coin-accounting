@@ -2,7 +2,8 @@
 // and see its coins under "No known link" (never "private", T-505), with basis and holding period named
 // as not available yet (#293). Then record a withdrawal from an exchange whose transaction paid one of
 // them: that coin is linked to the exchange, certainly, and its address's other coins by reuse (T-511).
-// Then the user removes that link (an override), sees it listed with what it kept off, and undoes it.
+// Then the user removes that link (an override), sees it listed with what it kept off, and undoes it;
+// and adds a link to an employer who knows the user, which is certain, spreads by reuse, and is undone.
 // The production build under the real CSP. Synthetic regtest data only: the harness mines to a public
 // test address.
 import { pathToFileURL } from "node:url";
