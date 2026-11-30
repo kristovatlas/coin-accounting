@@ -218,22 +218,60 @@ def test_a_transaction_carries_the_users_mixing_flag(data: DataDir, conn: sqlite
     assert offline(data, conn).tx(h(1), h(490)).mixing is False
 
 
-def test_a_transaction_nobody_flagged_that_looks_like_a_coinjoin_is_marked_detected_t504(
+def _mix(n: int, *, block: int | None = 490, spent: tuple[str, str] = (THEIRS, MINE), values: int = 3) -> Tx:
+    """Transaction `n` paying `values` outputs of one value, spending two coins, paid to `spent`."""
+    one = tx(
+        n, block=block, outputs=tuple(TxOut(10_000, THEIRS, "witness_v0_keyhash") for _ in range(values))
+    )
+    ins = tuple(
+        TxIn(Outpoint(h(n + 1000 + k), 0), 0xFFFFFFFD, TxOut(30_000, script, "witness_v0_keyhash"))
+        for k, script in enumerate(spent)
+    )
+    return dataclasses.replace(one, inputs=ins)
+
+
+def test_a_transaction_nobody_flagged_that_looks_like_a_coinjoin_is_suggested_t504(
     data: DataDir, conn: sqlite3.Connection
 ) -> None:
-    equal = tuple(TxOut(10_000, THEIRS, "witness_v0_keyhash") for _ in range(3))
-    cc.put_tx(conn, tx(1, outputs=equal), 490, TIP)
+    cc.put_tx(conn, _mix(1), 490, TIP)
     found = offline(data, conn).tx(h(1), h(490))
     assert (found.mixing, found.mixing_detected) == (None, True)
-    tags.set_mixing(conn, h(1), False, at="2026-10-08T12:00:00+00:00")  # the user's flag overrides it
+    tags.set_mixing(conn, h(1), False, at="2026-10-08T12:00:00+00:00")  # the user's flag settles it
     found = offline(data, conn).tx(h(1), h(490))
     assert (found.mixing, found.mixing_detected) == (False, False)
     tags.set_mixing(conn, h(1), True, at="2026-10-08T12:05:00+00:00")
     assert offline(data, conn).tx(h(1), h(490)).mixing_detected is False
 
 
-def test_two_outputs_of_one_value_arent_marked_detected(data: DataDir, conn: sqlite3.Connection) -> None:
-    equal = tuple(TxOut(10_000, THEIRS, "witness_v0_keyhash") for _ in range(2))
+@pytest.mark.parametrize(
+    "kw",
+    [
+        pytest.param({"values": 2}, id="two-equal-outputs"),
+        pytest.param({"spent": (MINE, MINE)}, id="only-the-users-coins"),  # a split, a batched payment
+    ],
+)
+def test_what_doesnt_look_like_a_mix_isnt_suggested(data: DataDir, conn: sqlite3.Connection, kw: Any) -> None:
+    """Two outputs of one value; or equal outputs spending only the user's coins: no multi-party mix."""
+    cc.put_tx(conn, _mix(1, **kw), 490, TIP)
+    assert offline(data, conn).tx(h(1), h(490)).mixing_detected is False
+
+
+def test_another_partys_mix_is_suggested_too(data: DataDir, conn: sqlite3.Connection) -> None:
+    """A CoinJoin of others' coins that pays the user (a payout from a mix) looks like one too."""
+    cc.put_tx(conn, _mix(1, spent=(THEIRS, THEIRS)), 490, TIP)
+    assert offline(data, conn).tx(h(1), h(490)).mixing_detected is True
+
+
+def test_an_unconfirmed_mix_isnt_suggested(data: DataDir, conn: sqlite3.Connection, chain: FakeChain) -> None:
+    """The planner reads only confirmed transactions, so the graph suggests none it wouldn't list."""
+    chain.txs[(h(1), None)] = _mix(1, block=None)
+    assert online(data, conn).tx(h(1), None).mixing_detected is False
+
+
+def test_a_single_input_transaction_with_equal_outputs_isnt_suggested(
+    data: DataDir, conn: sqlite3.Connection
+) -> None:
+    equal = tuple(TxOut(10_000, THEIRS, "witness_v0_keyhash") for _ in range(3))
     cc.put_tx(conn, tx(1, outputs=equal), 490, TIP)
     assert offline(data, conn).tx(h(1), h(490)).mixing_detected is False
 

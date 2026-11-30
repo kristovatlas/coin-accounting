@@ -186,4 +186,6 @@ def test_a_transaction_that_looks_like_a_coinjoin_is_listed_t504(data: DataDir) 
         w.conn.close()
     assert body["detected_mixes"] == [h(2)]
     links = coins(body)[(h(2), 1)]["links"]
-    assert {link["confidence"] for link in links if link["entity"] == w.exchange} == {"inferred"}
+    assert {link["confidence"] for link in links if link["entity"] == w.exchange} == {
+        "certain"
+    }  # suggested only

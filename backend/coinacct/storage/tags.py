@@ -183,11 +183,6 @@ def mixing(conn: sqlite3.Connection, txid: str) -> bool | None:
     return None if row is None else bool(row[0])
 
 
-def mixing_txids(conn: sqlite3.Connection) -> frozenset[str]:
-    """Every txid flagged mixing, in one read (`mixing` reads one)."""
-    return frozenset(str(t) for (t,) in conn.execute("SELECT txid FROM tx_flag WHERE mixing = 1"))
-
-
 def flags(conn: sqlite3.Connection) -> dict[str, bool]:
     """Every transaction's mixing flag that someone set, in one read: True mixing, False not mixing."""
     return {str(t): bool(m) for t, m in conn.execute("SELECT txid, mixing FROM tx_flag")}

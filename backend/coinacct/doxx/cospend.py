@@ -83,6 +83,14 @@ def looks_like_coinjoin(output_sats: Sequence[int]) -> bool:
     return any(c >= COINJOIN_EQUAL_OUTPUTS for c in counts.values())
 
 
+def looks_like_mix(output_sats: Sequence[int], owned_inputs: Sequence[bool]) -> bool:
+    """A CoinJoin's look, to suggest the mixing flag (never to set it, ADR 0010): it looks like one
+    (`looks_like_coinjoin`) and spends at least two coins, one of them not the user's (`owned_inputs`,
+    each input's). A transaction spending only the user's coins, such as a split into equal coins or a
+    batched payment, is no multi-party mix."""
+    return len(owned_inputs) >= 2 and not all(owned_inputs) and looks_like_coinjoin(output_sats)
+
+
 def candidates(inputs: Sequence[CoSpendInput]) -> tuple[Candidate, ...]:
     """The owners among the recorded inputs, by entity id, each with its accounts among them."""
     accounts: dict[int, set[int]] = {}

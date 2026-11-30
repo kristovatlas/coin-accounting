@@ -63,7 +63,7 @@ function message(error: unknown): string {
 }
 
 function classes(node: Node): string {
-  if (node.kind === "tx") return (node.mixing ?? node.detected) ? "tx mixing" : "tx";
+  if (node.kind === "tx") return node.mixing ? "tx mixing" : "tx";
   return `output ${ownerClass(node)}`;
 }
 
@@ -293,7 +293,7 @@ function TxPanel(props: {
   const { node, session, accounts, onMixing, onTagged } = props;
   const [version, setVersion] = useState(0); // a saved mixing flag changes what is suggested
   const [saving, setSaving] = useState(false);
-  const [mixing, setMixingChoice] = useState(node.mixing ?? node.detected);
+  const [mixing, setMixingChoice] = useState(node.mixing ?? false); // the user's, never the suggestion's
   const [result, setResult] = useState<string | null>(null);
   const [changes, setChanges] = useState<Change[] | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -340,9 +340,9 @@ function TxPanel(props: {
       </label>{" "}
       {node.mixing === null && node.detected && (
         <p id="graph-mixing-detected">
-          Nobody has marked this transaction, but it looks like a CoinJoin (several outputs of one value), so the
-          sell planner counts it as mixing: links pass through it only as inferred. Save to keep that, or untick
-          and save if you know it isn&apos;t a mix.
+          This looks like a CoinJoin (several outputs of one value, and coins of others spent alongside yours), and
+          nobody has marked it. The sell planner counts it as mixing only once you mark it: until then, links
+          through it keep their certainty. Tick and save if you know it is a mix.
         </p>
       )}
       <button id="graph-mixing-save" type="button" disabled={saving} onClick={save}>

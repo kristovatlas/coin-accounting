@@ -14,7 +14,7 @@ export type TxNode = {
   txid: string;
   blockhash: string | null;
   mixing: boolean | null; // the user's flag
-  detected: boolean; // nobody has set the flag, and it looks like a CoinJoin
+  detected: boolean; // unflagged and confirmed, and it looks like a CoinJoin: a suggestion only
 };
 export type OutputNode = {
   kind: "output";

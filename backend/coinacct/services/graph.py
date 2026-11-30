@@ -41,9 +41,10 @@ from coinacct.chain import reorg, spenders, txs
 from coinacct.chain.spenders import BIP30_OVERWRITTEN, Spend, SpendState
 from coinacct.chain.txs import ChainRpc, NodeError
 from coinacct.domain.chain import Outpoint, Tx, TxOut
-from coinacct.doxx.cospend import CoSpend, CoSpendInput, looks_like_coinjoin, suggest_cospend
+from coinacct.doxx.cospend import CoSpend, CoSpendInput, looks_like_mix, suggest_cospend
 from coinacct.services.imports import ImportRefused, OfflineError, db_errors
 from coinacct.storage import accounts, chain_cache, tags
+from coinacct.storage.accounts import ME
 from coinacct.storage.chain_cache import SpentBy, StaleTipError, reference_tip
 from coinacct.storage.chain_state import Tip
 from coinacct.storage.db import Connection
@@ -92,7 +93,7 @@ class TxView:
     inputs: tuple[InputView, ...]
     outputs: tuple[OutputView, ...]
     mixing: bool | None = None  # the user's mixing flag (PLAN §3), None if nobody has set one
-    mixing_detected: bool = False  # nobody has set the flag, and it looks like a CoinJoin (T-504)
+    mixing_detected: bool = False  # unflagged and confirmed, and it looks like a CoinJoin: a suggestion
     cospend: CoSpend | None = None  # co-spend suggestions (doxx.cospend; T-504)
 
 
@@ -194,7 +195,14 @@ class Graph:
             lambda r: (_owners(r), tags.mixing(r, found.txid), chain_cache.queued_for_review(r, found.txid))
         )
         view = _view(found, owners)
-        detected = flag is None and looks_like_coinjoin([o.sats for o in view.outputs])
+        owned = [
+            i.owner is not None and i.owner.entity_id == ME for i in view.inputs if i.prevout is not None
+        ]
+        detected = (
+            flag is None
+            and view.blockhash is not None  # as the planner, which reads only confirmed transactions
+            and looks_like_mix([o.sats for o in view.outputs], owned)
+        )
         return dataclasses.replace(
             view, mixing=flag, mixing_detected=detected, cospend=_cospend(view, flag, queued=queued)
         )

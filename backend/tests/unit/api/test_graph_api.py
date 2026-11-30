@@ -94,6 +94,20 @@ def test_a_transaction_carries_the_users_mixing_flag(
     assert world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()["mixing"] is True
 
 
+def test_a_transaction_that_looks_like_a_mix_is_suggested_t504(
+    world: World, chain: FakeChain, conn: sqlite3.Connection
+) -> None:
+    equal = tuple(TxOut(10_000, MINE, "witness_v0_keyhash") for _ in range(3))
+    base = tx(1, outputs=equal)
+    second = TxIn(Outpoint(h(3000), 0), 0xFFFFFFFD, TxOut(30_000, MINE, "witness_v0_keyhash"))
+    chain.txs[(h(1), h(490))] = dataclasses.replace(base, inputs=(*base.inputs, second))
+    body = world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()
+    assert (body["mixing"], body["mixing_detected"]) == (None, True)
+    tags.set_mixing(conn, h(1), False, at="2026-10-08T12:00:00+00:00")
+    body = world.post("/api/graph/tx", {"txid": h(1), "blockhash": h(490)}).json()
+    assert (body["mixing"], body["mixing_detected"]) == (False, False)
+
+
 def test_a_spend_and_an_unspent_snapshot(world: World, chain: FakeChain, conn: sqlite3.Connection) -> None:
     cc.put_tx(conn, tx(1), 490, TIP)
     chain.spends[Outpoint(h(1), 0)] = Spend(Outpoint(h(1), 0), SpendState.SPENT, h(2), h(495))

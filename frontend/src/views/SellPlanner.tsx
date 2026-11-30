@@ -187,8 +187,9 @@ function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
       )}
       {plan.detected_mixes.length > 0 && (
         <Listed id="planner-detected-mixes" items={plan.detected_mixes}>
-          Some transactions nobody has marked look like CoinJoins (several outputs of one value), so this plan counts
-          them as mixing: links pass through them only as inferred. Open one in the graph to mark it either way.
+          Some transactions nobody has marked look like CoinJoins (several outputs of one value, and others'
+          coins spent alongside yours). This plan doesn't count them as mixing until you mark one in the graph,
+          so links through them keep their certainty.
         </Listed>
       )}
       {plan.unmatched_events.length > 0 && (
