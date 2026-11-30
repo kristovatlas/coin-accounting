@@ -262,7 +262,7 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
               <li key={m.log}>
                 {m.kind === "link"
                   ? `A link to output ${m.subject} was changed on ${m.at}, after transaction ${m.txid} spent it (${m.coin_at}).`
-                  : `Account ${m.subject}'s tracking start was changed on ${m.at}, after a coin it reclassifies arrived in transaction ${m.txid} (${m.coin_at}).`}
+                  : `Account ${m.subject}'s tracking start was changed on ${m.at}, after a coin it classifies (as a pool draw or an unrecorded receipt) arrived in transaction ${m.txid} (${m.coin_at}).`}
               </li>
             ))}
           </ul>

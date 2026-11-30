@@ -522,7 +522,7 @@ def _after_the_fact(m: AfterTheFact) -> str:
         )
     return (
         f"tracking start change {m.log} at {m.at}: account {m.subject}'s coin {m.txid}"
-        f" it reclassifies arrived at {m.coin_at.isoformat()}"
+        f" it classifies arrived at {m.coin_at.isoformat()}"
     )
 
 

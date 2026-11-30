@@ -956,3 +956,19 @@ def test_a_damaged_change_log_row_refuses_the_run_with_its_remedy_t408(
     monkeypatch.setattr(target, where, damaged)
     with pytest.raises(ImportRefused, match="restore the user DB from a backup"):
         ledger.run()
+
+
+def test_a_coin_linked_whole_isnt_marked_by_a_tracking_start_moved_past_it_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §4, §5: a coin its links cover whole is its link's, so no start classifies it: moving the
+    start past it marks nothing, judged by the current links (`Traced.covered`)."""
+    conn, ledger = db
+    coin = receive(chain)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), 2_000, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(coin.split(":")[0], 0, 2_000), at=AT)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    assert [m for m in run.after_the_fact if m.kind == "tracking_start"] == []

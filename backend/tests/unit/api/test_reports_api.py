@@ -256,7 +256,7 @@ def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
             "after_the_fact": [],
         }
         assert envelope["unsupported"] == list(UNSUPPORTED)
-        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 9)
+        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 10)
 
 
 def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World) -> None:
@@ -682,7 +682,7 @@ def test_every_report_carries_the_envelope_t507(world: World) -> None:
         out = world.get(route).json()
         assert "blocked" not in out, route
         assert out["app_version"] == APP_VERSION, route
-        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 9), route
+        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 10), route
         assert out["settings"] == _settings(world, "America/New_York"), route
         assert out["unsupported"] == list(UNSUPPORTED), route
         hashes.add(_hash(out))
@@ -703,7 +703,7 @@ def test_a_blocked_report_carries_the_envelope_t507(world: World) -> None:
             out["settings"],
             out["input_hash_format"],
             out["unsupported"],
-        ) == (APP_VERSION, RULESET, _settings(world), 9, list(UNSUPPORTED)), route
+        ) == (APP_VERSION, RULESET, _settings(world), 10, list(UNSUPPORTED)), route
         assert type(out["input_hash_format"]) is int, route
         _hash(out)
 
@@ -853,7 +853,7 @@ def test_every_report_marks_coin_tracing_records_entered_after_the_fact_adr0041(
     # the fixture's links were entered after their coins were spent: marked
     first = world.get(ROUTES[0]).json()["after_the_fact"]
     assert [(m["log"], m["kind"]) for m in first] == [(3, "link"), (5, "link")]
-    monkeypatch.setattr(ledger_service, "after_the_fact", lambda _log, _chain: (_mark(),))
+    monkeypatch.setattr(ledger_service, "after_the_fact", lambda _log, _chain, _covered: (_mark(),))
     shown = {
         "log": 12,
         "at": "2025-03-01T00:00:00+00:00",

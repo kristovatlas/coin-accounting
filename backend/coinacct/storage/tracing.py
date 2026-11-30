@@ -290,12 +290,16 @@ def logged_outpoint(row: Logged) -> str:
     return outpoint
 
 
-def logged_starts(row: Logged) -> tuple[datetime | None, datetime | None]:
-    """A `tracking_start` row's start before and after the change, each None where the account had none.
-    Damage is refused."""
-    if row.kind != "tracking_start" or not _digits(row.subject):
+def logged_starts(row: Logged) -> tuple[int, datetime | None, datetime | None]:
+    """A `tracking_start` row's account, and its start before and after the change, each None where the
+    account had none. Damage is refused: an account id is a positive SQLite rowid, so at most 19 digits
+    (never one `int` would refuse, past Python's 4,300-digit limit)."""
+    if row.kind != "tracking_start" or not _digits(row.subject) or len(row.subject) > 19:
         raise TracingError(_DAMAGED)
-    return _logged_start(row.before), _logged_start(row.after)
+    account = int(row.subject)
+    if not 0 < account < 2**63:
+        raise TracingError(_DAMAGED)
+    return account, _logged_start(row.before), _logged_start(row.after)
 
 
 def _digits(text: str) -> bool:
@@ -308,7 +312,7 @@ def _logged_start(text: str | None) -> datetime | None:
         if state is None:
             return None
         start = datetime.fromisoformat(state["start"])
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, RecursionError):  # RecursionError: JSON nested too deep
         raise TracingError(_DAMAGED) from None
     if start.utcoffset() is None:
         raise TracingError(_DAMAGED)

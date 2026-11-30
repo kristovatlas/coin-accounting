@@ -235,7 +235,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "72492472c29e0deb886ef550699320c44e79fcb0f3201033852bfda65606e3d3"
+PINNED = "71d7eb58240addadb14679b775767213ccd53a9191213c2aa57457e0d705dfd7"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -668,7 +668,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 9  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 10  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -704,7 +704,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            9,
+            10,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,
@@ -806,3 +806,23 @@ def test_the_input_hash_covers_coin_tracings_change_log_adr0041() -> None:
         dataclasses.replace(added, origin="import"),
     ):
         assert service.input_hash(_run(tracing_log=(changed,))) != base
+
+
+def test_the_input_hash_covers_the_after_the_fact_marks_adr0041() -> None:
+    """T-503, ADR 0041 §5: each mark is in the hash, with its row, time, kind, subject, transaction and
+    block time. A mark rests on chain data (a receipt's block time) a blocked run's other inputs may not
+    carry, so two runs differing only there don't share a digest."""
+    from coinacct.services.ledger import AfterTheFact  # noqa: PLC0415 - this test only
+
+    mark = AfterTheFact(1, "2026-11-29T12:00:00+00:00", "tracking_start", "7", "ab" * 32, NOON)
+    base = service.input_hash(_run(after_the_fact=(mark,)))
+    assert base != service.input_hash(_run())
+    for changed in (
+        dataclasses.replace(mark, log=2),
+        dataclasses.replace(mark, at="2026-11-30T12:00:00+00:00"),
+        dataclasses.replace(mark, kind="link"),
+        dataclasses.replace(mark, subject="8"),
+        dataclasses.replace(mark, txid="cd" * 32),
+        dataclasses.replace(mark, coin_at=NOON.replace(hour=11)),
+    ):
+        assert service.input_hash(_run(after_the_fact=(changed,))) != base

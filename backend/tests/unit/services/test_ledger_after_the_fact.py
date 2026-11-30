@@ -232,3 +232,82 @@ def test_no_chain_marks_nothing_adr0041() -> None:
 def test_a_damaged_change_log_row_is_refused_t408(row: tr.Logged) -> None:
     with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
         after_the_fact([row], chain(coin(), spend(), receipts=(receipt(),)))
+
+
+def moved_start() -> tr.Logged:
+    """Entered in 2025, moving the start from 2020 to July 2024, past June's coin."""
+    return start_row(
+        datetime(2025, 1, 1, tzinfo=UTC), datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC)
+    )
+
+
+def test_a_coin_its_links_cover_whole_isnt_classified_by_a_tracking_start_adr0041() -> None:
+    """A linked coin is its link's: it never enters the pool (§4), so no start classifies it."""
+    assert after_the_fact([moved_start()], chain(coin(), receipts=(receipt(),)), {f"{COIN}:0"}) == ()
+    # a link to another output leaves this one to the start
+    assert len(after_the_fact([moved_start()], chain(coin(), receipts=(receipt(),)), {f"{COIN}:1"})) == 1
+
+
+def test_a_burned_or_empty_output_isnt_classified_by_a_tracking_start_adr0041() -> None:
+    """A provably unspendable output, or one of no value, is no coin (§3)."""
+    burned = tx(
+        COIN,
+        ARRIVED,
+        (Outpoint("dd" * 32, 0), TxOut(9_000, STRANGER, KEYHASH)),
+        TxOut(2_000, "6a00", "nulldata"),
+    )
+    assert burned.outputs[0].unspendable
+    assert after_the_fact([moved_start()], chain(burned, receipts=(receipt(),))) == ()
+    empty = Receipt(WALLET, COIN, 0, 0, "cc" * 32, 120, MINE)
+    assert after_the_fact([moved_start()], chain(coin(), receipts=(empty,))) == ()
+
+
+def test_an_other_method_wallets_coin_isnt_classified_by_a_tracking_start_adr0041() -> None:
+    """Its coins from outside block whatever its start (§3)."""
+    base = chain(coin(), receipts=(receipt(),))
+    other = Chain(
+        base.self_custody,
+        base.txs,
+        base.owners,
+        receipts=base.receipts,
+        zone=base.zone,
+        other_method=frozenset({WALLET}),
+    )
+    assert after_the_fact([moved_start()], other) == ()
+
+
+def test_a_mined_coin_is_classified_by_a_tracking_start_adr0041() -> None:
+    """A coinbase paying the wallet is a coin from outside, as `_receipts` takes it."""
+    mined = Tx(COIN, "cc" * 32, 6, int(ARRIVED.timestamp()), (TxIn(None, 0),), (TxOut(2_000, MINE, KEYHASH),))
+    assert mined.coinbase
+    marks = after_the_fact([moved_start()], chain(mined, receipts=(receipt(),)))
+    assert [(m.txid, m.coin_at) for m in marks] == [(COIN, ARRIVED)]
+
+
+def test_a_link_is_marked_against_its_coins_first_spend_adr0041() -> None:
+    """Two cached spends of one output stop the run (T-207); the mark names the earlier, whatever its txid."""
+    late = spend()
+    early = tx(
+        "01" * 32,
+        SPENT - timedelta(days=1),
+        (Outpoint(COIN, 0), TxOut(2_000, MINE, KEYHASH)),
+        TxOut(1_900, STRANGER, KEYHASH),
+    )
+    marks = after_the_fact([link_row(SPENT + timedelta(days=1))], chain(coin(), late, early))
+    assert [(m.txid, m.coin_at) for m in marks] == [("01" * 32, SPENT - timedelta(days=1))]
+
+
+@pytest.mark.parametrize("subject", ["0", "9" * 19, "9" * 5_000])
+def test_a_tracking_start_rows_account_beyond_a_rowid_is_refused_t408(subject: str) -> None:
+    """Never a raw `ValueError` from `int` (Python's 4,300-digit limit): the fixed remedy."""
+    row = tr.Logged(1, "2025-01-01T00:00:00+00:00", "tracking_start", subject, None, "null", "user")
+    with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
+        after_the_fact([row], chain(coin(), receipts=(receipt(),)))
+
+
+def test_a_tracking_start_row_nested_too_deep_is_refused_t408() -> None:
+    row = tr.Logged(
+        1, "2025-01-01T00:00:00+00:00", "tracking_start", "7", None, "[" * 200_000 + "]" * 200_000, "user"
+    )
+    with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
+        after_the_fact([row], chain(coin(), receipts=(receipt(),)))
