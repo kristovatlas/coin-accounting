@@ -425,3 +425,17 @@ def test_only_a_linked_arrival_may_be_recorded_after_its_moment_adr0046() -> Non
     )
     with pytest.raises(EngineError, match="recorded time is after its moment"):
         run([Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")), plain], wallets=WALLETS)
+
+
+def test_a_moved_withdrawal_under_an_earlier_override_sets_the_opening_deadline_at_it_adr0046() -> None:
+    """§6: the opening deadline takes the earlier of the override and the block time, for a moved arrival
+    as for a chain event; its recorded time stays the block time for its own choice (#485)."""
+    early = NOON - timedelta(hours=1)
+    allocation = opening(
+        OpeningLot(1_000, D("12.00"), date(2023, 1, 1)), account="x", recorded_at=NOON - timedelta(minutes=30)
+    )
+    moved = Transfer(
+        "wd", "x", "w", DAY, early, "withdrawal", 1_000, 100, coins=(Coin("c:0", 900, 900),), raw_at=NOON
+    )
+    result = run([HELD[0], HELD[1], allocation, moved], wallets=WALLETS)
+    assert result.opening_late == (LateOpening("open", NOON - timedelta(minutes=30), early, "wd"),)
