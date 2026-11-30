@@ -28,6 +28,13 @@ Withholding only ever removes a suggestion, so this detection applies nothing ei
 itself is the user's alone. A transaction with no recorded input suggests nothing and withholds
 nothing (`withheld` None): there is no owner to suggest.
 
+Rejections are remembered (ADR 0047): the user's answer "this address is not that owner's" is passed in
+as values (`rejected`: script → entity → rejection id; doxx reads nothing). A rejected owner is left out
+of that suggestion's choices; a suggestion whose every candidate is rejected is still returned, marked
+`all_rejected`, with its rejections, so the user can undo one. The reply is bounded (T-205): its
+suggestions, candidates and rejections count together against `COSPEND_LIMIT`, and past it nothing is
+listed, only the reason (`too_many`).
+
 Only inputs whose address is not in the user DB at all are suggested. An input whose spent coin is
 unknown (a coinbase, or a prevout the cache doesn't hold) has no address to suggest, and neither has
 one spending an empty script, which the user DB can't hold.
@@ -36,13 +43,14 @@ one spending an empty script, which the user DB can't hold.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
 COINJOIN_EQUAL_OUTPUTS: Final = 3  # this many outputs of one value: a likely CoinJoin (T-504)
+COSPEND_LIMIT: Final = 2_000  # suggestions, candidates and rejections in one reply, together (T-205)
 
-type Withheld = Literal["mixing_flag", "unconfirmed", "queued_for_review", "looks_like_coinjoin"]
+type Withheld = Literal["mixing_flag", "unconfirmed", "queued_for_review", "looks_like_coinjoin", "too_many"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,9 +68,19 @@ class Candidate:
 
 
 @dataclass(frozen=True, slots=True)
+class Rejected:
+    """A candidate the user rejected for this address (ADR 0047), and the rejection's id, to undo it."""
+
+    entity_id: int
+    rejection_id: int
+
+
+@dataclass(frozen=True, slots=True)
 class Suggestion:
     script_hex: str
     address: str | None
+    rejected: tuple[Rejected, ...] = ()  # candidates left out of its choices, by entity id
+    all_rejected: bool = False  # every candidate is rejected: shown only so a rejection can be undone
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,15 +112,17 @@ def candidates(inputs: Sequence[CoSpendInput]) -> tuple[Candidate, ...]:
     return tuple(Candidate(e, tuple(sorted(a))) for e, a in sorted(accounts.items()))
 
 
-def suggest_cospend(
+def suggest_cospend(  # noqa: PLR0913 - the transaction, its flag, and what withholds or rejects
     inputs: Sequence[CoSpendInput],
     output_sats: Sequence[int],
     mixing: bool | None,
     *,
     confirmed: bool,
     queued: bool = False,
+    rejected: Mapping[str, Mapping[int, int]] | None = None,
 ) -> CoSpend:
-    """The suggestions for one transaction (see the module docstring)."""
+    """The suggestions for one transaction (see the module docstring). `rejected` maps a script to the
+    entities rejected for it, each with its rejection's id; it may hold more than the limit allows."""
     owners = candidates(inputs)
     if not owners:
         return CoSpend((), (), None)  # nothing recorded is spent here: no owner to suggest
@@ -114,8 +134,23 @@ def suggest_cospend(
         return CoSpend(owners, (), "queued_for_review")
     if mixing is None and looks_like_coinjoin(output_sats):
         return CoSpend(owners, (), "looks_like_coinjoin")
+    return _suggestions(owners, inputs, rejected or {})
+
+
+def _suggestions(
+    owners: tuple[Candidate, ...], inputs: Sequence[CoSpendInput], rejections: Mapping[str, Mapping[int, int]]
+) -> CoSpend:
+    """Each unrecorded input's suggestion, with its rejected owners; nothing past the limit (T-205)."""
+    if sum(len(r) for r in rejections.values()) > COSPEND_LIMIT:
+        return CoSpend((), (), "too_many")  # past the limit: the reason, never a partial list
+    ids = {c.entity_id for c in owners}
     seen: dict[str, Suggestion] = {}
     for i in inputs:
         if i.script_hex and i.entity_id is None and i.script_hex not in seen:  # "": nothing to store
-            seen[i.script_hex] = Suggestion(i.script_hex, i.address)
+            mine = rejections.get(i.script_hex, {})
+            out = tuple(Rejected(e, r) for e, r in sorted(mine.items()) if e in ids)
+            seen[i.script_hex] = Suggestion(i.script_hex, i.address, out, len(out) == len(ids))
+    shown = len(owners) + len(seen) + sum(len(s.rejected) for s in seen.values())
+    if shown > COSPEND_LIMIT:
+        return CoSpend((), (), "too_many")
     return CoSpend(owners, tuple(seen.values()), None)
