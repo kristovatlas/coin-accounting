@@ -367,7 +367,7 @@ def _payload(run: Run) -> str:
                     for u in run.unchecked
                     if isinstance(u, UncheckedCoin)
                 ),
-                key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3], x[4] or ""),
+                key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3], x[4] or "", x[5]),
             )
         ),
         "wallets": None

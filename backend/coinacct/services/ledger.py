@@ -278,7 +278,9 @@ class Unchecked:
     event: int
     reason: Check
     other: int | None = None  # the other stored event a chain-order block names
-    other_txid: str | None = None  # or the received transaction that pushed a `chain_date` block
+    other_txid: str | None = (
+        None  # or the transaction no event names (received, or unnamed) that pushed a `chain_date` block
+    )
 
 
 CoinCheck = Literal[
@@ -347,6 +349,9 @@ class Spending:
     vin: int
     blockhash: str
     height: int | None = None  # the block's height, as the sync recorded it
+    prevout: Outpoint | None = None  # the coin it spends, as the sync recorded it
+    sats: int | None = None  # and that coin's sats
+    script_hex: str | None = None  # and its script
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,7 +421,10 @@ def traced_wallets(
     order = _ordered(_index(stored, links), spends, {**receipts, **unnamed}, chain, blocks)
     spends, places, moments = order.spends, order.places, order.moments
     by_id = {s.id: s.event for s in stored}
-    spent_txs = {tx.txid for tx in spends.values()}
+    # an unnamed transaction's outputs hold its lots too (§2.6)
+    spent_txs = {tx.txid for tx in spends.values()} | {
+        u.tx.txid for k, u in unnamed.items() if k in order.received
+    }
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
     for event_id, held in sorted(links.items()):
         e = by_id[event_id]
@@ -605,7 +613,15 @@ def _unnamed(
     (`cache_mismatch`: another block or height, or the recorded input spending no coin of the wallet's;
     no sync mends it, T-408), or below the confirmation threshold (§5) blocks, and its wallet is left
     out (`UncheckedCoin`)."""
-    named = {s.event.txid for s in stored if s.event.txid is not None}
+    # only a self-custody account's leaving event covers a spend (as `_spends` decides): one that an
+    # acquisition, or another account's event, names still spends the wallet's coins unrecorded
+    named = {
+        s.event.txid
+        for s in stored
+        if s.event.txid is not None
+        and s.event.account in chain.self_custody
+        and s.event.kind not in ACQUISITIONS
+    }
     groups: dict[str, list[Spending]] = {}
     for sp in chain.spendings:
         if sp.txid not in named:
@@ -640,11 +656,15 @@ def _unnamed(
 
 
 def _spends_own(tx: Tx, r: Spending, owners: Mapping[str, int]) -> bool:
-    """Whether the cached copy's input `r.vin` spends a coin of the account the sync recorded."""
+    """Whether the cached copy's input `r.vin` spends the coin the sync recorded, of its account."""
     if not 0 <= r.vin < len(tx.inputs):
         return False
-    spent = tx.inputs[r.vin].spent
-    return spent is not None and owners.get(spent.script_hex) == r.account
+    i = tx.inputs[r.vin]
+    return (
+        i.spent is not None
+        and owners.get(i.spent.script_hex) == r.account
+        and (i.prevout, i.spent.sats, i.spent.script_hex) == (r.prevout, r.sats, r.script_hex)
+    )
 
 
 def _vouched(
@@ -793,7 +813,7 @@ def _index(stored: Sequence[Stored], links: Mapping[int, Sequence[Linked]]) -> _
 
 @dataclass(frozen=True)
 class _Order:
-    """The traced spends, each with its place and ordering moment, and each received transaction's
+    """The traced spends, each with its place and ordering moment, and each received or unnamed transaction's
     place and moment, by its `_receipts` key."""
 
     spends: dict[int, Tx]
@@ -809,11 +829,12 @@ def _ordered(
     chain: Chain,
     blocks: _Blocks,
 ) -> _Order:
-    """The traced spends and received transactions in chain order, each with its place and its ordering
-    moment (ADR 0046 §1, 1b-block): the later of its block time and the previous one's moment. The
-    first in chain order that can't run at its moment blocks (`_unordered`), naming the other event,
-    and its account is left out; the rest are ordered again without it, as its spends now run at their
-    recorded times, so one it pushed is judged afresh. Each pass leaves out an account, so it ends."""
+    """The traced spends, and received and unnamed transactions, in chain order, each with its place and
+    its ordering moment (ADR 0046 §1, 1b-block): the later of its block time and the previous one's
+    moment. The first in chain order that can't run at its moment blocks (`_unordered`), naming the
+    other event, and its account is left out; the rest are ordered again without it, as its spends now
+    run at their recorded times, so one it pushed is judged afresh. Each pass leaves out an account, so
+    it ends."""
     while True:
         live = {i: tx for i, tx in spends.items() if index.by_id[i].account not in blocks.left_out}
         taken = {k: r for k, r in receipts.items() if r.account not in blocks.left_out}
@@ -881,7 +902,7 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
     index: _Index,
     chain: Chain,
 ) -> tuple[Blocked, int] | None:
-    """Why chain event `k` (a spend's event id, or a received transaction's key) can't run at its
+    """Why chain event `k` (a spend's event id, or a received or unnamed transaction's key) can't run at its
     ordering moment, the window's end, naming the other event, with the account it leaves out; or
     None: the moment falls on another date in the user's time zone than its block time (`chain_date`,
     naming the chain event whose own block time set the moment, if it is a spend); it reaches (equals or
@@ -1406,7 +1427,9 @@ def _read_wallets(
             if a.kind == "receive"
         ]
         spendings = [
-            Spending(o, a.txid, a.n, a.blockhash, a.height) for o, _, a in activity if a.kind == "spend"
+            Spending(o, a.txid, a.n, a.blockhash, a.height, a.prevout, a.sats, script)
+            for o, script, a in activity
+            if a.kind == "spend"
         ]
         named |= {r.txid for r in receipts} | {s.txid for s in spendings}
         txs = {txid: tuple(chain_cache.cached_txs(reader, txid)) for txid in sorted(named)}

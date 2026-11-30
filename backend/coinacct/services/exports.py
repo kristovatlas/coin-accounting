@@ -36,7 +36,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
 
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import RECEIVED
+from coinacct.services.ledger import RECEIVED, UNNAMED
 from coinacct.services.reports import (
     AuditTrail,
     Blocked,
@@ -463,10 +463,13 @@ def _late(report: Any) -> Rendered:
 
 
 def _stopped_at(stopped: str) -> str:
-    """Where the late-choice replay stopped, as the JSON report names it: a stored event, or a received
-    coin by its outpoint (its engine id names no stored event; ADR 0041 §4)."""
+    """Where the late-choice replay stopped, as the JSON report names it: a stored event, a received
+    coin by its outpoint, or an unnamed wallet transaction by its txid (their engine ids name no stored
+    event; ADR 0041 §2, §4)."""
     if stopped.startswith(RECEIVED):
         return f"received coin {stopped.removeprefix(RECEIVED)}"
+    if stopped.startswith(UNNAMED):  # a wallet transaction no stored event names (ADR 0041 §2)
+        return f"transaction {stopped.removeprefix(UNNAMED)}"
     return f"event {stopped}"
 
 

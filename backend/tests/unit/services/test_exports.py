@@ -81,3 +81,4 @@ def test_a_replay_stopped_at_a_received_coin_names_its_outpoint_not_an_event_adr
     coin = f"{'ab' * 32}:1"
     assert exports._stopped_at(f"rx{coin}") == f"received coin {coin}"
     assert exports._stopped_at("12") == "event 12"
+    assert exports._stopped_at(f"cx{'ab' * 32}") == f"transaction {'ab' * 32}"

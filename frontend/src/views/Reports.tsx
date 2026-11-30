@@ -90,16 +90,22 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
 }
 
-// A chain event pushed onto another date by a received coin's transaction, in a block dated later (ADR 0046 §1).
+// A chain event pushed onto another date by a transaction no stored event names (a received coin's, or an
+// unrecorded wallet transaction's), in a block dated later (ADR 0046 §1).
 const DATE_PUSHED = (what: string, by?: string) =>
-  `${what} would run after ${by !== undefined ? `transaction ${by}, received from outside` : "a transaction received from outside"}, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+  `${what} would run after ${by !== undefined ? `transaction ${by}` : "a transaction no event records"}, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+
+// A cached transaction contradicting the sync's rows (T-408): the chain cache shares the data store with
+// the user DB, so the text never suggests deleting anything by hand.
+const CACHE_DAMAGED = (tx: string): string =>
+  `${tx} is cached in a form that contradicts what the chain sync recorded, which syncing again can't mend. There is no in-app fix for a damaged chain cache yet (issue #467); don't delete your data to clear it.`;
 
 // A transaction from outside paying a traced wallet that the run can't pass yet (ADR 0041 §4).
 function receivedTx(account: number, txid: string, reason: string, other?: number, otherTxid?: string): string {
   const tx = `Transaction ${txid}, paying wallet account ${account},`;
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
   if (reason === "cache_mismatch")
-    return `${tx} is cached in a form that contradicts what the chain sync recorded, which syncing again can't mend. There is no in-app fix for a damaged chain cache yet (issue #467); don't delete your data to clear it.`;
+    return CACHE_DAMAGED(tx);
   if (reason === "unscanned_output")
     return `${tx} also pays the wallet an output the chain scan hasn't recorded: an address added since, or one whose start height is after this block. Sync again, or set that address's start height before this block.`;
   if (reason === "unconfirmed")
@@ -122,7 +128,7 @@ function unnamedTx(account: number, txid: string, reason: string, other?: number
   const tx = `Transaction ${txid}, spending coins of wallet account ${account} with no event recording it,`;
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
   if (reason === "cache_mismatch")
-    return `${tx} is cached in a form that contradicts what the chain sync recorded, which syncing again can't mend. Remove the chain cache from your data, then sync again.`;
+    return CACHE_DAMAGED(tx);
   if (reason === "unconfirmed")
     return `${tx} has fewer confirmations than your threshold. Wait for more blocks, then sync again.`;
   if (reason === "other_method")
@@ -140,8 +146,19 @@ function unrecorded(txid: string, reason: string): string {
   const tx = `Transaction ${txid} spends coins of a coin-traced wallet, and no event records it`;
   if (reason === "unclassified_output")
     return `${tx}: an output pays someone else, or another of your accounts. Record the sale, spend, gift, deposit or self-transfer it made, with this transaction ID.`;
-  return `${tx}, so it can't be traced: ${reason}. Record what it did, with this transaction ID.`;
+  const shape = UNSUPPORTED[reason];
+  if (shape !== undefined)
+    return `${tx}, and ${shape}, which coin tracing doesn't support yet (ADR 0041 §3). Recording an event won't unblock it.`;
+  return `${tx}, so it can't be traced: ${reason}.`;
 }
+
+// Transaction shapes coin tracing doesn't support yet (ADR 0041 §3): no event the user records fixes them.
+const UNSUPPORTED: Record<string, string> = {
+  shared: "it spends inputs that aren't yours (a coinjoin or other shared transaction)",
+  several_accounts: "it spends coins of several of your accounts",
+  identical_outputs: "it pays two outputs of the same value and script, whose lots can't be told apart",
+  fee_only: "every sat it spends goes to the fee",
+};
 
 // A received coin the engine blocked (ADR 0041 §4): the ledger's checks normally catch a crossing first.
 function receivedCoin(outpoint: string, reason: string): string {

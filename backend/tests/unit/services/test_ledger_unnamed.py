@@ -4,17 +4,19 @@ and blocks an unrecorded spend."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import sqlite3
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
 from coinacct.domain.chain import Outpoint, TxOut
-from coinacct.services.ledger import UNNAMED, Ledger, Run, UncheckedCoin
+from coinacct.services.ledger import UNNAMED, Ledger, Run, Unchecked, UncheckedCoin
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
@@ -143,7 +145,7 @@ def test_an_unrecorded_move_to_another_wallet_blocks_adr0041(
     chain.bought()
     key = unnamed(chain, (TxOut(990, OTHER_SCRIPT, KEYHASH),))
     run = ledger.run()
-    assert [k for k, _ in untraced(run)] == [key]
+    assert untraced(run) == [(key, "unclassified_output")]
 
 
 def test_a_transaction_a_stored_event_names_isnt_passed_again(
@@ -273,8 +275,11 @@ def test_a_burned_output_on_the_wallets_script_is_no_coin_adr0041(
     ac.add_addresses(chain.conn, [(burn, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
     chain.bought()
     unnamed(chain, (TxOut(980, WALLET_SCRIPT, KEYHASH), TxOut(10, burn, "nulldata")))
-    (tx,) = passed(ledger.run())
+    run = ledger.run()
+    (tx,) = passed(run)
     assert [o.account for o in tx.outputs] == [str(chain.wallet), None]
+    # burned sats with no event recording them: the engine blocks, as for any output no event covers
+    assert untraced(run) == [(tx.id, "unclassified_output")]
 
 
 def test_its_wallet_is_the_one_whose_coin_its_first_input_spends_adr0041(
@@ -294,3 +299,80 @@ def test_its_wallet_is_the_one_whose_coin_its_first_input_spends_adr0041(
         chain.tip,
     )
     assert UncheckedCoin(chain.other, h(60), "no_transaction", spends=True) in ledger.run().unchecked
+
+
+@pytest.mark.parametrize("kind", ["buy", "income"])
+def test_an_acquisition_naming_it_doesnt_cover_an_unrecorded_spend_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, kind: Literal["buy", "income"]
+) -> None:
+    """Recorded only as the receiving wallet's acquisition: the spending wallet's coin still leaves with
+    no event, so the transaction is passed, and its move to another account blocks."""
+    conn, ledger = db
+    chain.bought()
+    key = unnamed(chain, (TxOut(990, OTHER_SCRIPT, KEYHASH),))
+    before = MOVED - timedelta(minutes=1)  # not crossing the block (ADR 0046 §1)
+    ev.add_event(conn, ev.Event(kind, chain.other, before, 990, D("30.00"), txid=h(60)), at=AT)
+    run = ledger.run()
+    assert [k for k, _ in untraced(run)] == [key]
+
+
+def test_a_custodial_accounts_event_naming_it_doesnt_cover_an_unrecorded_spend_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Only a self-custody account's leaving event covers a wallet's spend (as `_spends` decides)."""
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    chain.bought()
+    key = unnamed(chain, (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)))
+    ev.add_event(conn, ev.Event("buy", x, MOVED - timedelta(days=9), 600, D("20.00")), at=AT)
+    ev.add_event(conn, ev.Event("sell", x, MOVED, 600, D("30.00"), txid=h(60)), at=AT)  # a leaving event
+    assert untraced(ledger.run()) == [(key, "unclassified_output")]
+
+
+def test_a_link_to_an_unnamed_transactions_output_is_refused_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The consolidation's output holds the consolidated coin's lots (§2.6): a link there would give one
+    coin lots from two sources."""
+    conn, ledger = db
+    chain.bought()
+    unnamed(chain, (TxOut(990, WALLET_SCRIPT, KEYHASH),))
+    before = MOVED - timedelta(minutes=1)
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, before, 990, D("9.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(60), 0, 990), at=AT)
+    assert Unchecked(buy, "bad_link") in ledger.run().unchecked
+
+
+def test_one_whose_recorded_input_spends_another_coin_blocks_as_cache_damage_t408(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The sync's row names another coin of the same script than the cached copy's input spends."""
+    conn, ledger = db
+    chain.bought()
+    unnamed(chain, (TxOut(990, WALLET_SCRIPT, KEYHASH),))
+    conn.execute("UPDATE activity SET prevout_vout = 7 WHERE kind = 'spend' AND txid = ?", (h(60),))
+    assert UncheckedCoin(chain.wallet, h(60), "cache_mismatch", spends=True) in ledger.run().unchecked
+
+
+@pytest.mark.parametrize("column", ["sats", "script_hex"])
+def test_one_whose_recorded_coin_differs_from_the_cached_input_blocks_as_cache_damage_t408(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, column: str
+) -> None:
+    """Same account, but the sync's row records another amount or script than the cached copy's input
+    spends: the engine would trace the cached coin, not the one the scan saw."""
+    conn, ledger = db
+    second = "0014" + "55" * 20
+    ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    chain.bought()
+    unnamed(chain, (TxOut(990, WALLET_SCRIPT, KEYHASH),))
+    rows = cc.activity_for(conn, WALLET_SCRIPT)
+    [spent] = [r for r in rows if r.kind == "spend" and r.txid == h(60)]
+    conn.execute("DELETE FROM activity WHERE kind = 'spend' AND txid = ?", (h(60),))
+    other = (
+        dataclasses.replace(spent, sats=999)
+        if column == "sats"
+        else dataclasses.replace(spent, script_hex=second)
+    )
+    cc.put_activity(conn, [other], chain.tip)
+    assert UncheckedCoin(chain.wallet, h(60), "cache_mismatch", spends=True) in ledger.run().unchecked
