@@ -429,6 +429,7 @@ def _late(report: Any) -> Rendered:
                     p.acquired,
                     proceeds,
                     getattr(p, "to", None),  # a moved part's destination account
+                    getattr(p, "disposed", None),  # an allocation's sale date and term (ADR 0040)
                     _term(p.long_term) if hasattr(p, "long_term") else None,
                     getattr(p, "rule", None),
                 ]
@@ -446,6 +447,7 @@ def _late(report: Any) -> Rendered:
             Column("acquired", DAY),
             Column("proceeds", D, optional=True),
             Column("to_account", T, optional=True),
+            Column("disposed", DAY, optional=True),
             Column("term", T, optional=True),
             Column("rule", T, optional=True),
         ],

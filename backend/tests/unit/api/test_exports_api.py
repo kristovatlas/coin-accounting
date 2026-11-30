@@ -213,6 +213,7 @@ _LATE = [
     "acquired",
     "proceeds",
     "to_account",
+    "disposed",
     "term",
     "rule",
 ]
@@ -278,6 +279,7 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
             "2024-01-02",
             "30.00",
             "",
+            "2025-03-01",
             "long",
             "cost",
         ],

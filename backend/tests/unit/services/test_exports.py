@@ -51,10 +51,11 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
             "2024-01-02",
             "30.00",
             "",
+            "2025-03-01",
             "long",
             "cost",
         ],
-        ["8", AT.isoformat(), "no", "gift", "2", "", "10", "0.10", "2024-02-02", "", "", "", ""],
+        ["8", AT.isoformat(), "no", "gift", "2", "", "10", "0.10", "2024-02-02", "", "", "", "", ""],
         [
             "9",
             AT.isoformat(),
@@ -69,6 +70,7 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
             "",
             "",
             "",
+            "",
         ],  # basis unknown
-        ["10", AT.isoformat(), "yes", "moved", "1", "1@10", "20", "0.20", "2024-01-02", "", "4", "", ""],
+        ["10", AT.isoformat(), "yes", "moved", "1", "1@10", "20", "0.20", "2024-01-02", "", "4", "", "", ""],
     ]
