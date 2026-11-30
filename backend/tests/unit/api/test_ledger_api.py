@@ -510,6 +510,15 @@ TXID = "ab" * 32
             Untraced(f"rx{TXID}:1", "unrecorded_receipt", "the engine's detail"),
             {"kind": "untraced", "outpoint": f"{TXID}:1", "reason": "unrecorded_receipt"},
         ),
+        # a transaction spending the wallet's coins that no stored event records (ADR 0041 §2)
+        (
+            UncheckedCoin(2, TXID, "unconfirmed", spends=True),
+            {"kind": "untraced", "account": 2, "txid": TXID, "reason": "unconfirmed", "spends": True},
+        ),
+        (
+            Untraced(f"cx{TXID}", "unclassified_output", "the engine's detail"),
+            {"kind": "untraced", "transaction": TXID, "reason": "unclassified_output"},
+        ),
     ],
 )
 def test_a_received_coins_block_names_its_wallet_and_transaction_or_its_coin_adr0041(
@@ -520,7 +529,13 @@ def test_a_received_coins_block_names_its_wallet_and_transaction_or_its_coin_adr
 
 
 @pytest.mark.parametrize(
-    ("stopped", "shown"), [(None, None), ("12", 12), (f"rx{TXID}:1", {"outpoint": f"{TXID}:1"})]
+    ("stopped", "shown"),
+    [
+        (None, None),
+        ("12", 12),
+        (f"rx{TXID}:1", {"outpoint": f"{TXID}:1"}),
+        (f"cx{TXID}", {"transaction": TXID}),
+    ],
 )
 def test_the_replay_stop_names_a_stored_event_or_a_received_coin_adr0040(
     stopped: str | None, shown: object

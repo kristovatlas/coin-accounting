@@ -235,7 +235,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "42f5c6b0711bf5552b2b96e27c2ec12cb22733b07d47d729088a71e12ffee3ac"
+PINNED = "d36cfbdbe69913aff827aa34a503c608ba7eaf4cd17fcfc02a61fc2232ab5298"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -324,8 +324,9 @@ def test_the_input_hash_changes_when_any_input_changes_t503(changed: dict[str, o
         UncheckedCoin(2, "cd" * 32, "identical_outputs"),
         UncheckedCoin(2, "cd" * 32, "chain_order", 5),
         UncheckedCoin(2, "cd" * 32, "no_transaction", other_txid="ef" * 32),
+        UncheckedCoin(2, "cd" * 32, "no_transaction", spends=True),  # an unnamed spend's, not a receipt's
     ],
-    ids=["account", "txid", "reason", "other", "other-txid"],
+    ids=["account", "txid", "reason", "other", "other-txid", "spends"],
 )
 def test_the_input_hash_covers_a_received_coins_block_adr0041(other: UncheckedCoin) -> None:
     def hashed(u: UncheckedCoin) -> str:
@@ -652,7 +653,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 5  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 6  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -688,7 +689,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            5,
+            6,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,

@@ -206,10 +206,13 @@ def test_the_named_txids_are_a_self_custody_accounts_leaving_events_and_every_li
     assert named_txids(conn) == sorted([LINKED, SPEND])
 
 
-def test_a_transaction_paying_a_self_custody_script_is_named_adr0041(conn: sqlite3.Connection) -> None:
+def test_a_transaction_paying_or_spending_from_a_self_custody_script_is_named_adr0041(
+    conn: sqlite3.Connection,
+) -> None:
     """A coin received into a self-custody account is passed to the engine (`Received`, ADR 0041 §4), so
-    the transaction paying it is cached; one paying a script of no account (another entity's), and the
-    wallet's own spends, aren't named this way."""
+    the transaction paying it is cached, as is one spending the wallet's coin, which may be a
+    transaction no stored event names (ADR 0041 §2); one paying a script of no account (another
+    entity's) isn't."""
     other = ac.add_entity(conn, "Someone", "person")
     ac.add_addresses(conn, [(STRANGER, None)], entity_id=other, tax_account_id=None, source="manual")
     cc.put_activity(
@@ -221,7 +224,7 @@ def test_a_transaction_paying_a_self_custody_script_is_named_adr0041(conn: sqlit
         ],
         TIP,
     )
-    assert named_txids(conn) == sorted([LINKED, SPEND, h(70)])
+    assert named_txids(conn) == sorted([LINKED, SPEND, h(70), h(72)])
 
 
 def test_a_wallet_without_a_tracking_start_names_no_received_transaction_adr0041(
