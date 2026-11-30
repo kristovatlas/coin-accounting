@@ -293,8 +293,10 @@ class UncheckedCoin:
     """Blocking: a transaction from outside the user's wallets that pays traced wallet `account` coins
     the run can't pass to the engine (ADR 0041 §4, ADR 0046 §1), so the account isn't traced in this
     run. `no_transaction`: the chain cache has no usable copy of it in the block the chain sync saw it
-    in, or its position there isn't known yet (the next sync caches it, `services.named_txs`), or the
-    copy doesn't pay the account the output the sync recorded. `unconfirmed`: it has fewer
+    in, or its position there isn't known yet (the next sync caches it, `services.named_txs`).
+    `cache_mismatch`: the cached copy contradicts the sync's rows (another block or height, an output
+    twice, other sats or script, or an output paying the wallet that no row records); a cached copy
+    never changes, so no sync mends it (T-408). `unconfirmed`: it has fewer
     confirmations than the user's threshold (ADR 0041 §5, T-207). `other_method`: the wallet's standing
     method isn't one tracing supports (ADR 0041 §3). `identical_outputs`: two of its outputs
     share value and script, so the canonical order can't tell which draws which lots (§2.3).
@@ -322,6 +324,7 @@ class Receipt:
     sats: int
     blockhash: str
     height: int | None = None  # the block's height, as the sync recorded it
+    script_hex: str | None = None  # the script it pays, as the sync recorded it
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,7 +483,10 @@ def _receipts(
     for r in chain.receipts:
         groups.setdefault((r.txid, r.account), []).append(r)
     out: dict[str, _Receipt] = {}
-    for (txid, account), rs in sorted(groups.items()):
+    for (txid, account), every in sorted(groups.items()):
+        rs = [r for r in every if r.sats > 0]  # a zero-value output is no coin (§3): nothing to check
+        if not rs:
+            continue
         method = account in chain.other_method  # a wallet tracing can't follow: its coins from outside block
         if not method and (account in blocks.left_out or account not in started):
             continue
@@ -488,6 +494,8 @@ def _receipts(
         if isinstance(tx, str):
             blocks.add(UncheckedCoin(account, txid, tx), account)
             continue
+        # spends one of the user's wallet coins (every owned script is a self-custody account's, as the
+        # user DB requires): its leaving event's checks cover it
         if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
             continue
         ranks = _ranks(tx)
@@ -517,17 +525,20 @@ def _vouched(
 ) -> Tx | Literal["no_transaction", "cache_mismatch"]:
     """The received transaction's one cached copy, if it bears out the sync's rows; else why not: it
     isn't cached whole, or positioned, yet (`no_transaction`, the next sync's), or the copy contradicts
-    the rows (`cache_mismatch`: another block or height, an output twice, other sats or script). A cached copy
+    the rows (`cache_mismatch`: another block or height, an output twice, other sats or script, or an
+    output paying the wallet that no row records). A cached copy
     never changes, so no sync mends that: the remedy is removing the cache (T-207, T-408)."""
     copies = chain.txs.get(txid, ())
     tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
     if tx is None or txid not in chain.places:
         return "no_transaction"
     height = chain.places[txid][0]
+    paid = {n for n, o in enumerate(tx.outputs) if o.sats > 0 and chain.owners.get(o.script_hex) == account}
     if (
         any(r.blockhash != tx.blockhash or r.height not in {None, height} for r in rs)
         or len({r.vout for r in rs}) != len(rs)
         or any(not _recorded_output(tx, r, account, chain.owners) for r in rs)
+        or {r.vout for r in rs} != paid  # an output paying the wallet with no row: a coin it'd miss
     ):
         return "cache_mismatch"
     return tx
@@ -538,7 +549,8 @@ def _recorded_output(tx: Tx, r: Receipt, account: int, owners: Mapping[str, int]
     if not 0 <= r.vout < len(tx.outputs):
         return False
     o = tx.outputs[r.vout]
-    return o.sats == r.sats and owners.get(o.script_hex) == account
+    script = r.script_hex in {None, o.script_hex}
+    return script and o.sats == r.sats and owners.get(o.script_hex) == account
 
 
 def _ranks(tx: Tx) -> dict[int, int | None]:
@@ -1080,6 +1092,9 @@ class Run:
     txids: Mapping[int, str] = field(default_factory=dict)  # each stored event's txid, where it has one
     time_zone: str = settings.DEFAULT_TIME_ZONE  # the zone the tax dates were taken in, same snapshot
     confirmations: int = DEFAULT_CONFIRMATIONS  # the threshold the chain checks used, same snapshot
+    # txids a reorg removed, still in the review queue, that no stored event names: a received coin's,
+    # or a link's; what was built on them can't be told any more, so they block (T-506, ADR 0041 §5)
+    reorged_txids: tuple[str, ...] = ()
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1161,6 +1176,7 @@ class Ledger:
                 continue
             reorged = tuple(sorted(s.id for s in stored if s.event.txid in queued))
             txids = {s.id: s.event.txid for s in stored if s.event.txid is not None}
+            unnamed = tuple(sorted(queued - set(txids.values())))
             return Run(
                 inputs,
                 result,
@@ -1175,6 +1191,7 @@ class Ledger:
                 txids,
                 zone.key,
                 confirmations,
+                unnamed,
             )
 
 
@@ -1213,7 +1230,7 @@ def _read_wallets(
         named = {s.event.txid for s in stored if s.event.account in self_custody and s.event.txid is not None}
         named |= {h.link.txid for held in links.values() for h in held}
         receipts = [
-            Receipt(owner, a.txid, a.n, a.sats, a.blockhash, a.height)
+            Receipt(owner, a.txid, a.n, a.sats, a.blockhash, a.height, script)
             for script, owner in sorted(owners.items())
             if owner in self_custody
             for a in chain_cache.activity_for(reader, script)

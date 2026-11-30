@@ -117,6 +117,7 @@ __all__ = [
     "Movement",
     "Received",
     "Reorged",
+    "ReorgedTx",
     "Report",
     "Reports",
     "Row",
@@ -148,6 +149,14 @@ class Reorged:
     """Blocking: a stored event built on a transaction a reorg removed, still in the review queue."""
 
     event: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReorgedTx:
+    """Blocking: a transaction a reorg removed, still in the review queue, that no stored event names (a
+    received coin's, or a link's; T-506, ADR 0041 §5)."""
+
+    txid: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +211,7 @@ class Settings:
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
 _HASH_FORMAT: Final = 5  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
 # 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
+# and the reorged txids no event names
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,7 +312,8 @@ def input_hash(run: Run) -> str:
     - the tax-affecting settings (`settings`: the time zone, the confirmation threshold and each
       account's)
     - every stored choice of lots (`Run.chosen`), the ones set aside as stale or by automatic mode too
-    - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`)
+    - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`),
+      and the queued txids no event names (`Run.reorged_txids`)
     - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
       inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
       the chain cache, and the coins received from outside (`Received`); each chain event's place
@@ -337,6 +348,7 @@ def _payload(run: Run) -> str:
         "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
         "txids": _canonical(sorted(run.txids.items())),
         "reorged": _canonical(sorted(run.reorged)),
+        "reorged_txids": _canonical(sorted(run.reorged_txids)),
         # sorted on keys that never compare None with a number (a `TypeError` would escape `_Unhashable`)
         "unchecked": _canonical(
             sorted(
@@ -470,7 +482,11 @@ class Reports:
 
     def _report[T: _Ruled](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()
-        blocking: list[object] = [*run.unchecked, *(Reorged(i) for i in run.reorged)]
+        blocking: list[object] = [
+            *run.unchecked,
+            *(Reorged(i) for i in run.reorged),
+            *(ReorgedTx(t) for t in run.reorged_txids),
+        ]
         try:
             built = build(run, blocking)
         except engine.EngineError as e:

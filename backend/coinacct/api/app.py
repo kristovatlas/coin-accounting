@@ -1001,6 +1001,8 @@ def _blocking(item: Any) -> dict[str, Any]:
         return _untraced(item)
     if isinstance(item, report_service.Reorged):  # a report's only, from the review queue (T-506)
         return {"kind": "reorged", "event": item.event}
+    if isinstance(item, report_service.ReorgedTx):  # one no stored event names: its txid (T-506)
+        return {"kind": "reorged", "txid": item.txid}
     # the ledger passes no opening allocations, so the engine makes no other kind
     raise TypeError("an unknown kind of blocking item")  # pragma: no cover
 
