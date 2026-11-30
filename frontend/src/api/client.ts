@@ -237,6 +237,7 @@ export type GraphTx = {
   confirmations: number;
   block_time: number | null;
   mixing: boolean | null; // the user's flag; null if nobody has set one
+  mixing_detected: boolean; // unflagged and confirmed, and it looks like a CoinJoin: a suggestion to flag it
   cospend: CoSpend | null;
   inputs: GraphInput[];
   outputs: GraphOutput[];
@@ -425,6 +426,7 @@ export type Plan = {
   unresolved: (Point & { entity: number; why: string })[];
   uncached: string[];
   partial: string[];
+  detected_mixes: string[]; // unflagged cached transactions that look like a CoinJoin: not counted as mixing
   incomplete: string[]; // script hex
   unmatched_events: number[];
   withdrawals_without_txid: number[];

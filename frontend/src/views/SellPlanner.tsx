@@ -185,6 +185,13 @@ function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
           Some cached transactions lack a coin one of their inputs spent: links through them may be missing.
         </Listed>
       )}
+      {plan.detected_mixes.length > 0 && (
+        <Listed id="planner-detected-mixes" items={plan.detected_mixes}>
+          Some transactions nobody has marked look like CoinJoins (several outputs of one value, and others'
+          coins spent alongside yours). This plan doesn't count them as mixing until you mark one in the graph,
+          so links through them keep their certainty.
+        </Listed>
+      )}
       {plan.unmatched_events.length > 0 && (
         <Listed id="planner-unmatched" items={plan.unmatched_events}>
           Some recorded withdrawals (by event number) pay none of their wallet's coins, so they link nothing: check
