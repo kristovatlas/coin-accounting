@@ -317,8 +317,9 @@ def test_the_input_hash_changes_when_any_input_changes_t503(changed: dict[str, o
         UncheckedCoin(2, "ce" * 32, "no_transaction"),
         UncheckedCoin(2, "cd" * 32, "identical_outputs"),
         UncheckedCoin(2, "cd" * 32, "chain_order", 5),
+        UncheckedCoin(2, "cd" * 32, "no_transaction", other_txid="ef" * 32),
     ],
-    ids=["account", "txid", "reason", "other"],
+    ids=["account", "txid", "reason", "other", "other-txid"],
 )
 def test_the_input_hash_covers_a_received_coins_block_adr0041(other: UncheckedCoin) -> None:
     def hashed(u: UncheckedCoin) -> str:

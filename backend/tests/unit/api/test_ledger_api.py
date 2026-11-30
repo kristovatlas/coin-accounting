@@ -499,6 +499,14 @@ TXID = "ab" * 32
             {"kind": "untraced", "account": 2, "txid": TXID, "reason": "chain_order", "other": 9},
         ),
         (
+            UncheckedCoin(2, TXID, "chain_date", other_txid="cd" * 32),
+            {"kind": "untraced", "account": 2, "txid": TXID, "reason": "chain_date", "other_txid": "cd" * 32},
+        ),
+        (
+            Unchecked(4, "chain_date", other_txid="cd" * 32),
+            {"kind": "untraced", "event": 4, "reason": "chain_date", "other_txid": "cd" * 32},
+        ),
+        (
             Untraced(f"rx{TXID}:1", "unrecorded_receipt", "the engine's detail"),
             {"kind": "untraced", "outpoint": f"{TXID}:1", "reason": "unrecorded_receipt"},
         ),

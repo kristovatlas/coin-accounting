@@ -86,8 +86,11 @@ run (THREAT_MODEL T-501, T-507, T-508).
     wallet without a start (it blocks already), a linked output (ADR 0046 §3's move isn't built: spending
     it blocks unless its links cover it), and a zero-value output. A transaction the cache can't vouch for
     yet (not cached in the sync's block, not positioned, or not paying what the sync recorded), one below
-    the confirmation threshold (ADR 0041 §5), two identical outputs to the wallet, or a crossing or date
-    change blocks (`UncheckedCoin`), and the wallet is left out.
+    the confirmation threshold (ADR 0041 §5), a wallet with a method tracing doesn't support (§3), two
+    identical outputs to the wallet, or a crossing (of its own wallet's events only) or date change
+    blocks (`UncheckedCoin`), and the wallet is left out. A provably unspendable output is burned, never
+    a coin. Not yet checked: that the chain sync's scan reaches the reference tip for every script of
+    the wallet; a coin in a range not scanned yet isn't seen until it is (#465).
 
   Not yet passed: wallet transactions no stored event names (a consolidation, or an unrecorded
   spend); a spend of a coin one made blocks as `uncovered`.
