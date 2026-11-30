@@ -86,6 +86,10 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "no_transaction")
     return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again.`;
   if (reason === "override_stale") return OVERRIDE_STALE(`Event ${event}'s transaction`);
+  if (reason === "arrival_order" && other !== undefined)
+    return `Event ${event} is recorded after its coin's block time, so it must run just before the coin, but that would move it before event ${other}, of one of its accounts, recorded in between. Correct one of their timestamps, or unlink or correct event ${other}.`;
+  if (reason === "arrival_date")
+    return `Event ${event} is recorded after its coin's block time, on a later date, so it can't run before the coin as a linked arrival must. Correct its timestamp to the date of the coin's block, or unlink it.`;
   if (reason === "no_txid")
     return `Event ${event} spends from a coin-traced wallet but names no transaction. Enter its transaction ID.`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");

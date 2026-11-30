@@ -1610,12 +1610,12 @@ def test_an_event_of_an_account_the_spend_doesnt_touch_doesnt_block_adr0046(
     assert len(wallet_txs(run)) == 2
 
 
-def test_an_arrival_linked_to_a_spent_coin_recorded_after_the_spend_blocks_adr0046(
+def test_an_arrival_recorded_after_the_spend_of_its_coin_moves_before_it_adr0046(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """The coin's arrival is recorded an hour after its funding block (within the two-hour allowance)
-    but after the block that spends it: run in that order, the coin would be spent before it arrived.
-    Until ADR 0046 §3's move is built, the spend blocks naming the arrival, not as an uncovered coin."""
+    """The coin's arrival is recorded an hour after its funding block (within the two-hour allowance),
+    after the block that spends it: ADR 0046 §3 moves it to just before its coin's transaction, so the
+    spend runs, the coin's lots in place. Its tax date is its own, and its recorded time the earlier."""
     conn, ledger = db
     funded = SPENT - timedelta(minutes=30)
     chain.tx(
@@ -1631,8 +1631,12 @@ def test_an_arrival_linked_to_a_spent_coin_recorded_after_the_spend_blocks_adr00
     tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
     spend = chain.spend()
     run = ledger.run()
-    assert Unchecked(spend, "chain_order", arrival) in run.unchecked
-    assert wallet_txs(run) == []
+    assert run.unchecked == ()
+    [w] = wallet_txs(run)
+    assert w.leaving is not None and w.leaving.id == str(spend)
+    ids = [e.id for e in run.inputs]
+    assert ids.index(str(arrival)) < ids.index(w.id)
+    assert [a.lot for a in run.result.allocations] == [str(arrival)]
 
 
 def test_a_date_change_is_judged_in_the_users_zone_adr0046(
