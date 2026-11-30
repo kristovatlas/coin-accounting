@@ -190,13 +190,43 @@ def test_a_receipt_the_cache_doesnt_hold_yet_blocks_its_wallet_adr0041(
     assert str(chain.wallet) not in (run.wallets or {})
 
 
-def test_a_receipt_below_the_confirmation_threshold_waits(
+def test_a_receipt_below_the_confirmation_threshold_blocks_its_wallet_adr0041(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
+    """It touches a wallet coin, so the report can't count as complete without it (ADR 0041 §5, T-207)."""
     _conn, ledger = db
     receive(chain, height=Chain.TIP_HEIGHT)  # one confirmation
     run = ledger.run()
-    assert received(run) == [] and run.unchecked == ()
+    assert received(run) == []
+    assert run.unchecked == (UncheckedCoin(chain.wallet, h(50), "unconfirmed"),)
+
+
+def test_a_receipt_at_the_confirmation_threshold_runs(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(chain, height=Chain.TIP_HEIGHT - 5)  # six confirmations, the default threshold
+    run = ledger.run()
+    assert run.unchecked == () and len(received(run)) == 1
+
+
+@pytest.mark.parametrize("second", ["other-block", "same-output"])
+def test_two_activity_rows_for_one_output_block_its_wallet_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, second: str
+) -> None:
+    """A stale row from another block, or the same output twice: the sync's record can't be trusted."""
+    conn, ledger = db
+    receive(chain)
+    row = cc.Activity(
+        "receive", WALLET_SCRIPT, h(50), 0, 2_000, h(77) if second == "other-block" else h(10_120), 125
+    )
+    if second == "same-output":
+        conn.execute("UPDATE activity SET n = 1 WHERE txid = ? AND n = 0", (h(50),))
+        row = cc.Activity("receive", WALLET_SCRIPT, h(50), 0, 2_000, h(10_120), 120)
+    cc.put_activity(conn, [row], chain.tip)
+    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "no_transaction"),)
 
 
 def test_two_identical_outputs_to_the_wallet_block_adr0041(

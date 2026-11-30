@@ -78,17 +78,16 @@ run (THREAT_MODEL T-501, T-507, T-508).
     transaction touches (`chain_order`), or fall on another date than its block time (`chain_date`),
     blocks naming that event, and its account is left out (`_ordered`).
 
-  - **coins received from outside** (§4, `_receipts`): every output the chain sync saw paying a
-    traced wallet's script (`Receipt`) whose transaction spends none of the user's coins goes to the
-    engine as `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so
-    it draws from the wallet's pool if it arrived before the tracking start (judged by its block time,
-    §2) and blocks otherwise (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that
-    blocks. Left out: a wallet without a start (it blocks already), one below the confirmation
-    threshold (until it has them), a linked output (ADR 0046 §3's move isn't built: spending it blocks
-    unless its links cover it), and a zero-value output. A transaction the cache can't vouch for yet
-    (not cached in the sync's block, not positioned, or not paying what the sync recorded), two
-    identical outputs to the wallet, or a crossing or date change blocks (`UncheckedCoin`), and the
-    wallet is left out.
+  - **coins received from outside** (§4, `_receipts`): every output the chain sync saw paying a traced
+    wallet's script (`Receipt`) whose transaction spends none of the user's coins goes to the engine as
+    `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so it draws from
+    the wallet's pool if it arrived before the tracking start (judged by its block time, §2) and blocks
+    otherwise (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that blocks. Left out: a
+    wallet without a start (it blocks already), a linked output (ADR 0046 §3's move isn't built: spending
+    it blocks unless its links cover it), and a zero-value output. A transaction the cache can't vouch for
+    yet (not cached in the sync's block, not positioned, or not paying what the sync recorded), one below
+    the confirmation threshold (ADR 0041 §5), two identical outputs to the wallet, or a crossing or date
+    change blocks (`UncheckedCoin`), and the wallet is left out.
 
   Not yet passed: wallet transactions no stored event names (a consolidation, or an unrecorded
   spend); a spend of a coin one made blocks as `uncovered`.
@@ -273,7 +272,7 @@ class Unchecked:
     other: int | None = None  # the other stored event a chain-order block names
 
 
-CoinCheck = Literal["no_transaction", "identical_outputs", "chain_order", "chain_date"]
+CoinCheck = Literal["no_transaction", "unconfirmed", "identical_outputs", "chain_order", "chain_date"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +281,8 @@ class UncheckedCoin:
     the run can't pass to the engine (ADR 0041 §4, ADR 0046 §1), so the account isn't traced in this
     run. `no_transaction`: the chain cache has no usable copy of it in the block the chain sync saw it
     in, or its position there isn't known yet (the next sync caches it, `services.named_txs`), or the
-    copy doesn't pay the account the output the sync recorded. `identical_outputs`: two of its outputs
+    copy doesn't pay the account the output the sync recorded. `unconfirmed`: it has fewer
+    confirmations than the user's threshold (ADR 0041 §5, T-207). `identical_outputs`: two of its outputs
     share value and script, so the canonical order can't tell which draws which lots (§2.3).
     `chain_order` and `chain_date`: as `Unchecked`'s, for its ordering moment, naming the stored event
     `other`."""
@@ -452,14 +452,13 @@ def _receipts(
     started: frozenset[int],
     blocks: _Blocks,
 ) -> dict[str, _Receipt]:
-    """The coins received from outside the user's wallets into each traced wallet with a tracking
-    start, by `txid/account` (ADR 0041 §4). Left out: a wallet already left out, or without a start
-    (it blocks already); one with fewer confirmations than the threshold, until it has them; one that
-    spends any of the user's coins (from the user's own wallets, not outside: a traced spend's outputs
-    hold its lots, §2.6, and a coin an untraced one made blocks when spent, `uncovered`); a linked
-    output (the move that runs its arrival first, ADR 0046 §3, isn't built yet: spending it blocks
-    unless its links cover it); and a zero-value output. One the cache can't vouch for blocks, and its
-    wallet is left out (`UncheckedCoin`)."""
+    """The coins received from outside the user's wallets into each traced wallet with a tracking start,
+    by `txid/account` (ADR 0041 §4). Left out: a wallet already left out, or without a start (it blocks
+    already); one that spends any of the user's coins (from the user's own wallets, not outside: a traced
+    spend's outputs hold its lots, §2.6, and a coin an untraced one made blocks when spent, `uncovered`);
+    a linked output (the move that runs its arrival first, ADR 0046 §3, isn't built yet: spending it
+    blocks unless its links cover it); and a zero-value output. One the cache can't vouch for, or below
+    the confirmation threshold, blocks, and its wallet is left out (`UncheckedCoin`)."""
     linked = {h.link.outpoint for held in links.values() for h in held}
     groups: dict[tuple[str, int], list[Receipt]] = {}
     for r in chain.receipts:
@@ -472,15 +471,17 @@ def _receipts(
         tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
         if (
             tx is None
-            or tx.blockhash != rs[0].blockhash
+            or any(r.blockhash != tx.blockhash for r in rs)  # a stale or damaged row in another block
+            or len({r.vout for r in rs}) != len(rs)
             or txid not in chain.places
             or any(not _recorded_output(tx, r, account, chain.owners) for r in rs)
         ):
             blocks.add(UncheckedCoin(account, txid, "no_transaction"), account)
             continue
-        if tx.confirmations < chain.confirmations or any(
-            i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs
-        ):
+        if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
+            continue
+        if tx.confirmations < chain.confirmations:  # it touches a wallet coin: it blocks (ADR 0041 §5)
+            blocks.add(UncheckedCoin(account, txid, "unconfirmed"), account)
             continue
         ranks = _ranks(tx)
         coins = sorted(
