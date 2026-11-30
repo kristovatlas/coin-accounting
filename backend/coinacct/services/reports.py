@@ -10,12 +10,13 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   H/K from 2025. An exchange that issues no 1099-DA still gets H/K for its sales until a disposal's box
   can be overridden (#360). So no row is in G/J (basis reported) and none carries an override reason
   or a broker review flag.
-- **Blocking** (PLAN §7; T-506, T-509): the engine's blocking conditions (unknown basis, missing lots,
-  a self-transfer until coin tracing is passed in), as `GET /api/ledger` shows them, and the stored
-  events built on a transaction a reorg removed while the review queue holds it (`Reorged`). Not yet
-  passed: unconfirmed transactions, since the mempool pass isn't stored where a report can read it,
-  and the confirmation threshold (T-207), which isn't built. A blocking condition of any year blocks
-  every report (`Blocked`).
+- **Blocking** (PLAN §7; T-207, T-506, T-509): what blocks the ledger's run, as `GET /api/ledger`
+  shows it (`Run.blocking`: the engine's conditions, a wallet transaction's named by its leaving event,
+  then the ledger's own checks of coin-traced wallets' chain data, an unconfirmed transaction
+  included, ADR 0041), and the stored events built on a transaction a reorg removed while the review
+  queue holds it (`Reorged`). Not yet passed: unconfirmed transactions only the mempool holds, which
+  no event or link names in the chain cache (#293). A blocking condition of any year blocks every
+  report (`Blocked`).
 - **Stale choices** (ADR 0044, #323): every report, blocked or not, lists each event whose stored
   choice of lots the engine couldn't apply (`Stale`), with the warning that the user's identification
   wasn't used and the method that was: the account's FIFO standing order, or FIFO otherwise (the
@@ -32,16 +33,16 @@ An engine refusal, of the run or of a builder, is the fixed message `ledger.refu
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Final, Literal
 
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, refused, run_upto, standing_methods
+from coinacct.services.ledger import Ledger, Run, named, refused, run_upto, standing_methods
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
-from coinacct.tax.engine import Acquisition, Disposal, LateIdentification, Transfer
+from coinacct.tax.engine import Acquisition, Disposal, Event, LateIdentification, Transfer, WalletTx
 from coinacct.tax.reports import (
     AuditTrail,
     Blocked,
@@ -80,6 +81,7 @@ __all__ = [
     "Term",
     "Total",
     "Transfer",
+    "WalletTx",
     "YearSummary",
     "sales",
 ]
@@ -125,9 +127,9 @@ def sales(run: Run, tax_year: int) -> dict[str, Sale]:
     """The tax year's disposals' sale facts, by their account (see the module docstring)."""
     kinds = {str(a.id): a for a in run.tax_accounts}
     out: dict[str, Sale] = {}
-    for e in run.inputs:
+    for e in _disposals(run.inputs):
         account = kinds.get(e.account)
-        if not isinstance(e, Disposal) or e.on.year != tax_year or account is None:
+        if e.on.year != tax_year or account is None:
             continue  # an unknown account leaves the disposal without facts: the builder names it
         if account.kind == "self_custody":
             out[e.id] = Sale.default("onchain", tax_year)
@@ -138,6 +140,16 @@ def sales(run: Run, tax_year: int) -> dict[str, Sale]:
         else:
             out[e.id] = Sale.default("onchain", tax_year)  # ADR 0043: sent straight out, I/L
     return out
+
+
+def _disposals(inputs: Sequence[Event]) -> Iterator[Disposal]:
+    """Every disposal in the engine's input, a coin-traced wallet's included: those go in as the
+    leaving events of their wallet transactions (ADR 0041 §2)."""
+    for e in inputs:
+        if isinstance(e, Disposal):
+            yield e
+        elif isinstance(e, WalletTx):
+            yield from (d for d in (e.leaving, *e.also) if isinstance(d, Disposal))
 
 
 def _stale(run: Run) -> tuple[Stale, ...]:
@@ -161,26 +173,32 @@ class Reports:
     def form_8949(self, tax_year: int) -> Report[Form8949]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.form_8949(run.result, sales(run, year), year, blocking=blocking)
+            lambda run, blocking: builders.form_8949(
+                named(run.result), sales(run, year), year, blocking=blocking
+            )
         )
 
     def income(self, tax_year: int) -> Report[IncomeSummary]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.income_summary(run.inputs, run.result, year, blocking=blocking)
+            lambda run, blocking: builders.income_summary(
+                run.inputs, named(run.result), year, blocking=blocking
+            )
         )
 
     def summary(self, tax_year: int) -> Report[YearSummary]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.year_summary(run.inputs, run.result, year, blocking=blocking)
+            lambda run, blocking: builders.year_summary(
+                run.inputs, named(run.result), year, blocking=blocking
+            )
         )
 
     def audit_trail(self, tax_year: int) -> Report[AuditTrail]:
         year = _checked_year(tax_year)
         return self._report(
             lambda run, blocking: builders.audit_trail(
-                run.inputs, run.result, year, blocking=blocking, stale=[str(i) for i in run.stale]
+                run.inputs, named(run.result), year, blocking=blocking, stale=[str(i) for i in run.stale]
             )
         )
 
@@ -189,13 +207,13 @@ class Reports:
             raise ImportRefused("holdings are as of a date")
         return self._report(
             lambda run, blocking: builders.holdings(
-                run.inputs, run.result, run_upto(run, as_of), as_of, blocking=blocking
+                run.inputs, named(run.result), named(run_upto(run, as_of)), as_of, blocking=blocking
             )
         )
 
     def _report[T](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()
-        blocking: list[object] = [Reorged(i) for i in run.reorged]
+        blocking: list[object] = [*run.unchecked, *(Reorged(i) for i in run.reorged)]
         try:
             built = build(run, blocking)
         except engine.EngineError as e:

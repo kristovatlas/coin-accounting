@@ -9,7 +9,9 @@ say) is the engine's and `services/`'s; the schema refuses what it can (a moveme
 a gift without its donor's date).
 
 - `add_event`, `update_event` and `remove_event` keep an event; a removed event's identification goes
-  with it, both logged.
+  with it, both logged. An event that links wallet outputs (`storage.tracing`, ADR 0041 §1) can't be
+  removed, or stop being an arrival into the same wallet with sats enough for its links, until its links
+  are removed.
 - `identify` replaces an event's chosen lots whole (an empty choice removes it), with when the user chose
   them (T-508). A choice is checked as the engine takes it: the event's sats exactly, or a movement's less
   its fee (ADR 0043), each lot once, never on a withdrawal with sats its account has no lots for. The
@@ -81,6 +83,7 @@ _SELECT_ONE: Final = f"SELECT {_COLUMNS} FROM event WHERE id = ?"  # noqa: S608
 
 
 _NAMED: Final = "other events' choices name this event's lots: change them first"
+_LINKED: Final = "this event's lots are linked to wallet outputs: remove the links first"
 
 
 class EventError(ValueError):
@@ -131,7 +134,7 @@ class Choice:
 def add_event(conn: sqlite3.Connection, event: Event, *, at: str, origin: Origin = "user") -> int:
     """Store `event`; its id."""
     row = _row(_checked(event))
-    _log_time(at)
+    log_time(at)
     with _refusals(), transaction(conn):
         cur = conn.execute(_INSERT, row)
         event_id = cur.lastrowid
@@ -147,9 +150,10 @@ def update_event(
     """Replace stored event `event_id` with `event`. The same values again are not logged. Refused, until
     the choices concerned change: an edit its own choice of lots no longer fits, or that changes its
     account or moment while it has one; and, while other events' choices name its lots, an edit to what
-    those lots depend on (`_lot_shape`)."""
+    those lots depend on (`_lot_shape`); and, while it links wallet outputs (`storage.tracing`), an edit
+    that makes it no arrival into the same wallet, or leaves fewer sats arriving than its links hold."""
     row = _row(_checked(event))
-    _log_time(at)
+    log_time(at)
     with _refusals(), transaction(conn):
         before = _read(conn, event_id)
         if before == event:
@@ -164,18 +168,23 @@ def update_event(
         moves_its_lots = _lot_shape(event) != _lot_shape(before)
         if moves_its_lots and _named_by_others(conn, event_id):
             raise EventError(_NAMED)
+        linked = _linked_sats(conn, event_id)
+        if linked and (_arrives_as(event) != _arrives_as(before) or event.sats - event.fee_sats < linked):
+            raise EventError(_LINKED)
         conn.execute(_UPDATE, (*row, event_id))
         append(conn, at, ("event", str(event_id), _state(before), _state(event)), origin)
 
 
 def remove_event(conn: sqlite3.Connection, event_id: int, *, at: str, origin: Origin = "user") -> None:
     """Remove stored event `event_id`, and its identification first, each logged; refused while other
-    events' choices name its lots."""
-    _log_time(at)
+    events' choices name its lots, or while it links wallet outputs."""
+    log_time(at)
     with _refusals(), transaction(conn):
         before = _read(conn, event_id)
         if _named_by_others(conn, event_id):
             raise EventError(_NAMED)
+        if _linked_sats(conn, event_id):
+            raise EventError(_LINKED)
         _replace_choice(conn, event_id, (), None, at=at, origin=origin)
         conn.execute("DELETE FROM event WHERE id = ?", (event_id,))
         append(conn, at, ("event", str(event_id), _state(before), None), origin)
@@ -208,7 +217,7 @@ def identify(  # noqa: PLR0913 - the event, its choices, when they were made, an
     if choices and identified_at is None:
         raise EventError("a choice of lots names when it was made")
     stamp = None if identified_at is None else _moment(identified_at, "when the lots were chosen")
-    recorded = _log_time(at)
+    recorded = log_time(at)
     if identified_at is not None:
         if identified_at.astimezone(UTC).date() < GENESIS:
             raise EventError("lots are chosen no earlier than the genesis block")
@@ -233,7 +242,7 @@ def identify(  # noqa: PLR0913 - the event, its choices, when they were made, an
         _replace_choice(conn, event_id, choices, stamp, at=at, origin=origin, old=(before, before_at))
 
 
-def _log_time(at: str) -> datetime:
+def log_time(at: str) -> datetime:
     """The change log's time for a write: a timezone-aware ISO 8601 moment, 20 to 40 characters."""
     if not isinstance(at, str) or not 20 <= len(at) <= 40:
         raise EventError("the log's time is an ISO 8601 moment")
@@ -256,6 +265,23 @@ def _check_lots_exist(conn: sqlite3.Connection, choices: tuple[Choice, ...]) -> 
     found = conn.execute(f"SELECT count(*) FROM event WHERE id IN ({marks})", tuple(named)).fetchone()[0]  # noqa: S608
     if found != len(named):
         raise EventError("a choice names a lot of an event that isn't stored")
+
+
+def _linked_sats(conn: sqlite3.Connection, event_id: int) -> int:
+    """The sats event `event_id`'s links put on wallet outputs (`storage.tracing`); 0 if none."""
+    return int(
+        conn.execute(
+            "SELECT coalesce(sum(sats), 0) FROM lot_link WHERE event_id = ?", (event_id,)
+        ).fetchone()[0]
+    )
+
+
+def _arrives_as(e: Event) -> tuple[bool, int] | None:
+    """How an event's lots arrive in a wallet, for its links: as a withdrawal or an acquisition, and into
+    which account; None if it is no arrival."""
+    if e.kind in ACQUISITIONS:
+        return False, e.account
+    return (True, e.to) if e.kind == "withdrawal" and e.to is not None else None
 
 
 def _lot_shape(e: Event) -> tuple[object, ...]:
@@ -429,6 +455,11 @@ def _replace_choice(  # noqa: PLR0913 - as identify's
         [(event_id, i, c.lot, c.sats, stamp) for i, c in enumerate(choices)],
     )
     append(conn, at, ("identification", str(event_id), before, after), origin)
+
+
+def read_event(conn: sqlite3.Connection, event_id: int) -> Event:
+    """Stored event `event_id`."""
+    return _read(conn, event_id)
 
 
 def _read(conn: sqlite3.Connection, event_id: int) -> Event:
@@ -624,6 +655,8 @@ __all__ = [
     "identification",
     "identifications",
     "identify",
+    "log_time",
+    "read_event",
     "remove_event",
     "update_event",
 ]
