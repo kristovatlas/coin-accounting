@@ -224,7 +224,7 @@ test: require-toolchain ## Run the backend tests with coverage (socket guard on;
 	done
 
 .PHONY: mutation
-mutation: require-toolchain ## Mutation-test tax/ and doxx/ with mutmut (ENGINEERING §3.4; config in pyproject.toml). Limit a run: MUTANTS='coinacct.tax.engine.* coinacct.doxx.cospend.*'
+mutation: require-toolchain ## Mutation-test tax/ and doxx/ with mutmut (ENGINEERING §3.4; config in backend/setup.cfg). Limit a run: MUTANTS='coinacct.tax.engine.* coinacct.doxx.cospend.*'
 	@[ -x "$(ROOT)/.venv/bin/mutmut" ] || { echo "mutmut isn't installed: run 'make bootstrap' (the dev group)." >&2; exit 1; }
 	@# The integration tests run too (§3.4: unit and integration tests); they need the regtest bitcoind.
 	@"$(SYS_PYTHON)" scripts/toolchain.py verify bitcoind >/dev/null || { echo "Run 'make test-tools' first: the integration tests need the pinned regtest bitcoind." >&2; exit 1; }
@@ -234,11 +234,14 @@ mutation: require-toolchain ## Mutation-test tax/ and doxx/ with mutmut (ENGINEE
 	@set -f; for w in $$MUTANTS; do case "$$w" in *[!A-Za-z0-9._*]*|"") echo "MUTANTS: each pattern may hold only letters, digits, '.', '_' and '*'" >&2; exit 1;; esac; done
 	@# mutmut re-tests a mutant only when its function changes, not when the tests do, so a kept
 	@# mutants/ could report stale kills or survivors: every run starts fresh (gitignored).
-	rm -rf "$(ROOT)/mutants"
+	rm -rf "$(ROOT)/backend/mutants"
+	@# mutmut runs from backend/, so mutant names match the modules the tests import (see
+	@# backend/setup.cfg). PYTHONPATH adds only e2e/ (the regtest harness, never mutated): never
+	@# backend/, which would put the unmutated code back on the path.
 	@# `set -f` (here and in the check): the patterns are mutant names, not file names, so the shell
 	@# mustn't glob them; the check sees exactly the words mutmut gets.
-	set -f; "$(ROOT)/.venv/bin/mutmut" run $$MUTANTS
-	"$(ROOT)/.venv/bin/mutmut" results
+	set -f; cd "$(ROOT)/backend" && PYTHONPATH="$(ROOT)/e2e" "$(ROOT)/.venv/bin/mutmut" run $$MUTANTS
+	cd "$(ROOT)/backend" && "$(ROOT)/.venv/bin/mutmut" results
 
 .PHONY: lint
 lint: require-toolchain ## Lint, format check and strict typing for the backend and test harness (ruff, mypy --strict)

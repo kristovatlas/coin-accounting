@@ -220,6 +220,37 @@ class MakefileOverrideTests(unittest.TestCase):
         self.assertLess(clear, run)
         self.assertTrue(lines[run].startswith("set -f; "))
         self.assertIn("toolchain.py verify bitcoind", out)
+        # From backend/, so mutant names match the tests' imports, and with only e2e/ added to the path.
+        self.assertIn('/backend" && PYTHONPATH="', lines[run])
+        self.assertTrue(lines[clear].endswith('/backend/mutants"'))
+        self.assertNotIn("/backend:", lines[run])
+
+    def test_mutmut_mutates_only_tax_and_doxx_against_the_unit_and_integration_tests(self):
+        # PR #502 review: a lost setting left mutmut guessing what to mutate, with every test green.
+        # mutmut 3.7.0 reads [mutmut] from setup.cfg in the directory it runs in (backend/).
+        import configparser
+        backend = HERE.parent / "backend"
+        cfg = configparser.ConfigParser()
+        cfg.read(backend / "setup.cfg")
+        lines = lambda key: [x for x in cfg.get("mutmut", key).split("\n") if x]  # noqa: E731
+        self.assertEqual(lines("source_paths"), ["coinacct/", "tests/"])
+        self.assertEqual(lines("only_mutate"), ["coinacct/tax/*", "coinacct/tax/rules/*", "coinacct/doxx/*"])
+        self.assertEqual(lines("pytest_add_cli_args_test_selection"), ["tests/unit", "tests/integration"])
+        self.assertEqual(lines("pytest_add_cli_args"), ["-c", "mutation-pytest.ini"])
+        self.assertEqual(lines("also_copy"), ["mutation-pytest.ini"])
+        # The socket guard's conftest is under a source path, so it's copied into mutants/.
+        self.assertTrue((backend / "tests" / "conftest.py").is_file())
+        # pytest reads a setup.cfg only with [tool:pytest], so `make test` isn't affected by it.
+        self.assertFalse(cfg.has_section("tool:pytest"))
+        ini = configparser.ConfigParser()
+        ini.read(backend / "mutation-pytest.ini")
+        addopts = ini.get("pytest", "addopts").split()
+        for opt in ("no:pastebin", "no:cacheprovider", "--strict-markers", "hypothesis.extra.pytestplugin"):
+            with self.subTest(opt=opt):
+                self.assertIn(opt, addopts)
+        self.assertFalse(ini.has_option("pytest", "pythonpath"))
+        # The root pyproject.toml no longer configures mutmut, so the two can't disagree.
+        self.assertNotIn("[tool.mutmut]", (HERE.parent / "pyproject.toml").read_text())
 
     def test_install_targets_are_wired_to_the_approval_gate_and_the_verifier(self):
         # Round 5: removing either prerequisite must fail a test (ENGINEERING §3.5).

@@ -57,17 +57,6 @@ addopts = "-p no:pastebin -p no:cacheprovider --strict-markers"
 testpaths = ["backend/tests"]
 pythonpath = ["backend", "e2e"]
 
-[tool.mutmut]
-# ENGINEERING §3.4: mutation testing of tax/ and doxx/ (#499), run by the Makefile's `mutation`
-# target. The import root is backend/, so mutants are named like
-# `coinacct.tax.engine.x_figure__mutmut_1`, and only tax/ and doxx/ are mutated. tax/rules/ is
-# listed too, in case the pattern match stops at a `/` (those are §3.4's box-selection rules).
-# The tests are the unit and integration tests (§3.4); the integration tests need the regtest
-# bitcoind, which the target checks for. mutmut runs only the tests that reach each mutant.
-pytest_add_cli_args_test_selection = ["backend/tests/unit", "backend/tests/integration"]
-# Plugin autoloading is off (Makefile: PYTEST_DISABLE_PLUGIN_AUTOLOAD), so name the one we use.
-pytest_add_cli_args = ["-p", "hypothesis.extra.pytestplugin"]
-
 [tool.coverage.run]
 branch = true
 source = ["backend/coinacct"]
