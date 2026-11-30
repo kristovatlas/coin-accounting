@@ -18,14 +18,14 @@ from coinacct.chain import reorg, txs
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.rpc import RpcCallError, RpcTransportError
 from coinacct.services import chain_sync
-from coinacct.services.named_txs import MAX_FETCHES, NamedTxs, cache_named, named_txids
+from coinacct.services.named_txs import MAX_CALLS, MAX_FETCHES, NamedTxs, cache_named, named_txids
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
 from coinacct.storage import tracing as tr
 from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
-from coinacct.storage.db import open_db
+from coinacct.storage.db import DbBusy, open_db
 from tests.unit.services.test_chain_sync import Node, bh
 
 AT = "2026-10-14T12:00:00+00:00"
@@ -432,3 +432,179 @@ def test_with_nothing_named_the_node_isnt_asked(tmp_path: Path, monkeypatch: pyt
     chain = FakeChain(monkeypatch)
     assert cache_named(NO_RPC, c) == NamedTxs() and chain.calls == []
     c.close()
+
+
+def many_parents(txid: str, n: int, *, spent: bool) -> Tx:
+    """`tx(txid)` spending output 0 of `n` distinct parents (`parent(k)`), with the spent outputs left
+    out unless `spent`."""
+    t = tx(txid, height=450)
+    paid = TxOut(1_000, STRANGER, "witness_v0_keyhash")
+    inputs = tuple(TxIn(Outpoint(parent(k), 0), 0xFFFFFFFD, paid if spent else None) for k in range(n))
+    return Tx(t.txid, t.blockhash, t.confirmations, t.block_time, inputs, t.outputs)
+
+
+def parent(k: int) -> str:
+    return h(100 + k)
+
+
+def node_with_parents(n: int) -> TxNode:
+    known = {LINKED: tx(LINKED), SPEND: many_parents(SPEND, n, spent=False)}
+    known |= {parent(k): tx(parent(k)) for k in range(n)}
+    return TxNode(TIP_HEIGHT, known)
+
+
+def test_the_node_calls_counted_are_the_ones_chain_makes_t205(conn: sqlite3.Connection) -> None:
+    """Through the real `chain/` code: the initial tip read (three calls), and for each transaction one
+    fetch, one per distinct parent filled in, and a three-call tip read. The budget counts exactly
+    these, so a step never makes more than `MAX_CALLS`."""
+    assert MAX_CALLS == 1_000
+    node = node_with_parents(10)
+    assert cache_named(node, conn, calls=3 + 4 + 14) == NamedTxs(cached=2)
+    assert len(node.calls) == 3 + 4 + 14
+    assert whole(conn, SPEND)
+
+
+def test_spent_output_fetches_that_dont_fit_end_the_step_for_the_next_sync_t205(
+    conn: sqlite3.Connection,
+) -> None:
+    """A transaction whose parents don't fit in what's left of the budget isn't filled in: the step
+    ends there, within the budget, and asks for another sync; with a whole budget it is cached."""
+    node = node_with_parents(10)
+    first = cache_named(node, conn, calls=20)  # 3 + 4 for LINKED, then 1 + 10 + 3 > 13 left
+    assert first == NamedTxs(cached=1, left=1) and first.more
+    assert len(node.calls) == 3 + 4 + 1 <= 20
+    assert [p[0] for m, p in node.calls if m == "getrawtransaction"] == [LINKED, SPEND]  # no parent
+    assert cc.cached_txs(conn, SPEND) == []
+    second = cache_named(node, conn, calls=20)
+    assert second == NamedTxs(cached=1) and whole(conn, SPEND)
+
+
+def test_a_transaction_whose_parents_could_never_fit_is_refused_t205(conn: sqlite3.Connection) -> None:
+    """More parents than a whole step's budget allows: refused before any is fetched, not asked for
+    every sync, and the step goes on."""
+    node = node_with_parents(15)  # 3 + 1 + 15 + 3 > 20
+    assert cache_named(node, conn, calls=20) == NamedTxs(cached=1, refused=1)
+    assert [p[0] for m, p in node.calls if m == "getrawtransaction"] == [LINKED, SPEND]
+    assert cc.cached_txs(conn, SPEND) == []
+
+
+def test_a_budget_spent_on_fetches_leaves_the_rest_for_the_next_sync_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain = FakeChain(monkeypatch)
+    result = cache_named(NO_RPC, conn, calls=3 + 4 + 3)  # room for one transaction, not two
+    assert result == NamedTxs(cached=1, left=1) and result.more
+    assert chain.fetched() == [LINKED]
+
+
+def test_successive_tips_ask_for_different_whole_batches_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nine txids the node lacks, three per step: three successive tips ask for all nine, each once,
+    so a txid far down the list never waits for about as many blocks as there are txids."""
+    wallet = next(a.id for a in ac.tax_accounts(conn) if a.kind == "self_custody")
+    for k in range(7):
+        ev.add_event(conn, ev.Event("spend", wallet, SPENT, 1, D("0.01"), txid=h(20 + k)), at=AT)
+    wanted = named_txids(conn)
+    assert len(wanted) == 9
+    chain = FakeChain(monkeypatch)
+    chain.known = {}
+    batches = []
+    for height in (TIP_HEIGHT, TIP_HEIGHT + 1, TIP_HEIGHT + 2):
+        tip = Tip(bh(height), height)
+        set_tip(conn, tip)
+        chain.tips = [tip]
+        start = len(chain.fetched())
+        assert cache_named(NO_RPC, conn, limit=3) == NamedTxs(not_found=3, left=6)
+        batches.append(chain.fetched()[start:])
+    assert sorted(t for b in batches for t in b) == wanted
+    assert all(len(b) == 3 for b in batches)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a cached copy that can't change",  # at another height, so `put_tx` can't complete it
+        "a height the tip's block doesn't have",  # one confirmation, in another block than the tip
+    ],
+)
+def test_a_copy_the_user_db_refuses_is_skipped_and_the_step_goes_on_t207(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """A non-busy `DbError` from `put_tx` refuses that txid only: the later ones are still cached, so
+    one bad row or reply can't stop the step every sync. Logged by class only (T-201)."""
+    chain = FakeChain(monkeypatch)
+    if case.startswith("a cached copy"):
+        cc.put_tx(conn, tx(LINKED, spent=False), 399, TIP)
+    else:
+        t = tx(LINKED)
+        chain.known[LINKED] = Tx(t.txid, t.blockhash, 1, t.block_time, t.inputs, t.outputs)
+    with caplog.at_level(logging.WARNING):
+        assert cache_named(NO_RPC, conn) == NamedTxs(cached=1, refused=1)
+    assert whole(conn, SPEND)
+    assert "DbError" in caplog.text and LINKED not in caplog.text
+
+
+def test_a_busy_user_db_still_stops_the_step(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeChain(monkeypatch)
+
+    def busy(*_: object) -> None:
+        raise DbBusy("the user DB is busy; try again in a moment")
+
+    monkeypatch.setattr(cc, "put_tx", busy)
+    assert cache_named(NO_RPC, conn) == NamedTxs(left=2, stopped=True)
+
+
+def sqlite_error(name: str) -> sqlite3.OperationalError:
+    e = sqlite3.OperationalError(f"disk I/O error near {LINKED}")  # a message that names user data
+    e.sqlite_errorname = name
+    return e
+
+
+def test_a_raw_sqlite_error_reading_the_names_doesnt_fail_the_sync_t201(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A non-busy `OperationalError` in the snapshot, after SQLite rolled the transaction back: the
+    step stops, logged by SQLite's code name only, and the `COMMIT` doesn't hide that first error."""
+    chain = FakeChain(monkeypatch)
+    read = ev.events
+
+    def failing(c: sqlite3.Connection) -> Any:
+        read(c)
+        c.execute("ROLLBACK")  # as SQLite does on some errors
+        raise sqlite_error("SQLITE_IOERR")
+
+    monkeypatch.setattr(ev, "events", failing)
+    with caplog.at_level(logging.WARNING):
+        result = cache_named(NO_RPC, conn)
+    assert result == NamedTxs(stopped=True) and chain.calls == []
+    assert "SQLITE_IOERR" in caplog.text and LINKED not in caplog.text and "disk" not in caplog.text
+    assert not conn.in_transaction
+
+
+def test_a_raw_sqlite_error_reading_the_reference_tip_doesnt_fail_the_sync(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain = FakeChain(monkeypatch)
+
+    def failing(_: sqlite3.Connection) -> Tip:
+        raise sqlite_error("SQLITE_CORRUPT")
+
+    monkeypatch.setattr(cc, "reference_tip", failing)
+    assert cache_named(NO_RPC, conn) == NamedTxs(stopped=True) and chain.calls == []
+
+
+def test_a_raw_sqlite_error_caching_a_transaction_doesnt_fail_the_sync_t201(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    FakeChain(monkeypatch)
+
+    def failing(*_: object) -> None:
+        raise sqlite_error("SQLITE_FULL")
+
+    monkeypatch.setattr(cc, "put_tx", failing)
+    with caplog.at_level(logging.WARNING):
+        assert cache_named(NO_RPC, conn) == NamedTxs(left=2, stopped=True)
+    assert "SQLITE_FULL" in caplog.text and LINKED not in caplog.text and "disk" not in caplog.text

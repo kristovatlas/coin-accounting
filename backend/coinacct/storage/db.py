@@ -42,6 +42,8 @@ DB_NAME: Final = "db.sqlite"
 
 # For modules outside `storage/`, which may hold a connection but not import `sqlite3` (architecture §2).
 type Connection = sqlite3.Connection
+# Any error SQLite raises, for the same modules to catch at a step's boundary (`services.named_txs`).
+SqliteError = sqlite3.Error
 SIDE_FILES: Final = ("-wal", "-shm", "-journal")
 
 
