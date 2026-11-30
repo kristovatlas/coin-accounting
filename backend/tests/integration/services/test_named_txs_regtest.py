@@ -1,0 +1,115 @@
+"""Caching the transactions the stored events and lot links name, against a real regtest node, as the
+app's whitelisted user (PLAN §7, M6; ENGINEERING §3.1; THREAT_MODEL T-205, T-207, T-508; #372,
+#378): a receive to a self-custody wallet's address and a spend of it are mined, the cache is
+cleared, and a chain sync through the real `RpcClient` caches both whole, so the ledger traces the
+spend. The node's wallet is used only as the harness user, to make the transactions. Synthetic
+regtest data only."""
+
+from __future__ import annotations
+
+import functools
+import sqlite3
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from coinacct.services import chain_sync
+from coinacct.services.ledger import Ledger, Unchecked
+from coinacct.services.named_txs import NamedTxs
+from coinacct.storage import accounts as ac
+from coinacct.storage import chain_cache as cc
+from coinacct.storage import events as ev
+from coinacct.storage import tracing as tr
+from coinacct.storage.chain_state import record_chain
+from coinacct.storage.datadir import DataDir, open_data_dir
+from coinacct.storage.db import open_db, open_reader
+from coinacct.tax.engine import WalletTx
+from harness.regtest import RegtestNode, regtest_node
+from tests.integration.conftest import app_client
+
+AT = "2026-10-14T12:00:00+00:00"
+# A fixed regtest address no wallet here owns (the BIP173 test vector): the spend pays it.
+OUTSIDE = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+RECEIVED = 1_000_000  # sats paid to the wallet
+PAID = 990_000  # sats the spend pays OUTSIDE, leaving a 10,000-sat fee
+
+
+@pytest.fixture(scope="module")
+def node(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RegtestNode]:
+    with regtest_node(tmp_path_factory.mktemp("regtest-named"), extra_args=["-fallbackfee=0.0001"]) as n:
+        n.admin("createwallet", ["harness"])
+        n.mine(101, n.admin("getnewaddress"))
+        yield n
+
+
+@pytest.fixture
+def data(tmp_path: Path) -> DataDir:
+    d = tmp_path / "data"
+    d.mkdir(mode=0o700)
+    return open_data_dir(str(d))
+
+
+@pytest.fixture
+def conn(data: DataDir) -> Iterator[sqlite3.Connection]:
+    c = open_db(data)
+    record_chain(c, "regtest")
+    yield c
+    c.close()
+
+
+def block_time(node: RegtestNode, blockhash: str) -> datetime:
+    return datetime.fromtimestamp(node.admin("getblockheader", [blockhash])["time"], UTC)
+
+
+def test_a_sync_caches_a_wallet_spend_whole_and_the_ledger_traces_it_t508(
+    node: RegtestNode, conn: sqlite3.Connection, data: DataDir
+) -> None:
+    rpc = app_client(node)
+    own = node.admin("getnewaddress")
+    received = node.admin("sendtoaddress", [own, "0.01"])
+    [received_in] = node.mine(1)
+    raw = node.admin("getrawtransaction", [received, True])
+    n = next(o["n"] for o in raw["vout"] if o["scriptPubKey"].get("address") == own)
+    unsigned = node.admin("createrawtransaction", [[{"txid": received, "vout": n}], [{OUTSIDE: "0.0099"}]])
+    spend = node.admin("sendrawtransaction", [node.admin("signrawtransactionwithwallet", [unsigned])["hex"]])
+    [spent_in] = node.mine(1)
+    node.mine(10)  # past the confirmation threshold (T-207)
+
+    wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    script = node.admin("getaddressinfo", [own])["scriptPubKey"]
+    ac.add_addresses(conn, [(script, None)], entity_id=1, tax_account_id=wallet, source="manual")
+    tr.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
+    buy = ev.add_event(
+        conn, ev.Event("buy", wallet, block_time(node, received_in), RECEIVED, Decimal("10.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(received, n, RECEIVED), at=AT)
+    leaving = ev.add_event(
+        conn,
+        ev.Event("spend", wallet, block_time(node, spent_in), PAID, Decimal("30.00"), txid=spend),
+        at=AT,
+    )
+
+    assert chain_sync.at_startup(rpc, conn) is None
+    first = chain_sync.sync(rpc, conn, [])  # the catch-up, then the named transactions
+    assert first.complete and cc.cached_txs(conn, spend) != []
+    conn.execute("DELETE FROM tx_cache")  # as if nothing had ever cached them
+
+    ledger = Ledger(functools.partial(open_reader, data))
+    before = ledger.run()
+    assert Unchecked(leaving, "no_transaction") in before.unchecked
+
+    result = chain_sync.sync(rpc, conn, [])
+    assert result.complete and result.named == NamedTxs(cached=2)
+    [copy] = cc.cached_txs(conn, spend)
+    assert copy.whole and copy.blockhash == spent_in
+    assert copy.confirmations == node.admin("getrawtransaction", [spend, True])["confirmations"]
+    [link] = cc.cached_txs(conn, received)
+    assert link.whole and link.blockhash == received_in
+
+    after = ledger.run()
+    assert (after.unchecked, after.blocking) == ((), ())
+    [traced] = [e for e in after.inputs if isinstance(e, WalletTx)]
+    assert traced.txid == spend
