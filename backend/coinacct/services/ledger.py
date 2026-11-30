@@ -89,6 +89,7 @@ the event when the refusal names one (`refused`), which the API shows as a 422.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
@@ -305,7 +306,7 @@ def traced_wallets(
     coin two cached spends name (T-207)."""
     unchecked: list[Unchecked] = []
     spends, left_out = _spends(stored, chain, unchecked)
-    spends, places, moments = _ordered(stored, spends, chain, unchecked, left_out)
+    spends, places, moments = _ordered(_index(stored, links), spends, chain, unchecked, left_out)
     by_id = {s.id: s.event for s in stored}
     spent_txs = {tx.txid for tx in spends.values()}
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
@@ -395,22 +396,42 @@ def _spends(
     return spends, left_out
 
 
+@dataclass(frozen=True)
+class _Index:
+    """The stored events by id; each account's off-chain-checkable events by time, as `(at, id)`; and
+    the events linked to each coin, by its outpoint, as `(at, id)`."""
+
+    by_id: Mapping[int, events.Event]
+    by_account: Mapping[int, Sequence[tuple[datetime, int]]]
+    arrivals: Mapping[str, Sequence[tuple[datetime, int]]]
+
+
+def _index(stored: Sequence[Stored], links: Mapping[int, Sequence[Linked]]) -> _Index:
+    by_id = {s.id: s.event for s in stored}
+    by_account: dict[int, list[tuple[datetime, int]]] = {}
+    for s in stored:
+        for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
+            by_account.setdefault(account, []).append((s.event.at, s.id))
+    for rows in by_account.values():
+        rows.sort()
+    arrivals: dict[str, list[tuple[datetime, int]]] = {}
+    for event_id, held in links.items():
+        if event_id in by_id:
+            for h in held:
+                arrivals.setdefault(h.link.outpoint, []).append((by_id[event_id].at, event_id))
+    return _Index(by_id, by_account, arrivals)
+
+
 def _ordered(
-    stored: Sequence[Stored],
-    spends: Mapping[int, Tx],
-    chain: Chain,
-    unchecked: list[Unchecked],
-    left_out: set[int],
+    index: _Index, spends: Mapping[int, Tx], chain: Chain, unchecked: list[Unchecked], left_out: set[int]
 ) -> tuple[dict[int, Tx], dict[int, ChainPlace], dict[int, datetime]]:
     """The traced spends in chain order, each with its place and its ordering moment (ADR 0046 §1,
-    1b-block): the later of its block time and the previous one's moment. A spend whose moment would
-    pass an off-chain stored event of an account its transaction touches (`_crossed`), or fall on
-    another date in the user's time zone than its block time, blocks (`chain_order`, `chain_date`,
-    naming the other event), and its account is left out; the rest are ordered again without it, as
-    its spends now run at their recorded times. Each pass leaves out an account, so it ends."""
-    by_id = {s.id: s.event for s in stored}
+    1b-block): the later of its block time and the previous one's moment. A spend that can't run at its
+    moment blocks (`_unordered`), naming the other event, and its account is left out; the rest are
+    ordered again without it, as its spends now run at their recorded times. Each pass leaves out an
+    account, so it ends."""
     while True:
-        live = {i: tx for i, tx in spends.items() if by_id[i].account not in left_out}
+        live = {i: tx for i, tx in spends.items() if index.by_id[i].account not in left_out}
         places = {i: _place(tx, chain) for i, tx in live.items()}
         moments: dict[int, datetime] = {}
         blocked: list[Unchecked] = []
@@ -418,19 +439,39 @@ def _ordered(
         for i in sorted(live, key=lambda i: (places[i].height, places[i].position, i)):
             start = places[i].block_time
             at = start if last is None or last[0] <= start else last[0]
-            if at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date():
-                blocked.append(Unchecked(i, "chain_date", None if last is None else last[1]))
-            else:
-                crossed = _crossed(i, (start, at), live, stored, chain)
-                if crossed is not None:
-                    blocked.append(Unchecked(i, "chain_order", crossed))
+            found = _unordered(i, (start, at), None if last is None else last[1], live, index, chain)
+            if found is not None:
+                blocked.append(found)
             moments[i] = at
             last = (at, i)
         if not blocked:
             return live, places, moments
         for u in blocked:
             unchecked.append(u)
-            left_out.add(by_id[u.event].account)
+            left_out.add(index.by_id[u.event].account)
+
+
+def _unordered(  # noqa: PLR0913, PLR0917 - one spend's checks, apart from `_ordered`'s loop
+    i: int,
+    window: tuple[datetime, datetime],
+    previous: int | None,
+    live: Mapping[int, Tx],
+    index: _Index,
+    chain: Chain,
+) -> Unchecked | None:
+    """Why spend `i` can't run at its ordering moment, the window's end, naming the other event, or None:
+    the moment falls on another date in the user's time zone than its block time (`chain_date`, naming
+    the previous chain event); it reaches (equals or passes) an off-chain stored event of an account its
+    transaction touches (`_crossed`); or an event linked to a coin it spends is recorded at or after it,
+    so the coin would be spent before it arrived (`_arrives_late`; ADR 0046 §3's move isn't built yet).
+    The last two are `chain_order`."""
+    start, at = window
+    if at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date():
+        return Unchecked(i, "chain_date", previous)
+    crossed = _crossed(window, _touched(index.by_id[i], live[i], chain.owners), index.by_account, live)
+    if crossed is None:
+        crossed = _arrives_late(live[i], at, index.arrivals, live)
+    return None if crossed is None else Unchecked(i, "chain_order", crossed)
 
 
 def _place(tx: Tx, chain: Chain) -> ChainPlace:
@@ -442,32 +483,52 @@ def _place(tx: Tx, chain: Chain) -> ChainPlace:
 
 
 def _crossed(
-    i: int, window: tuple[datetime, datetime], live: Mapping[int, Tx], stored: Sequence[Stored], chain: Chain
+    window: tuple[datetime, datetime],
+    touched: set[int],
+    by_account: Mapping[int, Sequence[tuple[datetime, int]]],
+    live: Mapping[int, Tx],
 ) -> int | None:
-    """The first off-chain stored event (any event that isn't a traced spend) of an account spend `i`'s
-    transaction touches that would run before the spend though recorded at or after its block time: its
-    moment lies from the block time, included, to the ordering moment, excluded (ADR 0046 §1). At an
-    equal moment a chain event runs first (`engine_events`), so one at the ordering moment runs after the
-    spend, as it should. None if there is none."""
+    """The first off-chain stored event (any event that isn't a traced spend) of a `touched` account
+    recorded in `window`, from the spend's block time to its ordering moment, both included (ADR 0046
+    §1: an ordering moment that reaches, equals or passes, such an event blocks). `by_account` holds each
+    account's events by time. None if there is none. The engine's own check (`_crossed` there) is a
+    defence in depth that can't see acquisitions, which carry no moment: this one does."""
     start, at = window
-    touched = _touched(next(s.event for s in stored if s.id == i), live[i], chain.owners)
-    crossed = [
-        (s.event.at, s.id)
-        for s in stored
-        if s.id not in live and start <= s.event.at < at and ({s.event.account, s.event.to} & touched)
+    found: list[tuple[datetime, int]] = []
+    for account in touched:
+        rows = by_account.get(account, ())
+        for when, j in rows[bisect_left(rows, start, key=lambda r: r[0]) :]:
+            if when > at:
+                break
+            if j not in live:
+                found.append((when, j))
+                break
+    return min(found)[1] if found else None
+
+
+def _arrives_late(
+    tx: Tx, at: datetime, arrivals: Mapping[str, Sequence[tuple[datetime, int]]], live: Mapping[int, Tx]
+) -> int | None:
+    """The first off-chain event linked to a coin `tx` spends that is recorded at or after the spend's
+    ordering moment `at`, so it would run after the spend of the coin it brings. None if there is none."""
+    late = [
+        (when, j)
+        for i in tx.inputs
+        if i.prevout is not None
+        for when, j in arrivals.get(_outpoint(i.prevout), ())
+        if j not in live and when >= at
     ]
-    return min(crossed)[1] if crossed else None
+    return min(late)[1] if late else None
 
 
-def _touched(e: events.Event, tx: Tx, owners: Mapping[str, int]) -> set[int | None]:
+def _touched(e: events.Event, tx: Tx, owners: Mapping[str, int]) -> set[int]:
     """The accounts a spend's transaction moves sats of or into: its own and its destination, and the
     owners of the coins it spends and pays."""
-    accounts: set[int | None] = {e.account}
-    if e.to is not None:
-        accounts.add(e.to)
-    accounts |= {owners.get(i.spent.script_hex) for i in tx.inputs if i.spent is not None}
-    accounts |= {owners.get(o.script_hex) for o in tx.outputs}
-    accounts.discard(None)
+    accounts = {e.account} if e.to is None else {e.account, e.to}
+    accounts |= {
+        owners[i.spent.script_hex] for i in tx.inputs if i.spent is not None and i.spent.script_hex in owners
+    }
+    accounts |= {owners[o.script_hex] for o in tx.outputs if o.script_hex in owners}
     return accounts
 
 
@@ -866,7 +927,8 @@ def _read_wallets(
             for txid, copies in txs.items()
             if len(copies) == 1
             and copies[0].blockhash is not None
-            and (found := chain_cache.place(reader, txid, copies[0].blockhash)) is not None
+            and (found := chain_cache.place(reader, txid, copies[0].blockhash, coinbase=copies[0].coinbase))
+            is not None
         }
     except tracing.TracingError as e:  # fixed messages, the remedy for damage (T-408)
         raise ImportRefused(str(e)) from None

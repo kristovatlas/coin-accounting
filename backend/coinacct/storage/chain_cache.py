@@ -259,13 +259,15 @@ def position(
     return found
 
 
-def place(conn: sqlite3.Connection, txid: str, blockhash: str) -> tuple[int, int] | None:
+def place(conn: sqlite3.Connection, txid: str, blockhash: str, *, coinbase: bool) -> tuple[int, int] | None:
     """The cached transaction's block height and position in the block (ADR 0046 §1), or None if it
-    isn't cached there or its position isn't known yet."""
+    isn't cached there or its position isn't known yet. `coinbase` is the decoded copy's flag: a damaged
+    position is refused, as `position` refuses it (T-408)."""
     row = conn.execute(
-        "SELECT height, position FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
+        "SELECT height FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
     ).fetchone()
-    return None if row is None or row[1] is None else (int(row[0]), int(row[1]))
+    found = position(conn, txid, blockhash, coinbase=coinbase)
+    return None if row is None or found is None else (int(row[0]), found)
 
 
 def get_tx(conn: sqlite3.Connection, txid: str, blockhash: str) -> Tx | None:

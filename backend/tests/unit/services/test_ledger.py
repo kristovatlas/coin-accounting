@@ -1051,7 +1051,9 @@ def test_a_link_to_a_traced_spends_output_is_left_out_and_blocks_adr0041(
     conn, ledger = db
     chain.bought()
     chain.spend()
-    late = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 390, D("5.00")), at=AT)
+    late = ev.add_event(  # an hour after the spend's block: no chain-order block (ADR 0046 §1)
+        conn, ev.Event("buy", chain.wallet, SPENT + timedelta(hours=1), 390, D("5.00")), at=AT
+    )
     tr.add_link(conn, late, tr.Link(h(2), 1, 390), at=AT)
     run = ledger.run()
     assert run.unchecked == (Unchecked(late, "bad_link"),)
@@ -1514,12 +1516,13 @@ def test_an_ordering_moment_on_another_date_than_its_block_time_blocks_adr0046(
     assert wallet_txs(run) == []  # the wallet is left out
 
 
-@pytest.mark.parametrize("before", [30, 10], ids=["at-the-block-time", "between"])
+@pytest.mark.parametrize("before", [30, 10, 0], ids=["at-the-block-time", "between", "at-the-moment"])
 def test_an_off_chain_event_the_ordering_moment_would_pass_blocks_adr0046(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, before: int
 ) -> None:
-    """A stored event of the wallet recorded after the second spend's block time but before its ordering
-    moment would run before it though it came after: the spend blocks, naming it."""
+    """A stored event of the wallet recorded from the second spend's block time to its ordering moment,
+    both included, would run before it (or tie with it) though it came after: the spend blocks, naming
+    it (ADR 0046 §1, "equal or pass")."""
     conn, ledger = db
     chain.bought()
     chain.spend()
@@ -1533,9 +1536,9 @@ def test_an_off_chain_event_the_ordering_moment_would_pass_blocks_adr0046(
     assert wallet_txs(run) == []
 
 
-def test_an_off_chain_event_at_the_ordering_moment_runs_after_the_spend_and_doesnt_block() -> None:
-    """At an equal moment a chain event runs first, so an event recorded at the ordering moment itself is
-    after the spend, as recorded (ADR 0046 §1)."""
+def test_at_an_equal_moment_a_chain_event_sorts_first_adr0046() -> None:
+    """The sort alone: at an equal moment the chain event runs first. The ledger blocks such a tie where
+    the off-chain event is of an account the transaction touches (`chain_order`, ADR 0046 §1)."""
     stored = [
         ev.Stored(1, ev.Event("buy", 9, SPENT, 50, D("1.00"))),
         ev.Stored(2, ev.Event("spend", 9, SPENT, 600, D("30.00"), txid=h(2))),
@@ -1563,3 +1566,80 @@ def test_a_spends_tax_date_is_its_block_times_in_the_users_zone_adr0046(
     )
     (one,) = wallet_txs(ledger.run())
     assert (one.at, one.on, one.leaving.raw_at) == (SPENT, date(2025, 3, 1), SPENT)  # type: ignore[union-attr]
+
+
+def test_an_off_chain_event_at_an_unpushed_spends_block_time_blocks_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A tie between a spend at its own block time and an event of its wallet recorded at that moment
+    blocks too (ADR 0046 §1: an equal moment counts as passing)."""
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    tie = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 50, D("1.00")), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(spend, "chain_order", tie),)
+    assert wallet_txs(run) == []
+
+
+def test_an_event_of_an_account_the_spend_doesnt_touch_doesnt_block_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """An exchange's buy recorded inside the second spend's window is not of an account its transaction
+    moves sats of or into: no block."""
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    chain.bought()
+    chain.spend()
+    _second_spend(chain, SPENT - timedelta(minutes=30))
+    ev.add_event(conn, ev.Event("buy", x, SPENT - timedelta(minutes=10), 50, D("1.00")), at=AT)
+    run = ledger.run()
+    assert run.unchecked == ()
+    assert len(wallet_txs(run)) == 2
+
+
+def test_an_arrival_linked_to_a_spent_coin_recorded_after_the_spend_blocks_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The coin's arrival is recorded an hour after its funding block (within the two-hour allowance)
+    but after the block that spends it: run in that order, the coin would be spent before it arrived.
+    Until ADR 0046 §3's move is built, the spend blocks naming the arrival, not as an uncovered coin."""
+    conn, ledger = db
+    funded = SPENT - timedelta(minutes=30)
+    chain.tx(
+        h(1),
+        140,
+        funded,
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),),
+        (TxOut(1_000, WALLET_SCRIPT, KEYHASH), TxOut(3_900, STRANGER, KEYHASH)),
+    )
+    arrival = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, SPENT + timedelta(minutes=30), 1_000, D("10.00")), at=AT
+    )
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    spend = chain.spend()
+    run = ledger.run()
+    assert Unchecked(spend, "chain_order", arrival) in run.unchecked
+    assert wallet_txs(run) == []
+
+
+def test_a_date_change_is_judged_in_the_users_zone_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Both blocks fall on 2 March in UTC, but on either side of midnight in New York: the pushed spend
+    would change its tax date there, so it blocks."""
+    conn, ledger = db
+    settings.set_time_zone(conn, "America/New_York")
+    chain.bought()
+    late = datetime(2025, 3, 2, 5, 10, tzinfo=UTC)  # 00:10 on 2 March in New York
+    first = chain.tx(
+        h(2),
+        150,
+        late,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
+    )
+    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, late, 600, D("30.00"), txid=first.txid), at=AT)
+    second = _second_spend(chain, datetime(2025, 3, 2, 4, 55, tzinfo=UTC))  # 23:55 on 1 March there
+    assert ledger.run().unchecked == (Unchecked(second, "chain_date", spend),)

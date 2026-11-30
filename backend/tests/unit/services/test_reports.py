@@ -310,6 +310,13 @@ def test_the_input_hash_changes_when_any_input_changes_t503(changed: dict[str, o
     assert service.input_hash(_run(**changed)) != service.input_hash(_run())
 
 
+def test_the_input_hash_covers_the_other_event_a_chain_order_block_names_adr0046() -> None:
+    def hashed(other: int) -> str:
+        return service.input_hash(_run(unchecked=(Unchecked(2, "chain_order", other),)))
+
+    assert hashed(3) != hashed(4)
+
+
 @pytest.mark.parametrize(
     "changed",
     [

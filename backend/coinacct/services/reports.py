@@ -286,20 +286,21 @@ def input_hash(run: Run) -> str:
     - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`)
     - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
       inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
-      the chain cache, and the coins received from outside (`Received`)
+      the chain cache, and the coins received from outside (`Received`); each chain event's place
+      (height, position in block, block time), and each event's recorded time (`raw_at`) beside its
+      ordering moment (ADR 0046)
     - what the ledger's own chain checks block (`Run.unchecked`: a bad or ambiguous link, an
-      unconfirmed or untraceable transaction), so a blocked run and an unblocked one never share a hash
+      unconfirmed or untraceable transaction, a chain-order or date block with the other event it
+      names), so a blocked run and an unblocked one never share a hash
 
     Not covered yet: price rows (no report reads a price yet); the change-log records of links and
-    tracking starts, and a wallet transaction's block height, position and raw block time (ADR 0041
-    §5: the ledger doesn't pass them to the engine yet); the time-zone database's version
-    (#316); and a disposal's form facts, which come from the account settings above until they can be
-    entered. The report's own parameter (its tax year or date), the app version and the rule set are
-    shown beside the hash, not in it; its format (`_HASH_FORMAT`) is in it and shown beside it as
-    `input_hash_format`. A blocked report carries all of these too. The hash holds no file path, only
-    the ledger's values, ids and the zone's IANA name, and reveals no input on its own: it can only
-    confirm a guess at the complete input, or a guess at one part of it, given the rest (as the audit
-    trail shows).
+    tracking starts; the time-zone database's version (#316); and a disposal's form facts, which come from
+    the account settings above until they can be entered. The report's own parameter (its tax year or
+    date), the app version and the rule set are shown beside the hash, not in it; its format
+    (`_HASH_FORMAT`) is in it and shown beside it as `input_hash_format`. A blocked report carries all of
+    these too. The hash holds no file path, only the ledger's values, ids and the zone's IANA name, and
+    reveals no input on its own: it can only confirm a guess at the complete input, or a guess at one part
+    of it, given the rest (as the audit trail shows).
 
     A value it can't serialize one way raises `_Unhashable`, a `TypeError` (see `_canonical`).
     """
@@ -316,7 +317,7 @@ def _payload(run: Run) -> str:
         "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
         "txids": _canonical(sorted(run.txids.items())),
         "reorged": _canonical(sorted(run.reorged)),
-        "unchecked": _canonical(sorted([u.event, u.reason] for u in run.unchecked)),
+        "unchecked": _canonical(sorted([u.event, u.reason, u.other] for u in run.unchecked)),
         "wallets": None
         if run.wallets is None
         else [[account, _canonical(w)] for account, w in sorted(run.wallets.items())],
