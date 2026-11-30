@@ -162,7 +162,7 @@ from bisect import bisect_right
 from calendar import monthrange
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
 from typing import Any, Final, Literal
 
@@ -190,6 +190,7 @@ OPENING_DAY: Final = date(2025, 1, 1)  # the 2025 opening allocation's date (Rev
 # before): an allocation must be complete before it (Rev. Proc. 2024-28 §5.02(4)) wherever the user is,
 # and an extension isn't counted: both only warn more
 RETURN_DUE_2025: Final = datetime(2026, 4, 14, 10, tzinfo=UTC)
+OVERRIDE_RANGE: Final = timedelta(hours=2)  # a block time override's range either side (ADR 0046 §6)
 RESERVED: Final = ("@", "#")  # the separators in the lot ids the engine builds (lot@transfer, lot@tx#vout)
 SPLIT: Final = "#"  # in a per-output moved or split-off lot's id: lot@event#vout
 UNRECORDED: Final = "@@unrecorded"  # a created lot's suffix: no event or moved lot id can contain "@@"
@@ -265,12 +266,20 @@ class Transfer:
 @dataclass(frozen=True)
 class ChainPlace:
     """Where a chain event sits in the chain (ADR 0046 §1): its block's height, its transaction's
-    position in the block, and the block's time as the block records it (the raw time, timezone-aware
-    UTC), which the event's moment is never before."""
+    position in the block, the block's time as the block records it (the raw time, timezone-aware UTC),
+    and the user's override of that time, if any (§6: within two hours of it). The event's moment is
+    never before its `start`, the override or else the block time, whose date is the tax date; the
+    factual checks keep the block time (§2)."""
 
     height: int
     position: int
     block_time: datetime
+    override: datetime | None = None
+
+    @property
+    def start(self) -> datetime:
+        """Where the event's ordering moment starts: the override, or else the block time."""
+        return self.block_time if self.override is None else self.override
 
 
 @dataclass(frozen=True)
@@ -772,7 +781,7 @@ class _Engine:
                         recorded[account] = (event.at, event.id)
                 # any spend counts, a consolidation too: the conservative reading of "transfer". The
                 # earliest by its raw time (ADR 0046 §2), not the first in run order
-                raw = _raw(event)
+                raw = _deadline_time(event)
                 if (
                     not isinstance(event, Received)
                     and event.on >= OPENING_DAY
@@ -828,7 +837,7 @@ class _Engine:
         blocks it first."""
         if event.place is None:
             return
-        start = event.place.block_time
+        start = event.place.start
         for account in sorted(_touched(event)):
             seen = recorded.get(account)
             if seen is not None and seen[0] >= start:
@@ -2087,6 +2096,19 @@ def _raw(event: Disposal | Transfer | WalletTx | Received) -> datetime:
     return _recorded(event)
 
 
+def _deadline_time(event: Disposal | Transfer | WalletTx | Received) -> datetime:
+    """The time an event counts at for the opening allocation's deadline (ADR 0046 §2, §6): its raw
+    time, or a chain event's override if earlier."""
+    raw = _raw(event)
+    if (
+        isinstance(event, WalletTx | Received)
+        and event.place is not None
+        and event.place.override is not None
+    ):
+        return min(raw, event.place.override)
+    return raw
+
+
 def _touched(event: Disposal | Transfer | WalletTx | Received) -> set[str]:
     """The accounts an event moves sats of or into (ADR 0046 §1's "accounts it touches"). Read before
     an event's own checks, so a name that isn't one is refused here, never a crash."""
@@ -2139,6 +2161,10 @@ def _checked_place(
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise EngineError(f"event {event.id!r}: its block {what} is a whole number, never negative")
     _check_moment(place.block_time, f"event {event.id!r}: its block time")
+    if place.override is not None:
+        _check_moment(place.override, f"event {event.id!r}: its block time override")
+        if abs(place.override - place.block_time) > OVERRIDE_RANGE:
+            raise EngineError(f"event {event.id!r}: its block time override is more than two hours off")
     rank = -1
     if isinstance(event, Received):
         if isinstance(event.rank, bool) or not isinstance(event.rank, int) or event.rank < 0:
@@ -2147,8 +2173,8 @@ def _checked_place(
     key = (place.height, place.position, rank)
     if last is not None and key <= last:
         raise EngineError(f"event {event.id!r} is out of chain order")
-    if event.at < place.block_time:
-        raise EngineError(f"event {event.id!r}: its moment is before its block time")
+    if event.at < place.start:
+        raise EngineError(f"event {event.id!r}: its moment is before its block time (or its override)")
     return key, True
 
 

@@ -211,10 +211,11 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 7  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+_HASH_FORMAT: Final = 8  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
 # 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
 # and the reorged txids no event names; 6: the unnamed wallet transactions' blocks (`spends`); 7: the
-# wallets whose unconfirmed transactions the last mempool pass couldn't check
+# wallets whose unconfirmed transactions the last mempool pass couldn't check; 8: each chain place's block
+# time override (ADR 0046 §6), and the overrides that no longer hold (`override_stale`)
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,12 +321,12 @@ def input_hash(run: Run) -> str:
     - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
       inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
       the chain cache, and the coins received from outside (`Received`); each chain event's place
-      (height, position in block, block time), and each event's recorded time (`raw_at`) beside its
-      ordering moment (ADR 0046)
+      (height, position in block, block time, and the user's block time override), and each event's
+      recorded time (`raw_at`) beside its ordering moment (ADR 0046)
     - what the ledger's own chain checks block (`Run.unchecked`: a bad or ambiguous link, an
-      unconfirmed or untraceable transaction, a chain-order or date block with the other event it
-      names, and a received transaction it can't pass, `UncheckedCoin`), so a blocked run and an
-      unblocked one never share a hash
+      unconfirmed or untraceable transaction, an override that no longer holds, a chain-order or date
+      block with the other event it names, and a received transaction it can't pass, `UncheckedCoin`),
+      so a blocked run and an unblocked one never share a hash
 
     Not covered yet: price rows (no report reads a price yet); the change-log records of links and
     tracking starts; the time-zone database's version (#316); and a disposal's form facts, which come from

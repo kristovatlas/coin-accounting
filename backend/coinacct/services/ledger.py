@@ -113,7 +113,7 @@ from zoneinfo import ZoneInfo
 from coinacct.chain.mempool import MempoolView
 from coinacct.domain.chain import Outpoint, Tx, TxOut
 from coinacct.services.imports import ImportRefused, db_errors
-from coinacct.storage import accounts, chain_cache, events, settings, tracing
+from coinacct.storage import accounts, block_times, chain_cache, events, settings, tracing
 from coinacct.storage.db import Connection, DbBusy, DbError
 from coinacct.storage.events import ACQUISITIONS, DISPOSALS, Choice, Stored
 from coinacct.storage.tracing import Linked, TrackingStart
@@ -250,6 +250,7 @@ type Check = Literal[
     "other_method",
     "chain_order",
     "chain_date",
+    "override_stale",
 ]
 
 
@@ -275,7 +276,11 @@ class Unchecked:
     stored event `other`, of an account its transaction touches, or `other` is an arrival linked to a
     coin it spends recorded at or after that moment (`_arrives_late`), or the moment would fall on
     another date than its block time (pushed there by the chain event `other`, or by the received
-    transaction `other_txid`, which is no stored event), so its account isn't traced in this run."""
+    transaction `other_txid`, which is no stored event), so its account isn't traced in this run.
+    `override_stale`: the user's override of its transaction's block time (ADR 0046 §6) was set against
+    another block than the one the transaction is cached in now (a reorg moved it), or is no longer
+    within two hours of its block's time, so it can't be applied, nor silently dropped: the user sets it
+    again or withdraws it."""
 
     event: int
     reason: Check
@@ -294,6 +299,7 @@ CoinCheck = Literal[
     "identical_outputs",
     "chain_order",
     "chain_date",
+    "override_stale",
 ]
 
 
@@ -310,9 +316,9 @@ class UncheckedCoin:
     confirmations than the user's threshold (ADR 0041 §5, T-207). `other_method`: the wallet's standing
     method isn't one tracing supports (ADR 0041 §3). `identical_outputs`: two of its outputs
     share value and script, so the canonical order can't tell which draws which lots (§2.3).
-    `chain_order` and `chain_date`: as `Unchecked`'s, for its ordering moment, naming the stored event
-    `other`. With `spends`, it is instead a transaction spending the wallet's coins that no stored
-    event records (`_unnamed`), with the same reasons."""
+    `chain_order`, `chain_date` and `override_stale`: as `Unchecked`'s, for its ordering moment, naming
+    the stored event `other`. With `spends`, it is instead a transaction spending the wallet's coins
+    that no stored event records (`_unnamed`), with the same reasons."""
 
     account: int
     txid: str
@@ -414,6 +420,8 @@ class Chain:
     receipts: Sequence[Receipt] = ()  # every output the chain sync saw paying a self-custody script
     spendings: Sequence[Spending] = ()  # every coin of a self-custody script the chain sync saw spent
     mempool: MempoolView | None = None  # the last mempool pass a sync finished; None: none known yet
+    # the user's block time overrides that hold, by txid (ADR 0046 §6)
+    overrides: Mapping[str, block_times.BlockTime] = field(default_factory=dict)
     # the user's time zone, for a chain event's tax date and the date check (ADR 0046 §1): required, so
     # the check never runs in another zone than `engine_events`' tax dates
     zone: tzinfo = field(kw_only=True)
@@ -476,7 +484,7 @@ def traced_wallets(
         Received(
             f"{RECEIVED}{r.tx.txid}:{vout}",
             str(r.account),
-            place.block_time.astimezone(chain.zone).date(),
+            place.start.astimezone(chain.zone).date(),
             moment,
             f"{r.tx.txid}:{vout}",
             sats,
@@ -522,7 +530,7 @@ def _unnamed_tx(key: str, u: _Unnamed, place: ChainPlace, moment: datetime, chai
                 kind="self_custody" if mine else None,
             )
         )
-    on = place.block_time.astimezone(chain.zone).date()
+    on = place.start.astimezone(chain.zone).date()
     return WalletTx(key, str(u.account), on, moment, u.tx.txid, inputs, tuple(outputs), None, (), place)
 
 
@@ -892,7 +900,7 @@ def _ordered(
         # the last moment, and the chain event whose own block time set it (a `chain_date` block names it)
         last: tuple[datetime, int | str] | None = None
         for k in sorted(places, key=lambda k: (places[k].height, places[k].position, str(k))):
-            start = places[k].block_time
+            start = places[k].start  # the override, or else the block time (ADR 0046 §6)
             at, setter = (start, k) if last is None or last[0] <= start else last
             found = _unordered(k, (start, at), None if last is None else last[1], (live, taken), index, chain)
             if found is not None:  # the first only: the ones after it took their moments from it
@@ -958,6 +966,7 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
     live, taken = chained
     start, at = window
     date_moved = at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date()
+    stale = _stale_override(taken[k].tx if isinstance(k, str) else live[k], chain)
     if isinstance(k, str):
         r = taken[k]
         if isinstance(r, _Receipt):
@@ -969,6 +978,8 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
                 if o.script_hex in chain.owners
             }
         spends = isinstance(r, _Unnamed)
+        if stale:
+            return UncheckedCoin(r.account, r.tx.txid, "override_stale", spends=spends), r.account
         if date_moved:
             found = UncheckedCoin(r.account, r.tx.txid, "chain_date", *_named(previous), spends=spends)
             return found, r.account
@@ -981,6 +992,8 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
             else (UncheckedCoin(r.account, r.tx.txid, "chain_order", crossed, spends=spends), r.account)
         )
     account = index.by_id[k].account
+    if stale:
+        return Unchecked(k, "override_stale"), account
     if date_moved:
         return Unchecked(k, "chain_date", *_named(previous)), account
     crossed = _crossed(window, _touched(index.by_id[k], live[k], chain.owners), index.by_account, live)
@@ -990,11 +1003,23 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
 
 
 def _place(tx: Tx, chain: Chain) -> ChainPlace:
-    """A cached spend's place in the chain: its block's height, its position there, its block time."""
+    """A cached spend's place in the chain: its block's height, its position there, its block time, and
+    the user's override of that time where it holds for this copy (ADR 0046 §6)."""
     height, position = chain.places[tx.txid]
     if tx.block_time is None:  # a confirmed copy always has one: the row is damaged
         raise ImportRefused(_CACHE_DAMAGED.format("holds a transaction with no block time"))
-    return ChainPlace(height, position, datetime.fromtimestamp(tx.block_time, UTC))
+    block_time = datetime.fromtimestamp(tx.block_time, UTC)
+    o = chain.overrides.get(tx.txid)
+    holds = o is not None and o.blockhash == tx.blockhash and block_times.in_range(o.at, block_time)
+    return ChainPlace(height, position, block_time, o.at if o is not None and holds else None)
+
+
+def _stale_override(tx: Tx, chain: Chain) -> bool:
+    """Whether the user's override of `tx`'s block time no longer holds for its cached copy: set against
+    another block (a reorg moved it), or out of range of the block's time (ADR 0046 §6). It then blocks
+    rather than silently go."""
+    o = chain.overrides.get(tx.txid)
+    return o is not None and _place(tx, chain).override is None
 
 
 def _crossed(
@@ -1223,10 +1248,13 @@ def engine_events(
             continue
         e = s.event
         place = places.get(s.id)
-        # a traced spend's tax date is its block time's, and its moment the ordering moment (ADR 0046 §1)
+        # a traced spend's tax date is its block time's (or its override's, ADR 0046 §6), and its moment
+        # the ordering moment (§1)
         moment = e.at if place is None else moments[s.id]
-        on = (e.at if place is None else place.block_time).astimezone(zone).date()
-        raw_at = None if place is None else place.block_time
+        on = (e.at if place is None else place.start).astimezone(zone).date()
+        # the recorded time a choice is judged against: the block time, or an earlier override, so an
+        # override never makes a late choice look on time (ADR 0046 §2, §6) nor follows the moment
+        raw_at = None if place is None else min(place.block_time, place.start)
         ident, account = str(s.id), str(e.account)
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
@@ -1475,6 +1503,7 @@ def _read_wallets(  # noqa: PLR0913, PLR0917 - the snapshot, what it holds, the 
     )
     try:
         starts = tracing.tracking_starts(reader)
+        overrides = {o.txid: o for o in block_times.holding(reader)}
         links = tracing.all_links(reader, stored)
         owners = {
             a.script_hex: a.tax_account_id for a in accounts.addresses(reader) if a.tax_account_id is not None
@@ -1527,6 +1556,7 @@ def _read_wallets(  # noqa: PLR0913, PLR0917 - the snapshot, what it holds, the 
             receipts,
             spendings,
             mempool,
+            overrides,
             zone=zone,
         ),
     )

@@ -1,5 +1,5 @@
-"""Coin tracing's records, for the API: wallet tracking starts and lot links (ADR 0041 §1, §4, §5;
-THREAT_MODEL T-403, T-408).
+"""Coin tracing's records, for the API: wallet tracking starts, lot links (ADR 0041 §1, §4, §5) and
+the user's block time overrides (ADR 0046 §6, `storage.block_times`; THREAT_MODEL T-403, T-408).
 
 Every change goes through `storage.tracing`, which writes it with its change-log row in one transaction,
 at the app's clock (`change_log.now()`), read once the writer's lock is held, so two writes' times are
@@ -23,12 +23,13 @@ from datetime import datetime
 
 from coinacct.services.graph import NotFound
 from coinacct.services.imports import ImportRefused, db_errors
-from coinacct.storage import change_log, tracing
+from coinacct.storage import block_times, change_log, tracing
+from coinacct.storage.block_times import BlockTime
 from coinacct.storage.db import Connection
 from coinacct.storage.events import EventError, EventNotFound, read_event
 from coinacct.storage.tracing import MAX_VOUT, Link, Linked, TracingError, TrackingStart
 
-__all__ = ["MAX_VOUT", "Linked", "Tracing", "TrackingStart"]  # what the API builds and reads
+__all__ = ["MAX_VOUT", "BlockTime", "Linked", "Tracing", "TrackingStart"]  # what the API builds and reads
 
 
 class Tracing:
@@ -71,6 +72,24 @@ class Tracing:
     def remove_link(self, event_id: int, txid: str, vout: int) -> None:
         with _refused(), tracing.writing(self._writer):
             tracing.remove_link(self._writer, event_id, txid, vout, at=self._now())
+
+    def block_times(self) -> list[BlockTime]:
+        """Every block time override that holds, by id."""
+        with _refused(), self._snapshot() as reader:
+            return block_times.holding(reader)
+
+    def set_block_time(self, txid: str, at: datetime) -> int:
+        """Give cached transaction `txid` the time `at` in place of its block's (ADR 0046 §6): the new
+        override's id. Refused unless it is cached, confirmed, and `at` within two hours of its block's
+        time; one that holds is withdrawn in the same transaction."""
+        if at.microsecond:
+            raise ImportRefused("a block time override is in whole seconds")
+        with _refused(), tracing.writing(self._writer):
+            return block_times.set_block_time(self._writer, txid, at, made_at=self._now())
+
+    def withdraw_block_time(self, override_id: int) -> None:
+        with _refused(), tracing.writing(self._writer):
+            block_times.withdraw_block_time(self._writer, override_id, at=self._now())
 
     @contextmanager
     def _snapshot(self) -> Iterator[Connection]:
