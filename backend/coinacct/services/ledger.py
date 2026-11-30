@@ -21,7 +21,10 @@ run (THREAT_MODEL T-501, T-507, T-508).
   transfer's choice that leaves too few other sats for its fee: its lots are still held, and the
   standing method for the whole transfer would move other lots (ADR 0043). A choice naming a lot the
   run does make stands. The run lists both apart: automatic mode's unused choices, and the stale
-  ones, which a report shows with a warning, since the user's identification wasn't used.
+  ones, which a report shows with a warning, since the user's identification wasn't used. The run
+  keeps every stored choice (`Run.chosen`), so the audit trail can show a stale one's dropped picks.
+- **Txids.** The engine's events carry none; the run keeps each stored event's txid by its id
+  (`Run.txids`), for the audit trail (T-503).
 - **Methods.** An account's standing order of FIFO is passed on; a standing order of specific
   identification, or none, leaves FIFO, the engine's only standing method and the statutory fallback.
 - **Reorgs.** The run lists the stored events whose txid a reorg removed and the review queue still
@@ -79,7 +82,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
@@ -574,6 +577,8 @@ class Run:
     tax_accounts: tuple[accounts.TaxAccount, ...] = ()  # from the same snapshot: kinds and methods
     reorged: tuple[int, ...] = ()  # events whose txid a reorg removed, still in the review queue
     wallets: Mapping[str, Wallet] | None = None  # the coin-traced wallets the run passed the engine
+    chosen: Chosen = field(default_factory=dict)  # every stored choice, a stale one's too: the trail's
+    txids: Mapping[int, str] = field(default_factory=dict)  # each stored event's txid, where it has one
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -654,6 +659,7 @@ class Ledger:
                 stale.add(event_id)
                 continue
             reorged = tuple(sorted(s.id for s in stored if s.event.txid in queued))
+            txids = {s.id: s.event.txid for s in stored if s.event.txid is not None}
             return Run(
                 inputs,
                 result,
@@ -664,6 +670,8 @@ class Ledger:
                 tuple(tax_accounts),
                 reorged,
                 traced.wallets,
+                chosen,
+                txids,
             )
 
 

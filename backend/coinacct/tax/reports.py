@@ -2,8 +2,8 @@
 ADR 0043; T-510). They return values; the CSV writing and the input hash are the caller's. The free text
 in them (`Row.override_reason`, `Row.disposal` and `Row.lot`, `Row.review`, `BrokerFee.description`,
 `IncomeRow.event` and `IncomeRow.source`, `Holding.lot` and `Holding.account`, every `replay_stopped`,
-the ids in every `late`, every `Movement`'s event and records (an opening allocation's stated method
-among them), and whatever the caller passes as `blocking`) is the user's or an import's: the
+the ids in every `late`, every `Movement`'s event, records and dropped picks (an opening allocation's
+stated method among them), and whatever the caller passes as `blocking`) is the user's or an import's: the
 CSV writer must escape it against formula injection (T-702). The caller also adds what every report
 embeds besides the rule set and the stated positions (PLAN §8, T-507): the app version, the settings,
 the unsupported situations it doesn't model, and the input hash. A blocking condition of any year blocks
@@ -40,11 +40,14 @@ lot; a sale's or spend's allocations with the fee sats each carries and the lots
 0043); a gift's records; a transfer's moved parts, with their fee carries, and a lot it created for
 unrecorded sats (ADR 0009); a received coin's pool draws (ADR 0041 §4); and the lots an opening
 allocation replaced (ADR 0008 §6). A disposal or transfer says how its lots were chosen (FIFO, the
-user's identification, or a wallet transaction's coins), whether the choice was late (ADR 0008 §4,
-with the standing method's figures, ADR 0040), and whether the caller dropped it as stale and FIFO was
-taken (ADR 0044). The trail also carries every late warning, a stopped replay, a late or differing
-opening allocation (T-508), the pool lots left over (ADR 0041 §4), and what `Result` doesn't record
-yet (`NOT_RECORDED`). It is blocked as Form 8949 is, so the blocking items are the `Blocked` reply's.
+user's identification, or a wallet transaction's coins), whether FIFO was the account's standing
+order or the fallback, whether the choice was late (ADR 0008 §4, with the standing method's figures,
+ADR 0040), whether the caller dropped it as stale and FIFO was taken (ADR 0044), with the dropped
+choice's picks and time, and whether automatic mode set the stored choice aside (ADR 0021 §1). Each
+event carries the txid the caller gives for it (a wallet transaction its own). The trail also
+carries every late warning, a stopped replay, a late or differing opening allocation (T-508), the
+pool lots left over (ADR 0041 §4), and what `Result` doesn't record yet (`NOT_RECORDED`). It is
+blocked as Form 8949 is, so the blocking items are the `Blocked` reply's.
 
 **Blocked:** a report isn't built while anything blocks (ADR 0009, ADR 0041 §3, ADR 0043; PLAN §7):
 the engine's blocking conditions (unknown basis, missing lots), and those only the caller knows of,
@@ -63,9 +66,9 @@ listed for review (ADR 0043). Rule sets cover 2013 to 2026; other years raise.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Final, Literal
 
@@ -86,6 +89,7 @@ from coinacct.tax.engine import (
     Moved,
     OpeningAllocation,
     OpeningDiffers,
+    Pick,
     PoolLot,
     Received,
     Result,
@@ -597,7 +601,6 @@ NOT_RECORDED: Final[tuple[str, ...]] = (
     "a wallet gift's fee basis, which isn't recovered (ADR 0043, #293)",
     "the basis a fee carry moved, apart from the row's or part's own basis, and, from a gift's lot, which"
     " of its two bases moved (ADR 0043)",
-    "a transfer's txid: the engine's transfers carry none (PLAN §8)",
     "the ids of the lots an opening allocation makes (ADR 0008 §6)",
     "a link edit made after its coin was spent, and a tracking start set after a coin it reclassifies"
     " arrived (ADR 0041 §5)",
@@ -612,9 +615,13 @@ class Movement:
     received coin's draws from its wallet's pool (ADR 0041 §4); the lots an opening allocation replaced
     (ADR 0008 §6). An acquisition's lot is the event itself. A disposal or transfer says how its lots
     were chosen (`method`): the standing method (FIFO, the engine's only one), the user's specific
-    identification, or the coins a wallet transaction spends (ADR 0041); whether that choice was late
-    (`late`, with the standing method's figures: ADR 0008 §4, ADR 0040); and whether the user's choice
-    went stale and FIFO was taken instead (`stale`, ADR 0044)."""
+    identification, or the coins a wallet transaction spends (ADR 0041); whether FIFO was the account's
+    standing order rather than the FIFO fallback (`standing_order`); whether that choice was late
+    (`late`, with the standing method's figures: ADR 0008 §4, ADR 0040); whether the user's choice
+    went stale and FIFO was taken instead (`stale`, ADR 0044), with the choice dropped (`dropped_picks`
+    and `dropped_at`, when the caller gives it); and whether automatic mode set the stored choice aside
+    (`ignored_by_automatic`, ADR 0021 §1). `txid` is the event's transaction, when the caller gives one,
+    or a wallet transaction's own."""
 
     event: Event
     kind: str  # the event's kind, or "wallet_tx", "received" or "opening_allocation"
@@ -627,6 +634,11 @@ class Movement:
     method: Method | None = None
     late: LateIdentification | None = None
     stale: bool = False
+    standing_order: bool = False  # FIFO was the account's standing order, not the fallback
+    dropped_picks: tuple[Pick, ...] | None = None  # a stale event's choice, which wasn't used
+    dropped_at: datetime | None = None  # and when it was made
+    ignored_by_automatic: bool = False  # automatic mode didn't use the stored choice (ADR 0021 §1)
+    txid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -643,34 +655,45 @@ class AuditTrail:
     positions: tuple[str, ...] = POSITIONS
 
 
-def audit_trail(
+type Dropped = tuple[tuple[Pick, ...], datetime]  # a stored choice's picks, and when it was made
+
+
+def audit_trail(  # noqa: PLR0913 - the events, the run, the year and what only the caller knows
     events: Sequence[Event],
     result: Result,
     tax_year: int,
     *,
     blocking: Sequence[object],
     stale: Sequence[str] = (),
+    dropped: Mapping[str, Dropped] | None = None,
+    automatic: Sequence[str] = (),
+    standing: Mapping[str, str] | None = None,
+    txids: Mapping[str, str] | None = None,
 ) -> AuditTrail | Blocked:
     """The tax year's events in the engine's order, each with the lot movements the engine recorded for
     it (`Movement`), and the run's warnings: every late choice, a stopped replay (ADR 0040), a late or
     differing opening allocation, and leftover pool lots (ADR 0041 §4); or why it can't be built (the
     engine's blocking conditions of any year and the caller's, as for `form_8949`). `result` is the
     engine's run of every event (`events`, checked). `stale` names the disposals and transfers whose
-    stored choice the caller dropped as stale, so the engine took FIFO for them (ADR 0044)."""
+    stored choice the caller dropped as stale, so the engine took FIFO for them (ADR 0044), and
+    `dropped` each one's dropped choice; `automatic` those whose stored choice automatic mode didn't use
+    (ADR 0021 §1). `standing` is the standing method of each account the run was given one for (the
+    engine's `methods`), and `txids` the transaction of each event that has one. While anything blocks,
+    only their shapes are checked: their ids are checked against the run on the way to a trail."""
     rules_for(tax_year)
     _check_blocking(blocking)
     _check_run(result, events)
-    choosing = {e.id: e for e in result.events if isinstance(e, Disposal | Transfer)}
-    if not isinstance(stale, tuple | list) or not all(isinstance(s, str) for s in stale):
-        raise EngineError("stale is a list or tuple of event ids")
-    for s in stale:
-        if s not in choosing or choosing[s].picks is not None:
-            raise EngineError(f"event {s!r}: a stale choice is a disposal's or transfer's, taking FIFO")
+    dropped = {} if dropped is None else dropped
+    standing = {} if standing is None else standing
+    txids = {} if txids is None else txids
+    _check_shapes(stale, dropped, automatic, standing, txids)
     if result.blocking or blocking:
         return Blocked((*result.blocking, *blocking))
+    _check_choices(result, stale, dropped, automatic, txids)
+    index = _Index.of(result)
     late = {w.disposal: w for w in result.late}
-    dropped = set(stale)
-    movements = tuple(_movement(e, result, late, dropped) for e in result.events if e.on.year == tax_year)
+    caller = _Caller(set(stale), dropped, set(automatic), standing, txids)
+    movements = tuple(_movement(e, index, late, caller) for e in result.events if e.on.year == tax_year)
     return AuditTrail(
         tax_year,
         movements,
@@ -682,37 +705,159 @@ def audit_trail(
     )
 
 
-def _movement(e: Event, result: Result, late: Mapping[str, LateIdentification], stale: set[str]) -> Movement:
+def _check_shapes(stale: object, dropped: object, automatic: object, standing: object, txids: object) -> None:
+    for ids, what in ((stale, "stale"), (automatic, "automatic")):
+        if not isinstance(ids, tuple | list) or not all(isinstance(s, str) for s in ids):
+            raise EngineError(f"{what} is a list or tuple of event ids")
+    if not isinstance(dropped, Mapping) or not all(
+        isinstance(k, str) and _is_dropped(v) for k, v in dropped.items()
+    ):
+        raise EngineError("dropped maps stale events to their picks and when they were made")
+    if not isinstance(standing, Mapping) or not all(
+        isinstance(k, str) and v == "fifo" for k, v in standing.items()
+    ):
+        raise EngineError("standing maps accounts to their standing method, FIFO")
+    if not isinstance(txids, Mapping) or not all(
+        isinstance(k, str) and _is_txid(v) for k, v in txids.items()
+    ):
+        raise EngineError("txids maps events to their txids, 64 lowercase hex digits")
+
+
+def _is_dropped(value: object) -> bool:
+    if not isinstance(value, tuple) or len(value) != 2:
+        return False
+    picks, at = value
+    return (
+        isinstance(picks, tuple)
+        and len(picks) > 0
+        and all(isinstance(p, Pick) for p in picks)
+        and isinstance(at, datetime)
+        and at.tzinfo is not None
+    )
+
+
+def _is_txid(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+
+def _check_choices(
+    result: Result,
+    stale: Sequence[str],
+    dropped: Mapping[str, Dropped],
+    automatic: Sequence[str],
+    txids: Mapping[str, str],
+) -> None:
+    """The caller's ids against the run: a dropped or unused choice is a disposal's or transfer's that
+    took FIFO, a dropped choice a stale event's, and a txid an event's."""
+    choosing = {e.id: e for e in result.events if isinstance(e, Disposal | Transfer)}
+    for s in stale:
+        if s not in choosing or choosing[s].picks is not None:
+            raise EngineError(f"event {s!r}: a stale choice is a disposal's or transfer's, taking FIFO")
+    for d in dropped:
+        if d not in stale:
+            raise EngineError(f"event {d!r}: a dropped choice is a stale event's")
+    for a in automatic:
+        if a not in choosing or choosing[a].picks is not None or a in stale:
+            raise EngineError(
+                f"event {a!r}: a choice automatic mode didn't use is a disposal's or transfer's,"
+                " taking FIFO, and not a stale one"
+            )
+    ids = {e.id for e in result.events}
+    for t in txids:
+        if t not in ids:
+            raise EngineError(f"event {t!r}: a txid is an event's of the run")
+
+
+@dataclass(frozen=True)
+class _Caller:
+    """What only the caller knows about the run's choices and transactions (see `audit_trail`)."""
+
+    stale: set[str]
+    dropped: Mapping[str, Dropped]
+    automatic: set[str]
+    standing: Mapping[str, str]
+    txids: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class _Index:
+    """The run's records by the event they belong to, each list in the run's order, so the trail is
+    built in one pass over them (#387). Each record is kept with its position in the run, so records
+    of several events (a wallet transaction's leaving events) merge back into the run's order."""
+
+    allocations: dict[str, list[tuple[int, Allocation]]]
+    gifts: dict[str, list[tuple[int, GiftGiven]]]
+    moves: dict[str, list[tuple[int, Moved]]]
+    created: dict[str, list[tuple[int, Lot]]]  # by the lot's own id
+    draws: dict[str, list[tuple[int, Drawn]]]
+    replaced: dict[str, list[tuple[int, Lot]]]  # by account
+
+    @staticmethod
+    def of(result: Result) -> _Index:
+        return _Index(
+            _by(result.allocations, lambda a: a.disposal),
+            _by(result.gifts, lambda g: g.disposal),
+            _by(result.moves, lambda m: m.transfer),
+            _by(result.created, lambda lot: lot.id),
+            _by(result.draws, lambda d: d.received),
+            _by(result.replaced, lambda lot: lot.account),
+        )
+
+
+def _by[T](records: Iterable[T], key: Callable[[T], str]) -> dict[str, list[tuple[int, T]]]:
+    out: dict[str, list[tuple[int, T]]] = {}
+    for position, record in enumerate(records):
+        out.setdefault(key(record), []).append((position, record))
+    return out
+
+
+def _of[T](index: Mapping[str, list[tuple[int, T]]], ids: Iterable[str]) -> tuple[T, ...]:
+    """The records of `ids`, in the run's order."""
+    found = [entry for i in ids for entry in index.get(i, ())]
+    found.sort(key=lambda entry: entry[0])
+    return tuple(record for _, record in found)
+
+
+def _movement(e: Event, index: _Index, late: Mapping[str, LateIdentification], caller: _Caller) -> Movement:
     if isinstance(e, Acquisition):
-        return Movement(e, e.kind)
+        return Movement(e, e.kind, txid=caller.txids.get(e.id))
     if isinstance(e, OpeningAllocation):
-        return Movement(e, "opening_allocation", replaced=_of(result.replaced, e.account))
+        # an account has one opening allocation at most (the engine refuses a second)
+        return Movement(e, "opening_allocation", replaced=_of(index.replaced, (e.account,)))
     if isinstance(e, Received):
-        return Movement(e, "received", draws=tuple(d for d in result.draws if d.received == e.id))
+        return Movement(e, "received", draws=_of(index.draws, (e.id,)), txid=caller.txids.get(e.id))
     if isinstance(e, WalletTx):
-        leaving = {x.id for x in (e.leaving, *e.also) if x is not None}
-        return Movement(e, "wallet_tx", *_parts(result, leaving), method="coins")
-    allocations, gifts, moves = _parts(result, {e.id})
-    created = tuple(lot for lot in result.created if lot.id == f"{e.id}{UNRECORDED}")
-    method: Method = "fifo" if e.picks is None else "specific_identification"
+        # a transaction with further leaving events (`also`) blocks (ADR 0041 §3), and the engine figures
+        # each of them by FIFO provisionally (#293): their records are listed here all the same
+        leaving = [x.id for x in (e.leaving, *e.also) if x is not None]
+        return Movement(e, "wallet_tx", *_parts(index, leaving), method="coins", txid=e.txid)
+    allocations, gifts, moves = _parts(index, [e.id])
+    created = _of(index.created, (f"{e.id}{UNRECORDED}",))
+    fifo = e.picks is None
+    method: Method = "fifo" if fifo else "specific_identification"
+    choice = caller.dropped.get(e.id)
     return Movement(
-        e, e.kind, allocations, gifts, moves, created, method=method, late=late.get(e.id), stale=e.id in stale
+        e,
+        e.kind,
+        allocations,
+        gifts,
+        moves,
+        created,
+        method=method,
+        late=late.get(e.id),
+        stale=e.id in caller.stale,
+        standing_order=fifo and caller.standing.get(e.account) == "fifo",
+        dropped_picks=None if choice is None else choice[0],
+        dropped_at=None if choice is None else choice[1],
+        ignored_by_automatic=e.id in caller.automatic,
+        txid=caller.txids.get(e.id),
     )
 
 
 def _parts(
-    result: Result, ids: set[str]
+    index: _Index, ids: Sequence[str]
 ) -> tuple[tuple[Allocation, ...], tuple[GiftGiven, ...], tuple[Moved, ...]]:
-    return (
-        tuple(a for a in result.allocations if a.disposal in ids),
-        tuple(g for g in result.gifts if g.disposal in ids),
-        tuple(m for m in result.moves if m.transfer in ids),
-    )
-
-
-def _of(lots: tuple[Lot, ...], account: str) -> tuple[Lot, ...]:
-    """An account's lots: an account has one opening allocation at most (the engine refuses a second)."""
-    return tuple(lot for lot in lots if lot.account == account)
+    return (_of(index.allocations, ids), _of(index.gifts, ids), _of(index.moves, ids))
 
 
 def _check_run(result: Result, events: Sequence[Event]) -> None:

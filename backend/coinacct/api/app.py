@@ -45,7 +45,9 @@ Routes:
   short- and long-term totals), `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
   date, without a price) and `/api/reports/audit-trail?year=YYYY` (the year's events in the engine's
   order, each with its lot movements: allocations and fee carries, gifts, moved parts, a created lot,
-  how its lots were chosen, whether late or stale; and what the engine doesn't record yet). Each
+  how its lots were chosen (FIFO by the account's standing order or by default), whether late, stale
+  (with the dropped choice) or set aside by automatic mode, and its txid; and what the engine doesn't
+  record yet). Each
   carries the rule set, the stated positions, every late warning, a stopped late-choice replay, and
   each stale choice's warning with the method used instead (#323). A
   blocked report is a 200 with `blocked` (as the ledger's `blocking`, plus `reorged` events) and the
@@ -1107,7 +1109,17 @@ def _movement(m: Any) -> dict[str, Any]:
         "method": m.method,
         "late": None if m.late is None else _late(m.late),
         "stale": m.stale,  # the user's choice went stale and FIFO was taken (ADR 0044)
+        # and the choice that was dropped: its lots and sats, and when it was made
+        "dropped_picks": None if m.dropped_picks is None else [_pick(p) for p in m.dropped_picks],
+        "dropped_at": None if m.dropped_at is None else m.dropped_at.isoformat(),
+        "ignored_by_automatic": m.ignored_by_automatic,  # automatic mode didn't use it (ADR 0021 §1)
+        "standing_order": m.standing_order,  # FIFO was the account's standing order, not the fallback
+        "txid": m.txid,
     }
+
+
+def _pick(p: Any) -> dict[str, Any]:
+    return {"lot": p.lot, "sats": p.sats}
 
 
 def _event(e: Any) -> dict[str, Any]:
@@ -1127,12 +1139,19 @@ def _event(e: Any) -> dict[str, Any]:
     }
     if isinstance(e, report_service.Acquisition):
         donor = None if e.donor_acquired is None else e.donor_acquired.isoformat()
-        return out | {"basis": _maybe_usd(e.basis), "fmv": _maybe_usd(e.fmv), "donor_acquired": donor}
+        return out | {
+            "basis": _maybe_usd(e.basis),
+            "fmv": _maybe_usd(e.fmv),
+            "donor_acquired": donor,
+            "donor_always_long": e.donor_always_long,  # an inherited donor lot: always long-term (#241)
+        }
     if not isinstance(e, report_service.Disposal | report_service.Transfer):
+        # fail closed on anything else: an opening allocation's stated method is user text the API
+        # doesn't promise to show (T-403), and an export must escape it (T-702)
         raise TypeError("an event the ledger doesn't pass")  # pragma: no cover
     out |= {
         "at": e.at.isoformat(),
-        "picks": None if e.picks is None else [{"lot": p.lot, "sats": p.sats} for p in e.picks],
+        "picks": None if e.picks is None else [_pick(p) for p in e.picks],
         "identified_at": None if e.identified_at is None else e.identified_at.isoformat(),
     }
     if isinstance(e, report_service.Disposal):
