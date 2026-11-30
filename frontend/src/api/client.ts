@@ -422,13 +422,23 @@ export type Plan = {
   entities: { id: number; name: string }[];
   groups: DoxxGroup[];
   suggestions: (Point & { entity: number; from_txid: string })[];
-  unresolved: (Point & { entity: number; why: string })[];
+  unresolved: (Point & { entity: number; why: string; kind: "received" | "override" })[];
   uncached: string[];
   partial: string[];
   incomplete: string[]; // script hex
   unmatched_events: number[];
   withdrawals_without_txid: number[];
   not_yet: { field: string; issue: number }[];
+  overrides: DoxxOverride[]; // the user's, holding (ADR 0010: manual overrides persist)
+  suppressed: (Point & DoxxLink)[]; // links the user's removals kept off, there and downstream (T-511)
 };
+export type DoxxOverride = Point & { id: number; entity: number; present: boolean; made_at: string };
 
 export const getSellPlan = (session: string) => call<Plan>(session, "GET", "/api/sell-planner");
+
+/** The user's answer whether an identity-knowing owner can link a coin; it replaces a holding answer. */
+export const setDoxxOverride = (session: string, coin: Point, entity_id: number, present: boolean) =>
+  call<{ id: number }>(session, "POST", "/api/tags/doxx-override", { ...coin, entity_id, present });
+
+export const withdrawDoxxOverride = (session: string, id: number) =>
+  call<{ id: number }>(session, "POST", "/api/tags/doxx-override/withdraw", { id });

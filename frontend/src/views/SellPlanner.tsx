@@ -3,11 +3,17 @@
 // Known links only: a coin with no known link is labelled so, never "private" or "clean", under a
 // persistent note (T-505). Whatever the plan can't see is said prominently, so a missing link is never
 // silent (T-511). Basis and holding period aren't in the plan yet (#293): named, never made up.
+// The user's overrides (ADR 0010: manual overrides persist): a link can be removed from a coin ("they
+// can't link this"), which also takes it off the coins it would have passed on to, or added ("they can
+// link this"), certain, which then propagates; each is listed with an undo, and the links a removal
+// kept off are listed too, so none is lost without a word (T-511).
 // React renders every value as text (T-104); the plan is fetched from the same origin only.
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   btc,
+  type Entity,
+  getAccounts,
   type DoxxGroup,
   type DoxxLink,
   type DoxxReason,
@@ -15,7 +21,12 @@ import {
   type Plan,
   type PlannedCoin,
   type Point,
+  setDoxxOverride,
+  withdrawDoxxOverride,
 } from "../api/client";
+
+/** What a coin's row may change: the user's override for one owner, then the plan is reloaded. */
+type Edit = (coin: Point, entity: number, present: boolean) => void;
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : "Something went wrong.";
@@ -58,7 +69,15 @@ function Listed({ id, items, children }: { id: string; items: (string | number)[
   );
 }
 
-function Link({ link, name }: { link: DoxxLink; name: (id: number) => string }) {
+function Link({
+  link,
+  name,
+  onRemove,
+}: {
+  link: DoxxLink;
+  name: (id: number) => string;
+  onRemove: (() => void) | null;
+}) {
   const certain = link.confidence === "certain";
   return (
     <li className={certain ? "planner-link planner-certain" : "planner-link planner-inferred"}>
@@ -78,6 +97,14 @@ function Link({ link, name }: { link: DoxxLink; name: (id: number) => string }) 
         <>
           {" "}
           — from coin <span className="txid">{point(link.source)}</span>
+        </>
+      )}
+      {onRemove !== null && (
+        <>
+          {" "}
+          <button type="button" className="planner-remove-link" onClick={onRemove}>
+            They can't link this
+          </button>
         </>
       )}
     </li>
@@ -115,7 +142,20 @@ function heading(g: DoxxGroup, plan: Plan, name: (id: number) => string): string
   return parts.join("; ");
 }
 
-function Coin({ coin, name }: { coin: PlannedCoin; name: (id: number) => string }) {
+function Coin({
+  coin,
+  name,
+  identities,
+  edit,
+}: {
+  coin: PlannedCoin;
+  name: (id: number) => string;
+  identities: Entity[];
+  edit: Edit | null;
+}) {
+  const linked = new Set(coin.links.map((l) => l.entity));
+  const addable = identities.filter((e) => !linked.has(e.id));
+  const [adding, setAdding] = useState("");
   return (
     <tr>
       <td className="txid planner-outpoint">{point(coin)}</td>
@@ -133,9 +173,37 @@ function Coin({ coin, name }: { coin: PlannedCoin; name: (id: number) => string 
         ) : (
           <ul className="planner-links">
             {coin.links.map((l) => (
-              <Link key={`${l.entity}:${l.reason}:${l.txid}:${l.source ? point(l.source) : ""}`} link={l} name={name} />
+              <Link
+                key={`${l.entity}:${l.reason}:${l.txid}:${l.source ? point(l.source) : ""}`}
+                link={l}
+                name={name}
+                // a manual link is the user's own: undone from the overrides list, not removed here
+                onRemove={edit === null || l.reason === "manual" ? null : () => edit(coin, l.entity, false)}
+              />
             ))}
           </ul>
+        )}
+        {edit !== null && addable.length > 0 && (
+          <p className="planner-add-link">
+            <select aria-label="Who can link this coin" value={adding} onChange={(e) => setAdding(e.target.value)}>
+              <option value="">Someone else can link this…</option>
+              {addable.map((e) => (
+                <option key={e.id} value={String(e.id)}>
+                  {e.name}
+                </option>
+              ))}
+            </select>{" "}
+            <button
+              type="button"
+              disabled={adding === ""}
+              onClick={() => {
+                edit(coin, Number(adding), true);
+                setAdding("");
+              }}
+            >
+              Add the link
+            </button>
+          </p>
         )}
       </td>
     </tr>
@@ -199,11 +267,26 @@ function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
       )}
       {plan.unresolved.length > 0 && (
         <li id="planner-unresolved" className="planner-notice">
-          Some recorded receipts couldn't be applied:
+          Some recorded receipts or overrides couldn't be applied:
           <ul>
             {plan.unresolved.map((u) => (
-              <li key={`${point(u)}:${u.entity}:${u.why}`}>
-                <span className="txid">{point(u)}</span> from {name(u.entity)}: {WHY[u.why] ?? u.why}
+              <li key={`${u.kind}:${point(u)}:${u.entity}:${u.why}`}>
+                {u.kind === "override" ? "Your override for " : "A receipt of "}
+                <span className="txid">{point(u)}</span> {u.kind === "override" ? "and" : "from"} {name(u.entity)}:{" "}
+                {WHY[u.why] ?? u.why}
+              </li>
+            ))}
+          </ul>
+        </li>
+      )}
+      {plan.suppressed.length > 0 && (
+        <li id="planner-suppressed" className="planner-notice">
+          Links you removed, and the ones they would have passed on, aren&apos;t counted above:
+          <ul>
+            {plan.suppressed.map((s) => (
+              <li key={`${point(s)}:${s.entity}:${s.reason}:${s.txid}`}>
+                <span className="txid">{point(s)}</span>: {name(s.entity)} ({s.confidence},{" "}
+                {REASONS[s.reason] ?? s.reason})
               </li>
             ))}
           </ul>
@@ -248,7 +331,42 @@ export function SellPlanner({ session }: { session: string }) {
     void load();
   }, [load]);
 
-  const names = new Map<number, string>((plan?.entities ?? []).map((e) => [e.id, e.name]));
+  // the identity-knowing owners a link can be added for; without them, links can only be removed
+  const [identities, setIdentities] = useState<Entity[]>([]);
+  useEffect(() => {
+    let live = true;
+    getAccounts(session)
+      .then((a) => {
+        if (live) setIdentities(a.entities.filter((e) => e.knows_identity));
+      })
+      .catch(() => {
+        if (live) setIdentities([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [session]);
+
+  const [editing, setEditing] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const write = async (change: () => Promise<unknown>) => {
+    setEditing(true);
+    setEditError(null);
+    try {
+      await change();
+    } catch (e) {
+      setEditError(message(e)); // the API's fixed refusal text
+    } finally {
+      setEditing(false);
+      await load(); // whatever happened, show what is stored now
+    }
+  };
+  const edit: Edit | null = editing
+    ? null
+    : (coin, entity, present) =>
+        void write(() => setDoxxOverride(session, { txid: coin.txid, vout: coin.vout }, entity, present));
+
+  const names = new Map<number, string>([...identities, ...(plan?.entities ?? [])].map((e) => [e.id, e.name]));
   const name = (id: number) => names.get(id) ?? `entity ${id}`;
 
   return (
@@ -270,6 +388,7 @@ export function SellPlanner({ session }: { session: string }) {
         Refresh
       </button>
       {error !== null && <p id="planner-error">{error}</p>}
+      {editError !== null && <p id="planner-edit-error">{editError}</p>}
       {plan === null && error === null && <p>Loading…</p>}
       {plan !== null && (
         <>
@@ -299,12 +418,34 @@ export function SellPlanner({ session }: { session: string }) {
                 </thead>
                 <tbody>
                   {g.utxos.map((u) => (
-                    <Coin key={point(u)} coin={u} name={name} />
+                    <Coin key={point(u)} coin={u} name={name} identities={identities} edit={edit} />
                   ))}
                 </tbody>
               </table>
             </section>
           ))}
+          {plan.overrides.length > 0 && (
+            <section id="planner-overrides">
+              <h3>Your overrides</h3>
+              <p>These answers are yours and stay until you undo them; the rules don&apos;t change them.</p>
+              <ul>
+                {plan.overrides.map((o) => (
+                  <li key={o.id}>
+                    <span className="txid">{point(o)}</span>:{" "}
+                    {o.present ? `${name(o.entity)} can link it` : `${name(o.entity)} can't link it`} (set {o.made_at}){" "}
+                    <button
+                      type="button"
+                      className="planner-undo-override"
+                      disabled={editing}
+                      onClick={() => void write(() => withdrawDoxxOverride(session, o.id))}
+                    >
+                      Undo
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           {plan.suggestions.length > 0 && (
             <section id="planner-suggestions">
               <h3>Suggestions</h3>

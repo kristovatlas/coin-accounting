@@ -2,6 +2,7 @@
 // and see its coins under "No known link" (never "private", T-505), with basis and holding period named
 // as not available yet (#293). Then record a withdrawal from an exchange whose transaction paid one of
 // them: that coin is linked to the exchange, certainly, and its address's other coins by reuse (T-511).
+// Then the user removes that link (an override), sees it listed with what it kept off, and undoes it.
 // The production build under the real CSP. Synthetic regtest data only: the harness mines to a public
 // test address.
 import { pathToFileURL } from "node:url";
@@ -108,6 +109,23 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(received).toContainText("An exchange");
     await expect(page.locator("#planner-unmatched")).toHaveCount(0); // the withdrawal paid the wallet's coin
     await expect(page.locator("#sell-planner")).not.toContainText(/private|clean/i); // linked, too (T-505)
+
+    // The user's override (ADR 0010: manual overrides persist): "they can't link this" removes the
+    // exchange from the withdrawn coin; the plan lists the override and the links it kept off (T-511),
+    // and Undo gives the rules back the coin.
+    const row = page.locator("#sell-planner .planner-utxos tbody tr", {
+      has: page.locator("td.planner-outpoint", { hasText: new RegExp(`^${outpoint}$`) }),
+    });
+    await received.locator(".planner-remove-link").click();
+    await expect(page.locator("#planner-overrides li")).toHaveCount(1);
+    await expect(page.locator("#planner-overrides li")).toContainText(`${outpoint}: An exchange can't link it`);
+    await expect(page.locator("#planner-suppressed")).toContainText(outpoint);
+    await expect(row.locator(".planner-link", { hasText: "received from them" })).toHaveCount(0);
+    await expect(page.locator("#planner-edit-error")).toHaveCount(0);
+    await page.locator("#planner-overrides .planner-undo-override").click();
+    await expect(page.locator("#planner-overrides")).toHaveCount(0);
+    await expect(page.locator("#planner-suppressed")).toHaveCount(0);
+    await expect(row.locator(".planner-link", { hasText: "received from them" })).toHaveClass(/planner-certain/);
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);

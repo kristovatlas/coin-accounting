@@ -22,7 +22,7 @@ from coinacct.domain.keys import refuse_private
 from coinacct.doxx.cospend import COSPEND_LIMIT, Candidate, Suggestion
 from coinacct.services.graph import Graph
 from coinacct.services.imports import ImportRefused, Imports, db_errors
-from coinacct.storage import tags
+from coinacct.storage import overrides, tags
 from coinacct.storage.chain_state import recorded_chain
 from coinacct.storage.db import Connection
 from coinacct.storage.tags import Change
@@ -161,6 +161,19 @@ class Tagging:
         """Undo a rejection that still holds (ADR 0047)."""
         with db_errors():
             tags.withdraw_rejection(self._writer, rejection_id, at=self._now())
+
+    def set_override(self, txid: str, vout: int, entity_id: int, *, present: bool) -> int:
+        """The user's answer whether `entity_id` can link coin `txid:vout` (ADR 0010: manual overrides
+        persist): its id."""
+        with db_errors():
+            return overrides.set_override(
+                self._writer, txid, vout, entity_id, present=present, at=self._now()
+            )
+
+    def withdraw_override(self, override_id: int) -> None:
+        """Undo an override that still holds: the rules alone decide that coin's link again."""
+        with db_errors():
+            overrides.withdraw_override(self._writer, override_id, at=self._now())
 
     def rejections(self, after_id: int) -> tuple[list[tags.Rejection], int | None]:
         """Every holding rejection with an id above `after_id`, a page of at most `REJECTIONS_PAGE`, and

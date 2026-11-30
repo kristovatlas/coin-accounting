@@ -83,8 +83,12 @@ Routes:
   transactions the cache doesn't hold (`uncached`) or holds without an input's spent coin
   (`partial`): links through them may be missing; the owned scripts not scanned through `as_of`
   (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
-  those naming no transaction; and the fields it doesn't have yet (`not_yet`: basis and holding
-  period, #293).
+  those naming no transaction; the user's holding overrides (`overrides`) and the links their removals
+  kept off (`suppressed`, T-511); and the fields it doesn't have yet (`not_yet`: basis and holding
+  period, #293). `POST /api/tags/doxx-override` stores the user's answer whether an identity-knowing
+  owner can link one of their coins (`present`), withdrawing a holding one with the other answer;
+  `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
+  is logged).
   A refusal is a 422 with a fixed message, a busy DB 503.
 
 FastAPI's docs, OpenAPI schema and default validation errors are off: the docs page loads
@@ -629,6 +633,13 @@ class CoSpendReject(TxQuery):
 
 class RejectionRef(Strict):
     id: RowId
+
+
+class DoxxOverride(Strict):
+    txid: str = Field(pattern=HASH)
+    vout: int = Field(strict=True, ge=0, le=0xFFFFFFFF)
+    entity_id: RowId  # an identity-knowing owner (ADR 0010)
+    present: bool = Field(strict=True)  # True: it can link the coin; False: it can't
 
 
 class RejectionsPage(Strict):
@@ -1299,6 +1310,16 @@ def _tag_routes(app: FastAPI, tagging: Tagging, authenticated: list[Any]) -> Non
         tagging.set_mixing(body.txid, body.mixing)
         return {"mixing": body.mixing}
 
+    # the user's doxx overrides (ADR 0010: manual overrides persist); the sell planner shows them
+    @app.post("/api/tags/doxx-override", dependencies=authenticated)
+    def set_doxx_override(body: DoxxOverride) -> dict[str, Any]:
+        return {"id": tagging.set_override(body.txid, body.vout, body.entity_id, present=body.present)}
+
+    @app.post("/api/tags/doxx-override/withdraw", dependencies=authenticated)
+    def withdraw_doxx_override(body: RejectionRef) -> dict[str, Any]:
+        tagging.withdraw_override(body.id)
+        return {"id": body.id}
+
     @app.post("/api/tags/history", dependencies=authenticated)
     def history(body: Subject) -> dict[str, Any]:
         return {
@@ -1311,6 +1332,17 @@ def _tag_routes(app: FastAPI, tagging: Tagging, authenticated: list[Any]) -> Non
 
 def _point(o: Any) -> dict[str, Any]:
     return {"txid": o.txid, "vout": o.vout}
+
+
+def _link_json(link: doxx_service.Link) -> dict[str, Any]:
+    return {
+        "entity": link.entity_id,
+        "confidence": link.confidence,
+        "reason": link.reason,
+        "txid": link.txid,
+        "source": None if link.source is None else _point(link.source),
+        "heuristic": link.heuristic,
+    }
 
 
 def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
@@ -1332,17 +1364,7 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
                         "address": c.utxo.address,
                         "height": c.utxo.height,
                         "complete": c.utxo.complete,
-                        "links": [
-                            {
-                                "entity": link.entity_id,
-                                "confidence": link.confidence,
-                                "reason": link.reason,
-                                "txid": link.txid,
-                                "source": None if link.source is None else _point(link.source),
-                                "heuristic": link.heuristic,
-                            }
-                            for link in c.links
-                        ],
+                        "links": [_link_json(link) for link in c.links],
                     }
                     for c in g.coins
                 ],
@@ -1352,7 +1374,22 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
         "suggestions": [
             {**_point(s.outpoint), "entity": s.entity_id, "from_txid": s.txid} for s in plan.suggestions
         ],
-        "unresolved": [{**_point(u.outpoint), "entity": u.entity_id, "why": u.why} for u in plan.unresolved],
+        "unresolved": [
+            {**_point(u.outpoint), "entity": u.entity_id, "why": u.why, "kind": u.kind}
+            for u in plan.unresolved
+        ],
+        "overrides": [
+            {
+                "id": o.id,
+                "txid": o.txid,
+                "vout": o.vout,
+                "entity": o.entity_id,
+                "present": o.present,
+                "made_at": o.made_at,
+            }
+            for o in plan.overrides
+        ],
+        "suppressed": [{**_point(s.outpoint), **_link_json(s.link)} for s in plan.suppressed],
         "uncached": list(plan.uncached),
         "partial": list(plan.partial),
         "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
