@@ -219,7 +219,7 @@ def _wallet_tx(**changes: object) -> engine.WalletTx:
         (Output(0, 990, bytes.fromhex("0014" + "33" * 20), event="5"),),
         engine.Disposal("5", "1", date(2025, 8, 1), NOON.replace(month=8), "spend", 990, D("9.90")),
     )
-    return dataclasses.replace(tx, **changes)
+    return dataclasses.replace(tx, **changes)  # type: ignore[arg-type]
 
 
 def _event(i: int, **changes: object) -> list[engine.Event]:
