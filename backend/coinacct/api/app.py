@@ -49,10 +49,13 @@ Routes:
   (with the dropped choice) or set aside by automatic mode, and its txid; and what the engine doesn't
   record yet). Each
   carries the rule set, the stated positions, every late warning, a stopped late-choice replay, and
-  each stale choice's warning with the method used instead (#323). A
-  blocked report is a 200 with `blocked` (as the ledger's `blocking`, plus `reorged` events) and the
-  stale warnings. A year outside the rule sets, or a malformed date, is a 422 with a fixed message;
-  the CSV export is still to come (T-702).
+  each stale choice's warning with the method used instead (#323). Every one, blocked or not, carries
+  the envelope (PLAN §8, T-503, T-507): `app_version`, the tax-affecting `settings` (the time zone,
+  the confirmation threshold, and each account's kind, standing order, automatic mode and 1099-DA
+  flag), the `input_hash` and the `unsupported` situations, all from the same ledger run as its
+  figures. A blocked report is a 200 with `blocked` (as the ledger's `blocking`, plus `reorged`
+  events), the stale warnings and the envelope. A year outside the rule sets, or a malformed date,
+  is a 422 with a fixed message; the CSV export is still to come (T-702).
 - Settings (bearer; PLAN §2, T-207, T-403, T-503), through `services.settings.Settings`:
   `GET /api/settings`, the time zone and the confirmation threshold, with their defaults where unset,
   from one snapshot; `POST /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a
@@ -1166,13 +1169,32 @@ def _event(e: Any) -> dict[str, Any]:
 
 
 def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
-    """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044), or why it is blocked."""
+    """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044, T-507), or why it is
+    blocked: either way with the envelope (the app version, settings, input hash and unsupported list)."""
     shown: dict[str, Any] = {
         "stale": [
             {"event": s.event, "method": s.method, "standing_order": s.standing_order, "warning": s.warning}
             for s in out.stale
         ],
         "automatic": list(out.automatic),
+        # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
+        "app_version": out.app_version,
+        "settings": {
+            "time_zone": out.settings.time_zone,
+            "confirmations": out.settings.confirmations,
+            "accounts": [
+                {
+                    "id": a.id,
+                    "kind": a.kind,
+                    "standing_method": a.standing_method,
+                    "automatic": a.automatic,
+                    "issues_1099da": a.issues_1099da,
+                }
+                for a in out.settings.accounts
+            ],
+        },
+        "input_hash": out.input_hash,
+        "unsupported": list(out.unsupported),
     }
     report = out.report
     if isinstance(report, report_service.Blocked):
