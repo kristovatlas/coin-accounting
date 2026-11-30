@@ -487,13 +487,11 @@ def _receipts(
         coins = sorted(
             (r.vout, r.sats, ranks[r.vout]) for r in rs if f"{txid}:{r.vout}" not in linked and r.sats > 0
         )
-        if any(ranks[vout] is None for vout, _, _ in coins):
+        ranked = tuple((v, n, rank) for v, n, rank in coins if rank is not None)
+        if len(ranked) != len(coins):  # an output that shares its value and script with another
             blocks.add(UncheckedCoin(account, txid, "identical_outputs"), account)
-            continue
-        if coins:
-            out[f"{txid}/{account}"] = _Receipt(
-                account, tx, tuple((v, n, ranks[v] or 0) for v, n, _ in coins)
-            )
+        elif ranked:
+            out[f"{txid}/{account}"] = _Receipt(account, tx, ranked)
     return out
 
 
