@@ -58,6 +58,7 @@ from typing import Final, Literal, Protocol
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
+    AfterTheFact,
     Ledger,
     Run,
     Unchecked,
@@ -234,6 +235,8 @@ class Report[T]:
     app_version: str = APP_VERSION
     ruleset: str = RULESET  # the built report's; a blocked one's every supported year's (`_report`)
     unsupported: tuple[str, ...] = UNSUPPORTED
+    # coin tracing records entered after the chain had settled what they change (ADR 0041 §5): marked
+    after_the_fact: tuple[AfterTheFact, ...] = ()
 
 
 class _Ruled(Protocol):
@@ -517,4 +520,12 @@ class Reports:
             raise ImportRefused(HASH_REFUSED) from None
         # one rule set covers every supported year, so a blocked report carries that one (T-503)
         ruleset = RULESET if isinstance(built, Blocked) else built.ruleset
-        return Report(built, _stale(run), run.automatic, settings(run), digest, ruleset=ruleset)
+        return Report(
+            built,
+            _stale(run),
+            run.automatic,
+            settings(run),
+            digest,
+            ruleset=ruleset,
+            after_the_fact=run.after_the_fact,
+        )

@@ -36,7 +36,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
 
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import RECEIVED, UNNAMED
+from coinacct.services.ledger import RECEIVED, UNNAMED, AfterTheFact
 from coinacct.services.reports import (
     AuditTrail,
     Blocked,
@@ -508,8 +508,22 @@ def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
         fields.append(("late_choice_replay_stopped_at", _stopped_at(report.replay_stopped)))
     fields += [("late_choice", f"event {late.disposal}") for late in report.late]
     fields += [("automatic_unused_choice", f"event {i}") for i in out.automatic]
+    fields += [("after_the_fact", _after_the_fact(m)) for m in out.after_the_fact]
     fields += [("unsupported", u) for u in out.unsupported]
     return render([Column("field", T), Column("value", T)], fields)
+
+
+def _after_the_fact(m: AfterTheFact) -> str:
+    """A coin tracing record entered after the chain had settled what it changes (ADR 0041 §5)."""
+    if m.kind == "link":
+        return (
+            f"link change {m.log} at {m.at}: output {m.subject} was spent by {m.txid}"
+            f" at {m.coin_at.isoformat()}"
+        )
+    return (
+        f"tracking start change {m.log} at {m.at}: account {m.subject}'s coin {m.txid}"
+        f" it reclassifies arrived at {m.coin_at.isoformat()}"
+    )
 
 
 _CSV: Final[dict[type, Callable[[Any], list[Rendered]]]] = {

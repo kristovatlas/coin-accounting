@@ -15,6 +15,7 @@ import pytest
 
 from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
+from coinacct.services import ledger as ledger_module
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin
 from coinacct.storage import accounts as ac
@@ -724,3 +725,38 @@ def test_the_run_carries_coin_tracings_change_log_from_its_snapshot_t503(
         ("lot_link", True),
     ]
     assert after[-1].after == "null"
+
+
+def test_a_tracking_start_moved_past_a_received_coin_is_marked_in_the_run_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §5: moving the start past a coin that had already arrived reclassifies it (an unrecorded
+    receipt becomes a pool draw), so the change is marked, naming the coin."""
+    conn, ledger = db
+    coin = receive(chain)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    last = run.tracing_log[-1]
+    assert last.kind == "tracking_start"
+    assert [(m.kind, m.subject, m.txid, m.coin_at) for m in run.after_the_fact if m.log == last.id] == [
+        ("tracking_start", str(chain.wallet), coin.split(":")[0], ARRIVED)
+    ]
+
+
+@pytest.mark.parametrize("where", ["history", "after_the_fact"])
+def test_a_damaged_change_log_row_refuses_the_run_with_its_remedy_t408(
+    db: tuple[sqlite3.Connection, Ledger], monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """T-408: coin tracing's change log, read for the input hash and the after-the-fact marks, refuses a
+    damaged row with the fixed remedy, never a crash."""
+    _conn, ledger = db
+
+    def damaged(*_args: object) -> object:
+        raise tr.TracingError(
+            "a stored tracking record is damaged (T-408): restore the user DB from a backup"
+        )
+
+    target = tr if where == "history" else ledger_module
+    monkeypatch.setattr(target, where, damaged)
+    with pytest.raises(ImportRefused, match="restore the user DB from a backup"):
+        ledger.run()

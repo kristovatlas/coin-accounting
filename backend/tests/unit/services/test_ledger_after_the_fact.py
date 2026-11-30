@@ -1,0 +1,234 @@
+"""After-the-fact coin tracing records (ADR 0041 §5; THREAT_MODEL T-508): the audit trail and the report
+mark a link edit made after its coin was spent, and a tracking start set or changed after a coin it
+reclassifies arrived. The figures use the current records; these only mark them."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
+from coinacct.services.ledger import AfterTheFact, Chain, Receipt, after_the_fact
+from coinacct.storage import tracing as tr
+
+WALLET = 7
+MINE = "0014" + "11" * 20  # the wallet's script
+STRANGER = "0014" + "22" * 20
+KEYHASH = "witness_v0_keyhash"
+COIN = "aa" * 32  # pays the wallet from outside
+SPEND = "bb" * 32  # spends the wallet's coin
+ARRIVED = datetime(2024, 6, 1, 12, tzinfo=UTC)
+SPENT = datetime(2024, 8, 1, 12, tzinfo=UTC)
+
+
+def tx(txid: str, when: datetime | None, spends: tuple[Outpoint, TxOut], pays: TxOut) -> Tx:
+    confirmed = when is not None
+    return Tx(
+        txid,
+        "cc" * 32 if confirmed else None,
+        6 if confirmed else 0,
+        None if when is None else int(when.timestamp()),
+        (TxIn(spends[0], 0, spends[1]),),
+        (pays,),
+    )
+
+
+def chain(*txs: Tx, receipts: tuple[Receipt, ...] = ()) -> Chain:
+    return Chain(
+        frozenset({WALLET}),
+        {t.txid: (t,) for t in txs},
+        {MINE: WALLET},
+        receipts=receipts,
+        zone=ZoneInfo("UTC"),
+    )
+
+
+def coin(when: datetime | None = ARRIVED, txid: str = COIN) -> Tx:
+    """A transaction from outside paying the wallet 2,000 sats on output 0."""
+    return tx(
+        txid, when, (Outpoint("dd" * 32, 0), TxOut(9_000, STRANGER, KEYHASH)), TxOut(2_000, MINE, KEYHASH)
+    )
+
+
+def spend(when: datetime | None = SPENT) -> Tx:
+    """A transaction spending the wallet's coin `COIN:0`."""
+    return tx(SPEND, when, (Outpoint(COIN, 0), TxOut(2_000, MINE, KEYHASH)), TxOut(1_900, STRANGER, KEYHASH))
+
+
+def receipt(txid: str = COIN) -> Receipt:
+    return Receipt(WALLET, txid, 0, 2_000, "cc" * 32, 120, MINE)
+
+
+def link_row(at: datetime, log: int = 1, *, removed: bool = False) -> tr.Logged:
+    state = json.dumps({"txid": COIN, "vout": 0, "sats": 2_000}, sort_keys=True)
+    return tr.Logged(
+        log,
+        at.isoformat(),
+        "lot_link",
+        f"3:{COIN}:0",
+        state if removed else None,
+        "null" if removed else state,
+        "user",
+    )
+
+
+def start_row(at: datetime, before: datetime | None, after: datetime | None, log: int = 1) -> tr.Logged:
+    def state(s: datetime | None) -> str | None:
+        return None if s is None else json.dumps({"start": s.isoformat(), "entered_at": at.isoformat()})
+
+    return tr.Logged(
+        log, at.isoformat(), "tracking_start", str(WALLET), state(before), state(after) or "null", "user"
+    )
+
+
+def test_a_link_added_after_its_coin_was_spent_is_marked_adr0041() -> None:
+    at = SPENT + timedelta(days=1)
+    marks = after_the_fact([link_row(at, 4)], chain(coin(), spend()))
+    assert marks == (AfterTheFact(4, at.isoformat(), "link", f"{COIN}:0", SPEND, SPENT),)
+
+
+def test_a_link_removed_after_its_coin_was_spent_is_marked_adr0041() -> None:
+    at = SPENT + timedelta(days=1)
+    marks = after_the_fact([link_row(at, 5, removed=True)], chain(coin(), spend()))
+    assert [(m.log, m.kind, m.txid) for m in marks] == [(5, "link", SPEND)]
+
+
+def test_a_link_made_before_its_coin_was_spent_isnt_marked_adr0041() -> None:
+    assert after_the_fact([link_row(SPENT - timedelta(seconds=1))], chain(coin(), spend())) == ()
+    # at the spend's very block time: not after it
+    assert after_the_fact([link_row(SPENT)], chain(coin(), spend())) == ()
+
+
+def test_a_link_to_an_unspent_coin_isnt_marked_adr0041() -> None:
+    assert after_the_fact([link_row(SPENT + timedelta(days=1))], chain(coin())) == ()
+
+
+def test_a_spend_not_confirmed_or_cached_whole_doesnt_mark_adr0041() -> None:
+    """The run blocks on such a transaction already; the mark waits for its confirmed copy."""
+    at = SPENT + timedelta(days=1)
+    assert after_the_fact([link_row(at)], chain(coin(), spend(None))) == ()
+    partial = spend()
+    unknown = Tx(
+        partial.txid, partial.blockhash, 6, partial.block_time, (TxIn(Outpoint(COIN, 0), 0),), partial.outputs
+    )
+    assert after_the_fact([link_row(at)], chain(coin(), unknown)) == ()
+
+
+def test_a_tracking_start_moved_past_a_coin_that_had_arrived_is_marked_adr0041() -> None:
+    """Moving the start from 2020 to July 2024 reclassifies June's coin from an unrecorded receipt to a
+    pool draw: entered in 2025, after the coin arrived, it is marked."""
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    row = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC), 9)
+    marks = after_the_fact([row], chain(coin(), receipts=(receipt(),)))
+    assert marks == (AfterTheFact(9, at.isoformat(), "tracking_start", str(WALLET), COIN, ARRIVED),)
+    # moved back again, it reclassifies the same coin
+    back = start_row(at, datetime(2024, 7, 1, tzinfo=UTC), datetime(2020, 1, 1, tzinfo=UTC), 10)
+    assert [m.log for m in after_the_fact([back], chain(coin(), receipts=(receipt(),)))] == [10]
+
+
+def test_a_coin_arriving_at_a_start_counts_as_after_it_adr0041() -> None:
+    """A coin at the start's very moment is after it, as the engine judges it (`_raw(r) >= start`): a
+    start moved from 2020 to exactly the coin's block time leaves it an unrecorded receipt, unmarked; a
+    second later, it becomes a pool draw, marked."""
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    old = datetime(2020, 1, 1, tzinfo=UTC)
+    assert after_the_fact([start_row(at, old, ARRIVED)], chain(coin(), receipts=(receipt(),))) == ()
+    later = start_row(at, old, ARRIVED + timedelta(seconds=1))
+    assert [m.txid for m in after_the_fact([later], chain(coin(), receipts=(receipt(),)))] == [COIN]
+
+
+def test_a_tracking_start_change_that_reclassifies_no_coin_isnt_marked_adr0041() -> None:
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    # both starts before the coin: it was a receipt to record either way
+    row = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 5, 1, tzinfo=UTC))
+    assert after_the_fact([row], chain(coin(), receipts=(receipt(),))) == ()
+    # both after it: a pool draw either way
+    row = start_row(at, datetime(2024, 7, 1, tzinfo=UTC), datetime(2024, 9, 1, tzinfo=UTC))
+    assert after_the_fact([row], chain(coin(), receipts=(receipt(),))) == ()
+
+
+def test_a_first_tracking_start_set_after_a_coin_arrived_is_marked_but_not_its_removal_adr0041() -> None:
+    """A first start classifies every coin from outside as a pool draw or an unrecorded receipt (§4):
+    set after one arrived, it is marked. Its removal classifies none (the wallet blocks, §3)."""
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    first = start_row(at, None, datetime(2020, 1, 1, tzinfo=UTC), 1)
+    cleared = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), None, 2)
+    marks = after_the_fact([first, cleared], chain(coin(), receipts=(receipt(),)))
+    assert [(m.log, m.txid, m.coin_at) for m in marks] == [(1, COIN, ARRIVED)]
+
+
+def test_a_first_tracking_start_set_before_any_coin_arrived_isnt_marked_adr0041() -> None:
+    row = start_row(ARRIVED - timedelta(seconds=1), None, datetime(2020, 1, 1, tzinfo=UTC))
+    assert after_the_fact([row], chain(coin(), receipts=(receipt(),))) == ()
+
+
+def test_the_first_coin_a_tracking_start_reclassifies_is_named_adr0041() -> None:
+    later = coin(ARRIVED + timedelta(days=3), "ee" * 32)
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    row = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC))
+    marks = after_the_fact([row], chain(later, coin(), receipts=(receipt("ee" * 32), receipt())))
+    assert [(m.txid, m.coin_at) for m in marks] == [(COIN, ARRIVED)]
+
+
+def test_a_coin_from_the_users_own_coins_isnt_reclassified_by_a_tracking_start_adr0041() -> None:
+    """Change, or a self-transfer, traces from the coins it spends (§2): no start reclassifies it."""
+    own = tx(
+        COIN, ARRIVED, (Outpoint("dd" * 32, 0), TxOut(9_000, MINE, KEYHASH)), TxOut(2_000, MINE, KEYHASH)
+    )
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    row = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC))
+    assert after_the_fact([row], chain(own, receipts=(receipt(),))) == ()
+
+
+def test_a_coin_arriving_after_the_change_isnt_marked_adr0041() -> None:
+    at = ARRIVED - timedelta(seconds=1)
+    row = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC))
+    assert after_the_fact([row], chain(coin(), receipts=(receipt(),))) == ()
+    # nor one arriving at the change's very moment: a record is after the fact only once the coin is in
+    row = start_row(ARRIVED, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC))
+    assert after_the_fact([row], chain(coin(), receipts=(receipt(),))) == ()
+
+
+def test_another_wallets_tracking_start_doesnt_mark_this_ones_coins_adr0041() -> None:
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    row = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC))
+    other = tr.Logged(row.id, row.at, row.kind, str(WALLET + 1), row.before, row.after, row.origin)
+    assert after_the_fact([other], chain(coin(), receipts=(receipt(),))) == ()
+
+
+def test_the_whole_wallet_fifo_setting_isnt_marked_here_adr0041() -> None:
+    """Its late change is flagged late with the choices (§5), not as an after-the-fact record."""
+    row = tr.Logged(
+        1, datetime(2025, 1, 1, tzinfo=UTC).isoformat(), "wallet_fifo", str(WALLET), None, "{}", "user"
+    )
+    assert after_the_fact([row], chain(coin(), spend(), receipts=(receipt(),))) == ()
+
+
+def test_no_chain_marks_nothing_adr0041() -> None:
+    assert after_the_fact([link_row(SPENT + timedelta(days=1))], None) == ()
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        tr.Logged(1, "not a time", "lot_link", f"3:{COIN}:0", None, "{}", "user"),
+        tr.Logged(1, "2025-01-01T00:00:00", "lot_link", f"3:{COIN}:0", None, "{}", "user"),  # no zone
+        tr.Logged(1, "2025-01-01T00:00:00+00:00", "lot_link", f"x:{COIN}:0", None, "{}", "user"),
+        tr.Logged(1, "2025-01-01T00:00:00+00:00", "lot_link", "3:nothex:0", None, "{}", "user"),
+        tr.Logged(1, "2025-01-01T00:00:00+00:00", "lot_link", f"3:{COIN}:٣", None, "{}", "user"),
+        tr.Logged(1, "2025-01-01T00:00:00+00:00", "tracking_start", "seven", None, "null", "user"),
+        tr.Logged(1, "2025-01-01T00:00:00+00:00", "tracking_start", "7", "{bad json", "null", "user"),
+        tr.Logged(1, "2025-01-01T00:00:00+00:00", "tracking_start", "7", None, '{"start": 5}', "user"),
+        tr.Logged(1, "2025-01-01T00:00:00+00:00", "tracking_start", "7", None, '{"entered_at": "x"}', "user"),
+        tr.Logged(1, "2025-01-01T00:00:00+00:00", "tracking_start", "7", None, '["start"]', "user"),
+        tr.Logged(
+            1, "2025-01-01T00:00:00+00:00", "tracking_start", "7", None, '{"start": "2024-01-01"}', "user"
+        ),
+    ],
+)
+def test_a_damaged_change_log_row_is_refused_t408(row: tr.Logged) -> None:
+    with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
+        after_the_fact([row], chain(coin(), spend(), receipts=(receipt(),)))

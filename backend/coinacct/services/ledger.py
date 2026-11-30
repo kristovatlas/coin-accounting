@@ -404,6 +404,7 @@ class Traced:
     # each linked arrival moved to just before its coin's transaction (ADR 0046 §3, `_moves`): that
     # transaction's place, at which the arrival runs
     moved: Mapping[int, ChainPlace] = field(default_factory=dict)
+    chain: Chain | None = None  # what it was checked against: for the after-the-fact marks (`after_the_fact`)
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
@@ -539,6 +540,7 @@ def traced_wallets(
         unnamed_txs,
         overrides,
         {i: p for i, p in moved.items() if i in coins},  # an arrival whose links were left out isn't moved
+        chain,
     )
 
 
@@ -1583,6 +1585,83 @@ type Blocking = (
 
 
 @dataclass(frozen=True, slots=True)
+class AfterTheFact:
+    """A coin tracing record entered after the chain had settled what it changes (ADR 0041 §5, T-508).
+    `link`: change-log row `log` added or removed a link, at `at`, after transaction `txid` spent the
+    linked output (`subject`, `txid:vout`), at block time `coin_at`. `tracking_start`: row `log` set,
+    changed or cleared account `subject`'s tracking start after a coin it reclassifies arrived: `txid`,
+    the first such, at block time `coin_at`. The figures use the current records (§5); this marks them."""
+
+    log: int
+    at: str
+    kind: Literal["link", "tracking_start"]
+    subject: str
+    txid: str
+    coin_at: datetime
+
+
+def after_the_fact(log: Sequence[tracing.Logged], chain: Chain | None) -> tuple[AfterTheFact, ...]:
+    """Every change-log row of `log` entered after the chain had settled what it changes, in log order
+    (ADR 0041 §5). Times are raw block times (ADR 0046 §2), from each transaction's one cached copy
+    (`_one`), confirmed: a coin not cached yet or unconfirmed isn't known spent or arrived, and the run
+    blocks on it already. A tracking start set or changed classifies the coins from outside (a transaction
+    spending none of the user's coins, as `_receipts` takes them) as pool draws or unrecorded receipts
+    (§4): a change, those arriving between the old and new start; a first start (or one set again after a
+    removal), every such coin. Its removal classifies none: without a start the wallet blocks (§3). A
+    damaged row is refused (T-408)."""
+    spent, arrived = _coin_times(chain)
+    marks = []
+    for row in log:
+        recorded = tracing.logged_at(row)
+        if row.kind == "lot_link":
+            outpoint = tracing.logged_outpoint(row)
+            hit = spent.get(outpoint)
+            if hit is not None and hit[0] < recorded:
+                marks.append(AfterTheFact(row.id, row.at, "link", outpoint, hit[1], hit[0]))
+        elif row.kind == "tracking_start":
+            before, after = tracing.logged_starts(row)
+            if after is None:
+                continue
+            lo, hi = (None, None) if before is None else sorted((before, after))
+            coins = sorted(
+                c
+                for c in arrived.get(int(row.subject), ())
+                if c[0] < recorded and (lo is None or hi is None or lo <= c[0] < hi)
+            )
+            if coins:
+                marks.append(
+                    AfterTheFact(row.id, row.at, "tracking_start", row.subject, coins[0][1], coins[0][0])
+                )
+    return tuple(marks)
+
+
+def _coin_times(
+    chain: Chain | None,
+) -> tuple[dict[str, tuple[datetime, str]], dict[int, list[tuple[datetime, str]]]]:
+    """`after_the_fact`'s chain times: each output's first confirmed spend, and each account's confirmed
+    receipts from outside, as (raw block time, txid)."""
+    spent: dict[str, tuple[datetime, str]] = {}  # each output: its confirmed spend's time and txid
+    arrived: dict[int, list[tuple[datetime, str]]] = {}  # each account: its receipts from outside
+    if chain is not None:
+        for txid in sorted(chain.txs):
+            tx = _one(chain.txs, txid)
+            if tx is None or tx.block_time is None:
+                continue
+            at = datetime.fromtimestamp(tx.block_time, UTC)
+            for i in tx.inputs:
+                if i.prevout is not None:  # a coin two transactions spend stops the run (T-207)
+                    spent[_outpoint(i.prevout)] = (at, txid)
+        for r in chain.receipts:
+            tx = _one(chain.txs, r.txid)
+            if tx is None or tx.block_time is None:
+                continue
+            if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
+                continue  # change or a self-transfer: its coins trace from the user's own (§2)
+            arrived.setdefault(r.account, []).append((datetime.fromtimestamp(tx.block_time, UTC), r.txid))
+    return spent, arrived
+
+
+@dataclass(frozen=True, slots=True)
 class Run:
     inputs: list[Event]
     result: Result
@@ -1606,6 +1685,8 @@ class Run:
     # coin tracing's change log, as stored: tracking starts, links and the whole-wallet FIFO setting, with
     # their edits, removals and times (ADR 0041 §5; T-503: in the hash)
     tracing_log: tuple[tracing.Logged, ...] = ()
+    # coin tracing records entered after the chain had settled what they change (ADR 0041 §5)
+    after_the_fact: tuple[AfterTheFact, ...] = ()
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1679,6 +1760,7 @@ class Ledger:
                 traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone, mempool)
                 try:
                     logged = tracing.history(reader)
+                    marked = after_the_fact(logged, traced.chain)
                 except tracing.TracingError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
                 reader.execute("COMMIT")
@@ -1723,6 +1805,7 @@ class Ledger:
                 unnamed,
                 traced.overrides,
                 logged,
+                marked,
             )
 
 

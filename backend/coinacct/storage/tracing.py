@@ -31,6 +31,7 @@ PLAN §2's whole-wallet FIFO setting isn't built here: the engine doesn't suppor
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from collections.abc import Iterator, Sequence
@@ -266,6 +267,52 @@ def history(conn: sqlite3.Connection) -> tuple[Logged, ...]:
             raise TracingError(_DAMAGED)
         out.append(Logged(i, at, kind, subject, before, after, origin))
     return tuple(out)
+
+
+def logged_at(row: Logged) -> datetime:
+    """When `row` was entered: its app-set time (T-408). Damage is refused."""
+    try:
+        at = datetime.fromisoformat(row.at)
+    except ValueError:
+        raise TracingError(_DAMAGED) from None
+    if at.utcoffset() is None:
+        raise TracingError(_DAMAGED)
+    return at
+
+
+def logged_outpoint(row: Logged) -> str:
+    """The output a `lot_link` row links or unlinks, as `txid:vout` (its subject is `event:txid:vout`).
+    Damage is refused."""
+    event, _, outpoint = row.subject.partition(":")
+    txid, _, vout = outpoint.partition(":")
+    if row.kind != "lot_link" or not _digits(event) or not is_hash(txid) or not _digits(vout):
+        raise TracingError(_DAMAGED)
+    return outpoint
+
+
+def logged_starts(row: Logged) -> tuple[datetime | None, datetime | None]:
+    """A `tracking_start` row's start before and after the change, each None where the account had none.
+    Damage is refused."""
+    if row.kind != "tracking_start" or not _digits(row.subject):
+        raise TracingError(_DAMAGED)
+    return _logged_start(row.before), _logged_start(row.after)
+
+
+def _digits(text: str) -> bool:
+    return text.isascii() and text.isdigit()
+
+
+def _logged_start(text: str | None) -> datetime | None:
+    try:
+        state = None if text is None else json.loads(text)
+        if state is None:
+            return None
+        start = datetime.fromisoformat(state["start"])
+    except (ValueError, TypeError, KeyError):
+        raise TracingError(_DAMAGED) from None
+    if start.utcoffset() is None:
+        raise TracingError(_DAMAGED)
+    return start
 
 
 def _arrival_wallet(event: ev.Event) -> int | None:
