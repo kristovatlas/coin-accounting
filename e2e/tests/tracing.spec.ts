@@ -134,7 +134,7 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await page.locator("#override-txid").fill("cd".repeat(32));
     await page.locator("#override-set").click();
     await expect(page.locator("#tracing-error")).toHaveText("Enter the time to use for the transaction, in UTC.");
-    await page.locator("#override-at").fill("2025-01-02T10:00:00");
+    await page.locator("#override-at").fill("2025-01-02T10:00");
     await page.locator("#override-set").click();
     await expect(page.locator("#tracing-error")).toContainText("sync first");
     await expect(page.locator("#block-times")).toHaveCount(0);
