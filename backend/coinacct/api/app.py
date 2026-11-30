@@ -39,6 +39,11 @@ Routes:
   stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
   coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
   busy DB 503.
+- Settings (bearer; PLAN §2, T-207, T-403, T-503), through `services.settings.Settings`:
+  `GET /api/settings`, the time zone and the confirmation threshold, with their defaults where unset,
+  from one snapshot; `POST /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a
+  whole number from 1 to 100 (T-207). A refusal, or a damaged stored setting, is a 422 with a fixed
+  message that never repeats the value (T-403, T-408); a busy DB 503.
 - Prices (bearer; PLAN §6, ADR 0039), through `services.price_cache.PriceReader`, from the cache only
   (no download): `GET /api/prices?currency=USD|EUR|GBP`, every cached price in that currency by day,
   each with its method, source and the batch that wrote it; `GET /api/prices/status`, the last
@@ -98,6 +103,7 @@ from coinacct.services import events as event_service
 from coinacct.services import imports as import_service
 from coinacct.services import ledger as ledger_service
 from coinacct.services import price_cache
+from coinacct.services import settings as settings_service
 from coinacct.services import tracing as tracing_service
 from coinacct.services.graph import Graph, NotFound
 from coinacct.services.history import History
@@ -216,6 +222,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     ledger: ledger_service.Ledger | None = None,
     prices: price_cache.PriceReader | None = None,
     tracing: tracing_service.Tracing | None = None,
+    settings: settings_service.Settings | None = None,
     planner: doxx_service.Planner | None = None,
 ) -> SecurityMiddleware:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -298,26 +305,29 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
         on_quit()
         return {"result": "shutting down"}
 
-    if imports is not None:
-        _import_routes(app, imports, authenticated)
-    if history is not None:
-        _history_routes(app, history, authenticated)
-    if graph is not None:
-        _graph_routes(app, graph, authenticated)
-    if tagging is not None:
-        _tag_routes(app, tagging, authenticated)
+    # Each route group only when its service was handed in, in this order (the co-spend routes need two).
+    groups: list[tuple[Any, Callable[[FastAPI, Any, list[Any]], None]]] = [
+        (imports, _import_routes),
+        (history, _history_routes),
+        (graph, _graph_routes),
+        (tagging, _tag_routes),
+    ]
+    later: list[tuple[Any, Callable[[FastAPI, Any, list[Any]], None]]] = [
+        (events, _event_routes),
+        (ledger, _ledger_routes),
+        (prices, _price_routes),
+        (tracing, _tracing_routes),
+        (settings, _settings_routes),
+        (planner, _planner_routes),
+    ]
+    for service, routes in groups:
+        if service is not None:
+            routes(app, service, authenticated)
     if graph is not None and tagging is not None:
         _cospend_routes(app, graph, tagging, authenticated)
-    if events is not None:
-        _event_routes(app, events, authenticated)
-    if ledger is not None:
-        _ledger_routes(app, ledger, authenticated)
-    if prices is not None:
-        _price_routes(app, prices, authenticated)
-    if tracing is not None:
-        _tracing_routes(app, tracing, authenticated)
-    if planner is not None:
-        _planner_routes(app, planner, authenticated)
+    for service, routes in later:
+        if service is not None:
+            routes(app, service, authenticated)
     return SecurityMiddleware(app, port=port)
 
 
@@ -802,6 +812,23 @@ def _tracing_routes(app: FastAPI, service: tracing_service.Tracing, authenticate
     def remove_link(body: LinkRef) -> dict[str, int]:
         service.remove_link(body.id, body.txid, body.vout)
         return {"id": body.id}
+
+
+class ConfirmationsBody(Strict):
+    # strict: never a string, a float or a bool; the range is the storage layer's rule (T-207)
+    confirmations: Annotated[int, Field(strict=True)]
+
+
+def _settings_routes(app: FastAPI, service: settings_service.Settings, authenticated: list[Any]) -> None:
+    @app.get("/api/settings", dependencies=authenticated)
+    def read_settings() -> dict[str, Any]:
+        values = service.values()
+        return {"time_zone": values.time_zone, "confirmations": values.confirmations}
+
+    @app.post("/api/settings/confirmations", dependencies=authenticated)
+    def set_confirmations(body: ConfirmationsBody) -> dict[str, int]:
+        service.set_confirmations(body.confirmations)
+        return {"confirmations": body.confirmations}
 
 
 def _usd(amount: Decimal) -> str:

@@ -93,6 +93,103 @@ def test_a_cached_transaction_cant_change(conn: sqlite3.Connection) -> None:
         cc.put_tx(conn, other, 90, TIP)
 
 
+SPENT_TOO = TxOut(2000, "0014" + "22" * 20, "witness_v0_keyhash")
+
+
+def filled(tx: Tx) -> Tx:
+    """`tx` with its second input's spent output, which `tx_at` leaves out, filled in."""
+    first, second = tx.inputs
+    return Tx(
+        tx.txid,
+        tx.blockhash,
+        tx.confirmations,
+        tx.block_time,
+        (first, TxIn(second.prevout, second.sequence, SPENT_TOO)),
+        tx.outputs,
+    )
+
+
+def test_a_copy_missing_spent_outputs_is_completed_in_place(conn: sqlite3.Connection) -> None:
+    """A row cached as Core sent it, without an input's spent output, is completed by a copy that adds
+    it and changes nothing else (#372): the ledger needs every spent output (`Tx.whole`)."""
+    partial = tx_at(90)
+    assert not partial.whole
+    cc.put_tx(conn, partial, 90, TIP)
+    whole = filled(partial)
+    cc.put_tx(conn, whole, 90, TIP)
+    assert cc.cached_txs(conn, partial.txid) == [whole] and whole.whole
+    cc.put_tx(conn, whole, 90, TIP)  # again: a no-op
+    assert cc.cached_txs(conn, partial.txid) == [whole]
+
+
+def _changed(tx: Tx, change: str) -> Tx:
+    first, second = tx.inputs
+    paid = TxIn(second.prevout, second.sequence, SPENT_TOO)
+    match change:
+        case "time":
+            return Tx(tx.txid, tx.blockhash, tx.confirmations, 1_700_000_001, (first, paid), tx.outputs)
+        case "outputs":
+            return Tx(tx.txid, tx.blockhash, tx.confirmations, tx.block_time, (first, paid), (PAY,))
+        case "known spent output":  # a larger one, so the copy still decodes (its fee isn't negative)
+            other = TxIn(first.prevout, first.sequence, TxOut(9000, PAY.script_hex, PAY.script_type))
+            return Tx(tx.txid, tx.blockhash, tx.confirmations, tx.block_time, (other, paid), tx.outputs)
+        case "prevout":
+            moved = TxIn(Outpoint(h(10), 0), second.sequence, SPENT_TOO)
+            return Tx(tx.txid, tx.blockhash, tx.confirmations, tx.block_time, (first, moved), tx.outputs)
+        case "sequence":
+            seq = TxIn(second.prevout, 1, SPENT_TOO)
+            return Tx(tx.txid, tx.blockhash, tx.confirmations, tx.block_time, (first, seq), tx.outputs)
+        case "inputs":
+            return Tx(tx.txid, tx.blockhash, tx.confirmations, tx.block_time, (first,), tx.outputs)
+    raise AssertionError(change)
+
+
+@pytest.mark.parametrize("change", ["time", "outputs", "known spent output", "prevout", "sequence", "inputs"])
+def test_a_completion_that_changes_anything_else_is_refused_t207(
+    conn: sqlite3.Connection, change: str
+) -> None:
+    """Only spent outputs the row lacks may be added: any other change, even with them, is refused."""
+    partial = tx_at(90)
+    cc.put_tx(conn, partial, 90, TIP)
+    with pytest.raises(DbError, match="can't change"):
+        cc.put_tx(conn, _changed(partial, change), 90, TIP)
+    assert cc.cached_txs(conn, partial.txid) == [partial]
+
+
+def test_a_completion_at_another_height_is_refused_t207(conn: sqlite3.Connection) -> None:
+    partial = tx_at(90)
+    cc.put_tx(conn, partial, 90, TIP)
+    with pytest.raises(DbError, match="can't change"):
+        cc.put_tx(conn, filled(partial), 91, TIP)
+    assert cc.cached_txs(conn, partial.txid) == [partial]
+
+
+def test_a_whole_copy_is_never_downgraded_t207(conn: sqlite3.Connection) -> None:
+    """A copy with fewer spent outputs than the row is refused, never written over it."""
+    whole = filled(tx_at(90))
+    cc.put_tx(conn, whole, 90, TIP)
+    with pytest.raises(DbError, match="can't change"):
+        cc.put_tx(conn, tx_at(90), 90, TIP)
+    assert cc.cached_txs(conn, whole.txid) == [whole]
+
+
+def test_a_damaged_row_is_never_completed_t408(conn: sqlite3.Connection) -> None:
+    partial = tx_at(90)
+    cc.put_tx(conn, partial, 90, TIP)
+    conn.execute("UPDATE tx_cache SET data = '{}'")  # bypassing the module: damage it would refuse
+    with pytest.raises(DbError, match="can't change"):
+        cc.put_tx(conn, filled(partial), 90, TIP)
+
+
+def test_a_completion_against_a_tip_that_moved_is_refused_t207(conn: sqlite3.Connection) -> None:
+    partial = tx_at(90)
+    cc.put_tx(conn, partial, 90, TIP)
+    moved = block(101)
+    with pytest.raises(StaleTipError):
+        cc.put_tx(conn, filled(partial), 90, moved)
+    assert cc.cached_txs(conn, partial.txid) == [partial]
+
+
 def test_a_transaction_fetched_while_the_node_was_ahead_is_cached(conn: sqlite3.Connection) -> None:
     # The node had two more blocks than the reference tip when the tx was fetched.
     tx = tx_at(90, tip=block(102))

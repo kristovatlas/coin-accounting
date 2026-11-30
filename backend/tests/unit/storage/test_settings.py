@@ -16,7 +16,7 @@ from coinacct.storage import events as ev
 from coinacct.storage import settings
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
-from coinacct.storage.db import open_db
+from coinacct.storage.db import DbBusy, open_db
 from coinacct.storage.migrations import STEPS
 
 AT = "2026-10-14T12:00:00+00:00"
@@ -165,3 +165,108 @@ def test_a_zone_that_wont_load_is_refused_with_a_fixed_message(
 def test_an_alias_is_refused_with_the_rule() -> None:
     with pytest.raises(settings.SettingsError, match="UTC or a place"):
         settings._zone("US/Eastern")
+
+
+def test_the_confirmation_threshold_is_6_until_set_t207(conn: sqlite3.Connection) -> None:
+    assert settings.confirmations(conn) == settings.DEFAULT_CONFIRMATIONS == 6
+    assert conn.execute("SELECT count(*) FROM setting").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("value", [1, 3, 10, 100])
+def test_setting_the_confirmation_threshold_t207(conn: sqlite3.Connection, value: int) -> None:
+    settings.set_confirmations(conn, 6)
+    settings.set_confirmations(conn, value)
+    assert settings.confirmations(conn) == value
+    assert conn.execute("SELECT key, value FROM setting").fetchall() == [("confirmations", str(value))]
+
+
+def test_the_confirmation_threshold_and_the_time_zone_are_kept_apart(conn: sqlite3.Connection) -> None:
+    settings.set_time_zone(conn, "Europe/Berlin")
+    settings.set_confirmations(conn, 12)
+    assert (settings.time_zone_name(conn), settings.confirmations(conn)) == ("Europe/Berlin", 12)
+
+
+@pytest.mark.parametrize("value", [0, -1, 101, 10**30, True, False, "6", 6.0, None])
+def test_a_threshold_out_of_range_or_not_a_whole_number_is_refused_t207(
+    conn: sqlite3.Connection, value: object
+) -> None:
+    """0 would count a transaction only the mempool holds (T-207); the message states the rule, never
+    the value (T-403)."""
+    settings.set_confirmations(conn, 4)
+    with pytest.raises(settings.SettingsError, match="a whole number from 1 to 100") as refused:
+        settings.set_confirmations(conn, value)  # type: ignore[arg-type]
+    assert repr(value) not in str(refused.value).replace("1 to 100", "")
+    assert settings.confirmations(conn) == 4
+
+
+def test_the_confirmation_threshold_persists_across_a_reopen_t207(tmp_path: Path) -> None:
+    d = tmp_path / "data"
+    d.mkdir(mode=0o700)
+    data = open_data_dir(str(d))
+    first = open_db(data)
+    try:
+        record_chain(first, "regtest")
+        settings.set_confirmations(first, 9)
+    finally:
+        first.close()
+    again = open_db(data)
+    try:
+        assert settings.confirmations(again) == 9
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize("value", ["0", "101", "06", "-1", " 6", "6.0", "x", "1000"])
+def test_the_schema_refuses_a_threshold_out_of_range(conn: sqlite3.Connection, value: str) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO setting (key, value) VALUES ('confirmations', ?)", (value,))
+
+
+@pytest.mark.parametrize("stored", ["0", "101", "06", "999", "x", "6 "])
+def test_a_damaged_stored_threshold_is_refused_when_read_t408(conn: sqlite3.Connection, stored: str) -> None:
+    conn.execute("PRAGMA ignore_check_constraints = ON")  # as an edit outside the app would
+    conn.execute("INSERT INTO setting (key, value) VALUES ('confirmations', ?)", (stored,))
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    with pytest.raises(settings.SettingsError, match="confirmation threshold is damaged") as refused:
+        settings.confirmations(conn)
+    assert stored not in str(refused.value).replace("T-408", "")
+
+
+def test_the_upgrade_from_schema_14_keeps_the_time_zone_m0015(tmp_path: Path) -> None:
+    d = tmp_path / "old"
+    d.mkdir(mode=0o700)
+    data = open_data_dir(str(d))
+    old = open_db(data, steps=list(STEPS[:14]))
+    try:
+        record_chain(old, "regtest")
+        settings.set_time_zone(old, "Europe/Berlin")
+        with pytest.raises(sqlite3.IntegrityError):  # schema 14 has no such setting
+            old.execute("INSERT INTO setting (key, value) VALUES ('confirmations', '6')")
+    finally:
+        old.close()
+    conn = open_db(data)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone() == (len(STEPS),)
+        assert settings.time_zone_name(conn) == "Europe/Berlin"
+        assert settings.confirmations(conn) == 6
+        settings.set_confirmations(conn, 2)
+        assert conn.execute("SELECT key, value FROM setting ORDER BY key").fetchall() == [
+            ("confirmations", "2"),
+            ("time_zone", "Europe/Berlin"),
+        ]
+    finally:
+        conn.close()
+
+
+def test_sqlites_errors_are_fixed_messages(conn: sqlite3.Connection) -> None:
+    def fail(code: str) -> None:
+        with settings.refusals():
+            e = sqlite3.OperationalError("disk I/O error in /secret/user.db")
+            e.sqlite_errorname = code
+            raise e
+
+    with pytest.raises(DbBusy):
+        fail("SQLITE_BUSY")
+    with pytest.raises(settings.SettingsError, match="can't be used right now") as refused:
+        fail("SQLITE_IOERR")
+    assert "secret" not in str(refused.value)

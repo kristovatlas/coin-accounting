@@ -543,9 +543,9 @@ def test_the_upgrade_from_schema_13_keeps_every_row_and_trigger_t408(tmp_path: P
         before = [old.execute(f"SELECT * FROM {t} ORDER BY 1").fetchall() for t in tables]  # noqa: S608 - constant names
     finally:
         old.close()
-    conn = open_db(data)
+    conn = open_db(data, steps=list(STEPS[:14]))  # m0014 itself; m0015's upgrade is test_settings.py's
     try:
-        assert conn.execute("PRAGMA user_version").fetchone() == (len(STEPS),) == (14,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (14,)
         assert [conn.execute(f"SELECT * FROM {t} ORDER BY 1").fetchall() for t in tables] == before  # noqa: S608
         now = conn.execute(
             "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name"

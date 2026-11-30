@@ -26,6 +26,7 @@ from coinacct.services import (
     jobs,
     ledger,
     price_cache,
+    settings,
     startup,
     tags,
     tracing,
@@ -100,6 +101,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
     ledger_service = None
     price_reader = None
     tracing_service = None
+    settings_service = None
     planner = None
     if open_reader is not None:
         import_service = imports.service(
@@ -112,6 +114,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
         ledger_service = ledger.Ledger(open_reader)
         price_reader = price_cache.PriceReader(open_reader)
         tracing_service = tracing.Tracing(db, open_reader)
+        settings_service = settings.Settings(db, open_reader)
         planner = doxx.Planner(open_reader)
     app = create_app(
         port=port,
@@ -127,6 +130,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
         ledger=ledger_service,
         prices=price_reader,
         tracing=tracing_service,
+        settings=settings_service,
         planner=planner,
     )
     starter = None

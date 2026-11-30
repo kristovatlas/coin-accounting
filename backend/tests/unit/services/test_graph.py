@@ -158,6 +158,44 @@ def test_a_confirmed_transaction_is_fetched_cached_and_owned(
     assert cached is not None and cached.confirmations == 11
 
 
+def test_a_confirmed_transaction_sent_without_spent_outputs_is_filled_before_caching(
+    data: DataDir, conn: sqlite3.Connection, chain: FakeChain
+) -> None:
+    """Core can leave a confirmed transaction's spent outputs out: they are filled in from the parents
+    first, so the cached row is whole (`Tx.whole`) and the ledger can trace against it (#372)."""
+    whole = tx(1)
+    chain.txs[(h(1), h(490))] = dataclasses.replace(
+        whole, inputs=(dataclasses.replace(whole.inputs[0], spent=None),)
+    )
+    chain.filled[h(1)] = whole
+    view = online(data, conn).tx(h(1), h(490))
+    assert view.inputs[0].sats == 70_000 and "fill_prevouts" in chain.calls
+    assert cc.cached_txs(conn, h(1)) == [whole] and whole.whole
+
+
+def test_a_confirmed_transaction_already_whole_isnt_filled(
+    data: DataDir, conn: sqlite3.Connection, chain: FakeChain
+) -> None:
+    chain.txs[(h(1), h(490))] = tx(1)
+    online(data, conn).tx(h(1), h(490))
+    assert "fill_prevouts" not in chain.calls  # Core sent every spent output: no parent is asked for
+
+
+def test_a_spender_lookup_never_caches_a_copy_without_spent_outputs_t205(
+    data: DataDir, conn: sqlite3.Connection, chain: FakeChain
+) -> None:
+    """A spender lookup needs only the outputs, so it doesn't fetch the parents (T-205): the copy it
+    got without spent outputs isn't cached, rather than leave a row the ledger can't use."""
+    whole = tx(1)
+    chain.txs[(h(1), h(490))] = dataclasses.replace(
+        whole, inputs=(dataclasses.replace(whole.inputs[0], spent=None),)
+    )
+    chain.spends[Outpoint(h(1), 0)] = Spend(Outpoint(h(1), 0), SpendState.UNSPENT)
+    assert online(data, conn).spender(h(1), h(490), 0).state == "unspent"
+    assert "fill_prevouts" not in chain.calls
+    assert cc.cached_txs(conn, h(1)) == []
+
+
 def test_an_owner_carries_the_wallet_apps_so_a_tag_edit_can_keep_them(
     data: DataDir, conn: sqlite3.Connection
 ) -> None:

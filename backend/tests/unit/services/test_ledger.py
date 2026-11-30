@@ -9,14 +9,16 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
+from coinacct.services import chain_sync
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
-    CONFIRMATIONS,
+    DEFAULT_CONFIRMATIONS,
     Ledger,
     Run,
     Unchecked,
@@ -36,6 +38,7 @@ from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
 from coinacct.tax import engine
 from coinacct.tax.engine import Acquisition, Coin, Disposal, Pick, Spent, Transfer, Untraced, WalletTx
+from tests.unit.services.test_named_txs import core_json
 
 AT = "2026-10-14T12:00:00+00:00"
 D = Decimal
@@ -186,6 +189,17 @@ def test_a_damaged_time_zone_keeps_its_remedy(db: tuple[sqlite3.Connection, Ledg
     conn, ledger = db
     conn.execute("INSERT INTO setting (key, value) VALUES ('time_zone', 'Not/A_Zone')")
     with pytest.raises(ImportRefused, match="set the time zone again"):
+        ledger.run()
+
+
+def test_a_damaged_confirmation_threshold_keeps_its_remedy_t408(
+    db: tuple[sqlite3.Connection, Ledger],
+) -> None:
+    conn, ledger = db
+    conn.execute("PRAGMA ignore_check_constraints = ON")  # m0015's CHECK would refuse it
+    conn.execute("INSERT INTO setting (key, value) VALUES ('confirmations', '0')")
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    with pytest.raises(ImportRefused, match="confirmation threshold is damaged"):
         ledger.run()
 
 
@@ -652,11 +666,12 @@ def test_a_lot_entered_two_hours_after_its_outputs_block_time_is_allowed_adr0041
 def test_a_transaction_below_the_confirmation_threshold_blocks_t207(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, which: str
 ) -> None:
-    """A wallet transaction with fewer than `CONFIRMATIONS` blocks the report (ADR 0041 §5, T-207): a
+    """A wallet transaction with fewer than `DEFAULT_CONFIRMATIONS`, the threshold until the user sets one,
+    blocks the report (ADR 0041 §5, T-207): a
     spend's, and a linked output's. One with exactly that many doesn't."""
     _, ledger = db
     buy = chain.bought()
-    shallow = Chain.TIP_HEIGHT - CONFIRMATIONS + 2  # CONFIRMATIONS - 1
+    shallow = Chain.TIP_HEIGHT - DEFAULT_CONFIRMATIONS + 2  # DEFAULT_CONFIRMATIONS - 1
     if which == "link":
         chain.conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (shallow, h(1)))
         spend = chain.spend(height=Chain.TIP_HEIGHT)
@@ -673,8 +688,63 @@ def test_a_spend_with_exactly_the_threshold_doesnt_block_t207(
 ) -> None:
     _, ledger = db
     chain.bought()
-    chain.spend(height=Chain.TIP_HEIGHT - CONFIRMATIONS + 1)
+    chain.spend(height=Chain.TIP_HEIGHT - DEFAULT_CONFIRMATIONS + 1)
     assert ledger.run().unchecked == ()
+
+
+def test_the_default_threshold_is_six_t207() -> None:
+    assert DEFAULT_CONFIRMATIONS == 6
+
+
+@pytest.mark.parametrize("which", ["spend", "link"])
+def test_a_lower_threshold_lets_a_shallower_transaction_through_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, which: str
+) -> None:
+    """The user's threshold is the one used (T-207): at 3, a spend's or a link's transaction with 3
+    confirmations doesn't block, and one with 2 does."""
+    conn, ledger = db
+    settings.set_confirmations(conn, 3)
+    buy = chain.bought()
+    three = Chain.TIP_HEIGHT - 2
+    if which == "link":
+        conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (three, h(1)))
+        spend = chain.spend(height=Chain.TIP_HEIGHT)
+    else:
+        spend = chain.spend(height=three)
+    named = buy if which == "link" else spend
+    assert not _unconfirmed(ledger.run(), named)
+    settings.set_confirmations(conn, 4)
+    assert _unconfirmed(ledger.run(), named)
+
+
+@pytest.mark.parametrize("which", ["spend", "link"])
+def test_a_higher_threshold_blocks_a_transaction_the_default_lets_through_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, which: str
+) -> None:
+    """At 10, a spend's or a link's transaction with 6 confirmations blocks (T-207); with 10 it doesn't."""
+    conn, ledger = db
+    buy = chain.bought()
+    six = Chain.TIP_HEIGHT - 5
+    if which == "link":
+        conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (six, h(1)))
+        spend = chain.spend(height=Chain.TIP_HEIGHT)
+    else:
+        spend = chain.spend(height=six)
+    named = buy if which == "link" else spend
+    assert not _unconfirmed(ledger.run(), named)  # the default, 6
+    settings.set_confirmations(conn, 10)
+    assert _unconfirmed(ledger.run(), named)
+    ten = Chain.TIP_HEIGHT - 9
+    conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (ten, h(1) if which == "link" else h(2)))
+    assert not _unconfirmed(ledger.run(), named)
+
+
+def _unconfirmed(run: Run, event: int) -> bool:
+    """Whether the run blocks `event` as unconfirmed. A link's test spends the coin at the tip, so that
+    spend blocks too, whatever the threshold."""
+    blocked = Unchecked(event, "unconfirmed") in run.unchecked
+    assert blocked == (Unchecked(event, "unconfirmed") in run.blocking)
+    return blocked
 
 
 def test_a_spend_without_its_transaction_leaves_its_wallet_out_and_blocks_adr0041(
@@ -1220,3 +1290,75 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(
     assert len(wallet_txs(run)) == 1
     assert run.result.replay_stopped == f"tx{spend}"  # the engine's wallet transaction
     assert run.replay_stopped == str(spend)
+
+
+class ChainNode:
+    """A node holding `Chain`'s blocks, which answers `getrawtransaction` from `known` (#372)."""
+
+    def __init__(self, known: dict[str, Tx]) -> None:
+        self.known = known
+
+    def call(self, method: str, params: Any = ()) -> Any:
+        if method == "getblockchaininfo":
+            return {"initialblockdownload": False, "blocks": Chain.TIP_HEIGHT, "headers": Chain.TIP_HEIGHT}
+        if method == "getbestblockhash":
+            return h(10_000 + Chain.TIP_HEIGHT)
+        if method == "getblockheader":
+            height = int(params[0], 16) - 10_000
+            prev = {"previousblockhash": h(10_000 + height - 1)} if height else {}
+            return {
+                "hash": params[0],
+                "height": height,
+                "confirmations": Chain.TIP_HEIGHT - height + 1,
+                **prev,
+            }
+        if method == "getrawtransaction":
+            return core_json(self.known[params[0]])
+        raise AssertionError(method)
+
+
+def test_after_a_sync_a_wallet_spend_is_traced_not_blocked_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """With nothing cached by the graph view, the spend blocks (`no_transaction`), leaving its wallet
+    out; the sync caches the transactions the spend and the buy's link name (#372), and the spend is
+    then traced, on the linked coin."""
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    known = {txid: cc.cached_txs(conn, txid)[0] for txid in (h(1), h(2))}
+    conn.execute("DELETE FROM tx_cache")  # as if the graph view had never opened them
+    before = ledger.run()
+    assert Unchecked(spend, "no_transaction") in before.unchecked and wallet_txs(before) == []
+    result = chain_sync.sync(ChainNode(known), conn, [])
+    assert result.named is not None and result.named.cached == 2
+    after = ledger.run()
+    assert (after.unchecked, after.blocking) == ((), ())
+    (wtx,) = wallet_txs(after)
+    assert wtx.txid == h(2)
+
+
+def test_a_spend_cached_without_its_spent_outputs_is_completed_by_a_sync_and_traced_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The graph view had cached both transactions as Core sent them, without their spent outputs: the
+    ledger can't use them (`no_transaction`) until a sync asks for them again and completes the rows
+    in place (#372), and the spend is then traced."""
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    known = {txid: cc.cached_txs(conn, txid)[0] for txid in (h(1), h(2))}
+    conn.execute("DELETE FROM tx_cache")
+    for t, height in ((known[h(1)], 100), (known[h(2)], 150)):
+        inputs = tuple(TxIn(i.prevout, i.sequence) for i in t.inputs)
+        partial = Tx(t.txid, t.blockhash, t.confirmations, t.block_time, inputs, t.outputs)
+        cc.put_tx(conn, partial, height, chain.tip)
+    before = ledger.run()
+    assert Unchecked(spend, "no_transaction") in before.unchecked and wallet_txs(before) == []
+    result = chain_sync.sync(ChainNode(known), conn, [])
+    assert result.named is not None and result.named.cached == 2
+    assert [cc.cached_txs(conn, txid) for txid in (h(1), h(2))] == [[known[h(1)]], [known[h(2)]]]
+    after = ledger.run()
+    assert (after.unchecked, after.blocking) == ((), ())
+    (wtx,) = wallet_txs(after)
+    assert wtx.txid == h(2)
