@@ -820,15 +820,16 @@ class _Engine:
         )
 
     def _crossed(self, event: WalletTx | Received, recorded: Mapping[str, tuple[datetime, str]]) -> None:
-        """Block a chain event an off-chain event of an account it touches ran before with a moment after
-        its block time (ADR 0046 §1): the caller's check missed that its ordering moment moved it past
-        that event. A defence in depth: `services/` blocks it first."""
+        """Block a chain event an off-chain event of an account it touches ran before with a moment at or
+        after its block time (ADR 0046 §1; at an equal moment the chain event comes first): the caller's
+        check missed that its ordering moment moved it past that event. A defence in depth: `services/`
+        blocks it first."""
         if event.place is None:
             return
         start = event.place.block_time
         for account in sorted(_touched(event)):
             seen = recorded.get(account)
-            if seen is not None and seen[0] > start:
+            if seen is not None and seen[0] >= start:
                 self._blocking.append(
                     Untraced(event.id, "chain_order", f"it runs after {seen[1]!r}, recorded after its block")
                 )

@@ -131,8 +131,11 @@ def test_coins_one_transaction_pays_come_in_their_canonical_rank_after_its_walle
 # chain event touches, recorded after the chain event's block time but run before it.
 
 
-def test_a_chain_event_run_after_an_off_chain_event_recorded_after_its_block_blocks() -> None:
-    withdrawal = Transfer("x", "ex", "w", DAY, NOON + timedelta(minutes=10), "withdrawal", 1_000)
+@pytest.mark.parametrize("minutes", [10, 0], ids=["after-its-block-time", "at-its-block-time"])
+def test_a_chain_event_run_after_an_off_chain_event_recorded_after_its_block_blocks(minutes: int) -> None:
+    """Recorded at or after the chain event's block time, the off-chain event should come after it (at an
+    equal moment the chain event is first), yet it ran before."""
+    withdrawal = Transfer("x", "ex", "w", DAY, NOON + timedelta(minutes=minutes), "withdrawal", 1_000)
     moved = placed(
         spend("s", NOON + timedelta(minutes=20)), NOON + timedelta(minutes=20), ChainPlace(100, 3, NOON)
     )
@@ -147,10 +150,10 @@ def test_a_chain_event_run_after_an_off_chain_event_recorded_after_its_block_blo
 
 @pytest.mark.parametrize(
     ("account", "minutes"),
-    [("w", 0), ("other", 10)],
-    ids=["recorded-at-the-block-time", "another-account"],
+    [("w", -1), ("other", 10)],
+    ids=["recorded-before-the-block-time", "another-account"],
 )
-def test_an_off_chain_event_at_the_block_time_or_of_another_account_doesnt_block(
+def test_an_off_chain_event_before_the_block_time_or_of_another_account_doesnt_block(
     account: str, minutes: int
 ) -> None:
     sale = Transfer("o", "ex", account, DAY, NOON + timedelta(minutes=minutes), "withdrawal", 1_000)
