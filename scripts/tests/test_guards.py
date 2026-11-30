@@ -93,7 +93,9 @@ class AgentGuardTests(unittest.TestCase):
     def test_allows_repository_make_targets_and_normal_commands(self):
         for cmd in ("make bootstrap", "make propose-js PKG=react@19.0.0 WORKSPACE=frontend DEV=1",
                     "make check BASE=origin/main", "make propose-py PKG='a==1'", "git log --oneline", "make",
-                    "make test", "make lint", "make e2e-tools", "make frontend", "make e2e"):
+                    "make test", "make lint", "make e2e-tools", "make frontend", "make e2e",
+                    "make mutation", "make mutation MUTANTS=coinacct.tax.engine.*",
+                    "make mutation 'MUTANTS=coinacct.doxx.*'"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.bash(cmd), 0)
 
@@ -102,6 +104,10 @@ class AgentGuardTests(unittest.TestCase):
         for cmd in ("make -f /tmp/x.mk help", "make -C /other/repo help", "make --eval='x:' help",
                     "make propose-py SFW=/usr/bin/env PKG=x==1", "make toolchain TOOLBIN=/tmp",
                     "make -f x help | true", "make install",
+                    # #499: MUTANTS takes mutmut name patterns only, and only MUTANTS does.
+                    "make mutation 'MUTANTS=x;touch /tmp/p'", "make mutation MUTANTS=a/b",
+                    "make mutation MUTANTS=", "make mutation 'MUTANTS=$(shell id)'",
+                    "make mutation PKG=a*",
                     # Round 2: wrappers, environment prefixes and changing directory first.
                     "env make -f /tmp/x.mk help", "command make -f x help", "(make -f /tmp/x.mk help)",
                     "SYS_PYTHON=true make bootstrap", "MAKEFILES=/tmp/x.mk make help", "PATH=/tmp/evil:$PATH make help",

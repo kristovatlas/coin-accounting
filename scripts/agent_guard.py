@@ -43,9 +43,13 @@ def veracrypt_mounted() -> bool:
 # Only these repository targets, with only these variables, count as "via make".
 # No -f/-C/--eval, no other options, no SFW=/TOOLBIN=/PATH= overrides (PR #7 review).
 MAKE_TARGETS = {"help", "toolchain", "test-tools", "propose-js", "propose-py", "bootstrap", "audit", "check",
-                "test", "lint", "e2e-tools", "frontend", "e2e"}
+                "test", "lint", "e2e-tools", "frontend", "e2e", "mutation"}
 MAKE_VARS = {"PKG", "DEV", "BASE", "WORKSPACE"}
 _SAFE_VALUE = re.compile(r"^[A-Za-z0-9@._/+=:-]*$")
+# `make mutation MUTANTS=…` takes mutmut name patterns (#499): dotted module names and `*` only,
+# so no `/`, `=` or anything a shell or make would treat specially beyond the glob, which the
+# target turns off (`set -f`).
+_MUTANTS_VALUE = re.compile(r"^[A-Za-z0-9._*]+$")
 # Variables that change what make runs or which interpreter verifies the toolchain.
 DANGEROUS_VARS = {"MAKEFILES", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "PATH", "SYS_PYTHON", "SFW", "TOOLBIN",
                   "PNPM", "UV", "SHELL", "BASH_ENV", "ENV",
@@ -77,6 +81,8 @@ def check_make(command: str) -> list[str]:
                     continue
                 key, eq, val = arg.partition("=")
                 if eq and key in MAKE_VARS and _SAFE_VALUE.match(val):
+                    continue
+                if eq and key == "MUTANTS" and _MUTANTS_VALUE.match(val):
                     continue
                 problems.append("make with arguments outside the repository targets")
                 break

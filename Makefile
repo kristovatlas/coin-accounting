@@ -222,6 +222,13 @@ test: require-toolchain ## Run the backend tests with coverage (socket guard on;
 	  fi; \
 	done
 
+.PHONY: mutation
+mutation: require-toolchain ## Mutation-test tax/ and doxx/ with mutmut (ENGINEERING §3.4; config in pyproject.toml). Limit a run: MUTANTS='coinacct.tax.engine.*'
+	@# Mutated copies go to mutants/ (gitignored); results are kept there, so a rerun resumes.
+	@# `set -f`: MUTANTS holds mutmut name patterns, not file names, so the shell mustn't glob them.
+	set -f; "$(ROOT)/.venv/bin/mutmut" run $$MUTANTS
+	"$(ROOT)/.venv/bin/mutmut" results
+
 .PHONY: lint
 lint: require-toolchain ## Lint, format check and strict typing for the backend and test harness (ruff, mypy --strict)
 	"$(ROOT)/.venv/bin/ruff" check backend e2e/harness
