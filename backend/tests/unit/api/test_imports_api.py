@@ -148,11 +148,31 @@ def test_accounts_are_listed_and_added(world: World) -> None:
         "entity_id": exchange,
         "standing_method": None,
         "automatic": True,
+        "issues_1099da": False,
     }
     broker = {"name": "Broker", "kind": "custodial", "entity_id": exchange, "automatic": False}
     manual = world.post("/api/tax-accounts", broker).json()["id"]
     (listed,) = [a for a in world.get("/api/accounts").json()["tax_accounts"] if a["id"] == manual]
     assert listed["automatic"] is False
+    # whether the exchange issues Form 1099-DA, which sets its sales' Form 8949 box (PLAN §2, ADR 0011, T-510)
+    reporting = {
+        "name": "Reporting broker",
+        "kind": "custodial",
+        "entity_id": exchange,
+        "issues_1099da": True,
+    }
+    reported = world.post("/api/tax-accounts", reporting).json()["id"]
+    (listed,) = [a for a in world.get("/api/accounts").json()["tax_accounts"] if a["id"] == reported]
+    assert (listed["issues_1099da"], listed["automatic"]) == (True, True)
+    before = world.get("/api/accounts").json()["tax_accounts"]
+    for wrong in (
+        {"name": "Cold", "kind": "self_custody", "issues_1099da": True},  # only a broker issues one
+        {"name": "B", "kind": "custodial", "entity_id": exchange, "issues_1099da": "yes"},
+        {"name": "B", "kind": "custodial", "entity_id": exchange, "issues_1099da": 1},
+    ):
+        refused = world.post("/api/tax-accounts", wrong)
+        assert (refused.status, refused.json()) == (422, {"error": "invalid request"}), wrong
+    assert world.get("/api/accounts").json()["tax_accounts"] == before  # nothing was stored
     # a self-custody wallet's lots follow the coins it spends (ADR 0041 §2): never chosen by hand
     before = world.get("/api/accounts").json()["tax_accounts"]
     refused = world.post("/api/tax-accounts", {"name": "Cold", "kind": "self_custody", "automatic": False})
@@ -343,6 +363,12 @@ def test_the_runtime_serves_imports_and_connects_them_to_the_chain_jobs(tmp_path
     # and the event routes
     assert call(rt.app, "GET", "/api/events", headers=auth).json() == {"events": []}
     assert call(rt.app, "GET", "/api/ledger", headers=auth).json()["allocations"] == []
+    # and the report routes: the new wallet has no tracking start yet, so every report waits for one
+    assert call(rt.app, "GET", "/api/reports/summary?year=2025", headers=auth).json() == {
+        "blocked": [{"kind": "untraced", "account": wallet.json()["id"], "reason": "no_tracking_start"}],
+        "stale": [],
+        "automatic": [],
+    }
     assert call(rt.app, "GET", "/api/prices", headers=auth).json() == {"currency": "USD", "prices": []}
     assert call(rt.app, "GET", "/api/prices/status", headers=auth).json() == {
         "last_refresh": None,

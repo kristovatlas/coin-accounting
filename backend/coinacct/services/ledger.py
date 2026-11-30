@@ -24,6 +24,11 @@ run (THREAT_MODEL T-501, T-507, T-508).
   ones, which a report shows with a warning, since the user's identification wasn't used.
 - **Methods.** An account's standing order of FIFO is passed on; a standing order of specific
   identification, or none, leaves FIFO, the engine's only standing method and the statutory fallback.
+- **Reorgs.** The run lists the stored events whose txid a reorg removed and the review queue still
+  holds (`storage.chain_cache.pending_review`, read in the same snapshot; T-207, T-506): they block
+  reports (`services.reports`) until the user checks them.
+- **Holdings as of a date** (`run_upto`): the engine's run of the same input up to that tax date, with
+  the same methods and coin-traced wallets, so the choices the whole run dropped as stale stay dropped.
 - **Coin-traced wallets** (ADR 0041; `traced_wallets`). The engine can't tell a self-custody account
   from an exchange's, so every self-custody account goes to it in `wallets`, with its tracking start
   (none: the engine blocks it, `no_tracking_start`, §3). Its lots follow its coins, from the chain
@@ -75,7 +80,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
@@ -123,7 +128,9 @@ __all__ = [
     "automatic_accounts",
     "engine_events",
     "ignored_choices",
+    "named",
     "refused",
+    "run_upto",
     "standing_methods",
     "traced_wallets",
 ]
@@ -564,6 +571,9 @@ class Run:
     stale: tuple[int, ...]  # events whose stored choice went stale and took the standing method: warn
     traced: tuple[int, ...] = ()  # wallet spends whose stored choice wasn't used: the coins identify lots
     unchecked: tuple[Unchecked, ...] = ()  # what the ledger's own chain checks block (`traced_wallets`)
+    tax_accounts: tuple[accounts.TaxAccount, ...] = ()  # from the same snapshot: kinds and methods
+    reorged: tuple[int, ...] = ()  # events whose txid a reorg removed, still in the review queue
+    wallets: Mapping[str, Wallet] | None = None  # the coin-traced wallets the run passed the engine
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -574,20 +584,27 @@ class Run:
     def blocking(self) -> tuple[Blocking, ...]:
         """What blocks a report: the engine's, a wallet transaction's named by its leaving event, then
         the ledger's own checks."""
-        return (
-            tuple(
-                replace(b, event=b.event.removeprefix(_TX)) if isinstance(b, Untraced) else b
-                for b in self.result.blocking
-            )
-            + self.unchecked
-        )
+        return named(self.result).blocking + self.unchecked
 
     @property
     def replay_stopped(self) -> str | None:
         """The event the late choices' replay stopped at (ADR 0040), as `blocking` names it: a wallet
         transaction's by its leaving event."""
-        stopped = self.result.replay_stopped
-        return None if stopped is None else stopped.removeprefix(_TX)
+        return named(self.result).replay_stopped
+
+
+def named(result: Result) -> Result:
+    """`result` with what it names by a wallet transaction's engine id (its blocks and the event the
+    replay stopped at) named by that transaction's leaving event, as the stored events are."""
+    stopped = result.replay_stopped
+    return replace(
+        result,
+        blocking=tuple(
+            replace(b, event=b.event.removeprefix(_TX)) if isinstance(b, Untraced) else b
+            for b in result.blocking
+        ),
+        replay_stopped=None if stopped is None else stopped.removeprefix(_TX),
+    )
 
 
 class Ledger:
@@ -609,6 +626,7 @@ class Ledger:
                 except events.EventError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
                 tax_accounts = accounts.tax_accounts(reader)
+                queued = chain_cache.pending_review(reader)
                 methods = standing_methods(tax_accounts)
                 automatic = automatic_accounts(tax_accounts)
                 try:
@@ -635,7 +653,30 @@ class Ledger:
                 ignored.add(event_id)  # the stale choice takes the standing method, and is listed
                 stale.add(event_id)
                 continue
-            return Run(inputs, result, tuple(sorted(unused)), tuple(sorted(stale)), follow, traced.unchecked)
+            reorged = tuple(sorted(s.id for s in stored if s.event.txid in queued))
+            return Run(
+                inputs,
+                result,
+                tuple(sorted(unused)),
+                tuple(sorted(stale)),
+                follow,
+                traced.unchecked,
+                tuple(tax_accounts),
+                reorged,
+                traced.wallets,
+            )
+
+
+def run_upto(run: Run, as_of: date) -> Result:
+    """The engine's run of `run`'s input up to `as_of` (by tax date: the input is in that order), with
+    the same methods and coin-traced wallets. The engine applies events in order, so a prefix of an
+    input it accepted is accepted too; a refusal anyway is the fixed message `refused` gives."""
+    try:
+        return engine.run(
+            [e for e in run.inputs if e.on <= as_of], standing_methods(run.tax_accounts), run.wallets
+        )
+    except engine.EngineError as e:
+        raise refused(e) from None
 
 
 def _read_wallets(

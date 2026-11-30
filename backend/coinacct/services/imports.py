@@ -387,11 +387,22 @@ class Imports:
             return accounts.add_entity(self._writer, name, kind)
 
     def add_tax_account(
-        self, name: str, kind: accounts.AccountKind, *, entity_id: int | None = None, automatic: bool = True
+        self,
+        name: str,
+        kind: accounts.AccountKind,
+        *,
+        entity_id: int | None = None,
+        automatic: bool = True,
+        issues_1099da: bool = False,
     ) -> int:
         with _db_errors():
             return accounts.add_tax_account(
-                self._writer, name, kind, entity_id=entity_id, automatic=automatic
+                self._writer,
+                name,
+                kind,
+                entity_id=entity_id,
+                automatic=automatic,
+                issues_1099da=issues_1099da,
             )
 
     def add_client(self, name: str, kind: accounts.ClientKind) -> int:
