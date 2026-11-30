@@ -103,7 +103,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from itertools import islice
@@ -284,6 +284,7 @@ class Unchecked:
 CoinCheck = Literal[
     "no_transaction",
     "cache_mismatch",
+    "unscanned_output",
     "unconfirmed",
     "other_method",
     "identical_outputs",
@@ -299,8 +300,9 @@ class UncheckedCoin:
     run. `no_transaction`: the chain cache has no usable copy of it in the block the chain sync saw it
     in, or its position there isn't known yet (the next sync caches it, `services.named_txs`).
     `cache_mismatch`: the cached copy contradicts the sync's rows (another block or height, an output
-    twice, other sats or script, or an output paying the wallet that no row records); a cached copy
-    never changes, so no sync mends it (T-408). `unconfirmed`: it has fewer
+    twice, other sats or script); a cached copy never changes, so no sync mends it (T-408).
+    `unscanned_output`: it pays the wallet an output the scan hasn't recorded (its script not scanned
+    yet, or from a later start height), a coin the run would miss. `unconfirmed`: it has fewer
     confirmations than the user's threshold (ADR 0041 §5, T-207). `other_method`: the wallet's standing
     method isn't one tracing supports (ADR 0041 §3). `identical_outputs`: two of its outputs
     share value and script, so the canonical order can't tell which draws which lots (§2.3).
@@ -360,6 +362,7 @@ class Traced:
     places: Mapping[int, ChainPlace] = field(default_factory=dict)
     moments: Mapping[int, datetime] = field(default_factory=dict)
     received: tuple[Received, ...] = ()  # the coins received from outside (ADR 0041 §4, `_receipts`)
+    linked_txids: frozenset[str] = frozenset()  # every link's txid, checked or not
     # the wallet transactions no stored event names, with no leaving event (ADR 0041 §2, `_unnamed`)
     unnamed: tuple[WalletTx, ...] = ()
 
@@ -459,12 +462,15 @@ def traced_wallets(
         for place, moment in (order.received[key],)
         for vout, sats, rank in r.coins
     )
+    linked = frozenset(h.link.txid for held in links.values() for h in held)
     unnamed_txs = tuple(
         _unnamed_tx(key, u, *order.received[key], chain)
         for key, u in sorted(unnamed.items())
         if key in order.received
     )
-    return Traced(wallets, coins, spends, chain.owners, blocked, places, moments, received, unnamed_txs)
+    return Traced(
+        wallets, coins, spends, chain.owners, blocked, places, moments, received, linked, unnamed_txs
+    )
 
 
 def _unnamed_tx(key: str, u: _Unnamed, place: ChainPlace, moment: datetime, chain: Chain) -> WalletTx:
@@ -540,13 +546,14 @@ def _receipts(
         groups.setdefault((r.txid, r.account), []).append(r)
     out: dict[str, _Receipt] = {}
     for (txid, account), every in sorted(groups.items()):
-        rs = [r for r in every if r.sats > 0]  # a zero-value output is no coin (§3): nothing to check
+        # a zero-value output is no coin (§3), and a linked one is its link's (§4): nothing to check
+        rs = [r for r in every if r.sats > 0 and f"{txid}:{r.vout}" not in linked]
         if not rs:
             continue
         method = account in chain.other_method  # a wallet tracing can't follow: its coins from outside block
         if not method and (account in blocks.left_out or account not in started):
             continue
-        tx = _vouched(txid, rs, account, chain)
+        tx = _vouched(txid, rs, account, chain, linked)
         if isinstance(tx, str):
             blocks.add(UncheckedCoin(account, txid, tx), account)
             continue
@@ -556,9 +563,7 @@ def _receipts(
             continue
         ranks = _ranks(tx)
         coins = sorted(  # a provably unspendable output is burned, never a coin (§3)
-            (r.vout, r.sats, ranks[r.vout])
-            for r in rs
-            if f"{txid}:{r.vout}" not in linked and r.sats > 0 and not tx.outputs[r.vout].unspendable
+            (r.vout, r.sats, ranks[r.vout]) for r in rs if not tx.outputs[r.vout].unspendable
         )
         if not coins:  # no coin, or every one linked: nothing to trace, so nothing blocks on it
             continue
@@ -641,26 +646,32 @@ def _spends_own(tx: Tx, r: Spending, owners: Mapping[str, int]) -> bool:
 
 
 def _vouched(
-    txid: str, rs: Sequence[Receipt], account: int, chain: Chain
-) -> Tx | Literal["no_transaction", "cache_mismatch"]:
+    txid: str, rs: Sequence[Receipt], account: int, chain: Chain, linked: Set[str]
+) -> Tx | Literal["no_transaction", "cache_mismatch", "unscanned_output"]:
     """The received transaction's one cached copy, if it bears out the sync's rows; else why not: it
     isn't cached whole, or positioned, yet (`no_transaction`, the next sync's), or the copy contradicts
-    the rows (`cache_mismatch`: another block or height, an output twice, other sats or script, or an
-    output paying the wallet that no row records). A cached copy
+    the rows (`cache_mismatch`: another block or height, an output twice, other sats or script); or it
+    pays the wallet an output no row records (`unscanned_output`: a script added after the scan passed
+    that block, or one not scanned yet; the next sync, or an earlier start height, records it). A cached copy
     never changes, so no sync mends that: the remedy is removing the cache (T-207, T-408)."""
     copies = chain.txs.get(txid, ())
     tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
     if tx is None or txid not in chain.places:
         return "no_transaction"
     height = chain.places[txid][0]
-    paid = {n for n, o in enumerate(tx.outputs) if o.sats > 0 and chain.owners.get(o.script_hex) == account}
     if (
         any(r.blockhash != tx.blockhash or r.height not in {None, height} for r in rs)
         or len({r.vout for r in rs}) != len(rs)
         or any(not _recorded_output(tx, r, account, chain.owners) for r in rs)
-        or {r.vout for r in rs} != paid  # an output paying the wallet with no row: a coin it'd miss
     ):
         return "cache_mismatch"
+    paid = {
+        n
+        for n, o in enumerate(tx.outputs)
+        if o.sats > 0 and chain.owners.get(o.script_hex) == account and f"{txid}:{n}" not in linked
+    }
+    if {r.vout for r in rs} != paid:  # an output paying the wallet the scan hasn't recorded: a coin it'd miss
+        return "unscanned_output"
     return tx
 
 
@@ -1229,8 +1240,9 @@ class Run:
     txids: Mapping[int, str] = field(default_factory=dict)  # each stored event's txid, where it has one
     time_zone: str = settings.DEFAULT_TIME_ZONE  # the zone the tax dates were taken in, same snapshot
     confirmations: int = DEFAULT_CONFIRMATIONS  # the threshold the chain checks used, same snapshot
-    # txids a reorg removed, still in the review queue, that no stored event names: a received coin's,
-    # or a link's; what was built on them can't be told any more, so they block (T-506, ADR 0041 §5)
+    # txids a reorg removed, still in the review queue, that no stored event names but the run depends
+    # on: a coin a wallet received or spent (m0019), or a link's; what was built on them can't be told
+    # any more, so they block (T-506, ADR 0041 §5). Others queued (a graph-only one) don't.
     reorged_txids: tuple[str, ...] = ()
 
     @property
@@ -1285,6 +1297,7 @@ class Ledger:
                     raise ImportRefused(str(e)) from None
                 tax_accounts = accounts.tax_accounts(reader)
                 queued = chain_cache.pending_review(reader)
+                wallet_queued = chain_cache.wallet_review(reader)
                 methods = standing_methods(tax_accounts)
                 automatic = automatic_accounts(tax_accounts)
                 try:
@@ -1313,7 +1326,9 @@ class Ledger:
                 continue
             reorged = tuple(sorted(s.id for s in stored if s.event.txid in queued))
             txids = {s.id: s.event.txid for s in stored if s.event.txid is not None}
-            unnamed = tuple(sorted(queued - set(txids.values())))
+            # a queued txid the run depends on: a coin a wallet received or spent, or a link's
+            depends = (wallet_queued | traced.linked_txids) & queued
+            unnamed = tuple(sorted(depends - set(txids.values())))
             return Run(
                 inputs,
                 result,

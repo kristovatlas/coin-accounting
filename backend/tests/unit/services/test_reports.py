@@ -158,7 +158,8 @@ def test_a_reorged_events_block_is_listed_with_the_engines(db: tuple[sqlite3.Con
     assert out.report == service.Blocked((service.Reorged(bought),))
     assert (out.stale, out.automatic) == ((), ())
     # a queued txid no event names (a received coin's, or a link's) blocks too (ADR 0041 §5)
-    conn.execute("INSERT INTO review_queue (txid) VALUES (?)", ("cd" * 32,))
+    conn.execute("INSERT INTO review_queue (txid) VALUES (?)", ("ab" * 32,))  # no wallet's: no block
+    conn.execute("INSERT INTO review_queue (txid, wallet) VALUES (?, 1)", ("cd" * 32,))
     again = Reports(ledger).summary(2025)
     assert again.report == service.Blocked((service.Reorged(bought), service.ReorgedTx("cd" * 32)))
 

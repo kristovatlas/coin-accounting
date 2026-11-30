@@ -20,7 +20,7 @@ from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
 from coinacct.storage import tracing as tr
-from coinacct.storage.chain_state import record_chain
+from coinacct.storage.chain_state import Tip, record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
 from coinacct.tax.engine import ChainPlace, Received, UnknownBasis, Untraced
@@ -532,15 +532,17 @@ def test_a_receipt_isnt_blocked_by_another_wallets_event_its_transaction_also_pa
     assert [r.outpoint for r in received(run)] == [f"{h(50)}:0", f"{h(51)}:0"]
 
 
-def test_an_output_paying_the_wallet_that_no_row_records_blocks_as_cache_damage_t207(
+def test_an_output_paying_the_wallet_that_no_row_records_blocks_t207(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """Two outputs pay the wallet, but the sync's rows hold one: the other coin would neither draw
-    from the pool nor block, so the transaction can't be trusted."""
+    """Two outputs pay the wallet, but the scan recorded one (its other script was added since, say):
+    the other coin would neither draw from the pool nor block, so the transaction blocks, as a scan
+    gap the next sync or an earlier start height mends, not as cache damage."""
     conn, ledger = db
-    receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, WALLET_SCRIPT, KEYHASH)))
-    conn.execute("DELETE FROM activity WHERE txid = ? AND n = 1", (h(50),))
-    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "cache_mismatch"),)
+    second = "0014" + "55" * 20
+    receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)))
+    ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "unscanned_output"),)
 
 
 def test_a_row_naming_another_script_of_the_same_wallet_blocks_as_cache_damage_t207(
@@ -562,3 +564,66 @@ def test_a_zero_value_output_doesnt_block_while_its_transaction_isnt_cached(
     _conn, ledger = db
     receive(chain, outputs=(TxOut(0, WALLET_SCRIPT, KEYHASH), TxOut(8_990, STRANGER, KEYHASH)), cached=False)
     assert ledger.run().unchecked == ()
+
+
+def test_a_reorged_out_receipt_blocks_every_report_t506(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Its pool draw can't be told any more (ADR 0041 §5): the queue marks it as the wallet's (m0019)."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(chain)
+    cc.invalidate_above(conn, cc_tip(119))
+    assert ledger.run().reorged_txids == (h(50),)
+
+
+def test_a_reorged_transaction_the_run_doesnt_depend_on_doesnt_block_t506(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """One only cached (the graph view's), and a received coin's funding transaction: not the wallet's."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    chain.tx(
+        h(55),
+        130,
+        ARRIVED,
+        ((Outpoint(h(98), 0), TxOut(9_000, STRANGER, KEYHASH)),),
+        (TxOut(8_990, STRANGER, KEYHASH),),
+    )
+    cc.invalidate_above(conn, cc_tip(125))
+    assert h(55) in cc.pending_review(conn)
+    assert ledger.run().reorged_txids == ()
+
+
+def test_a_reorged_out_links_transaction_blocks_every_report_t506(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A link names a coin whose transaction a reorg removed: no wallet activity marks it, but the run
+    depends on it (ADR 0041 §5)."""
+    conn, ledger = db
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, ARRIVED, 2_000, D("5.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(56), 0, 2_000), at=AT)
+    conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (h(56),))  # unmarked, as a cached-only copy
+    assert ledger.run().reorged_txids == (h(56),)
+
+
+def test_a_linked_output_isnt_checked_as_a_receipt_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Its link accounts for the coin (§4): an output the scan hasn't recorded (no row at all) doesn't
+    block the wallet as a receipt when a link covers it; the other, unlinked coin is checked as one."""
+    conn, ledger = db
+    second = "0014" + "55" * 20
+    ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)))
+    bought = ARRIVED - timedelta(minutes=1)  # before its coin's block, so it doesn't cross it (ADR 0046)
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, 3_000, D("5.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(50), 1, 3_000), at=AT)
+    assert not [u for u in ledger.run().unchecked if isinstance(u, UncheckedCoin)]
+
+
+def cc_tip(height: int) -> Tip:
+    """The block at `height` on the cached chain, as a fork point."""
+    return Tip(h(10_000 + height), height)
