@@ -9,9 +9,11 @@ from hypothesis import strategies as st
 
 from coinacct.doxx.cospend import (
     COINJOIN_EQUAL_OUTPUTS,
+    COSPEND_LIMIT,
     Candidate,
     CoSpend,
     CoSpendInput,
+    Rejected,
     Suggestion,
     looks_like_coinjoin,
     suggest_cospend,
@@ -171,3 +173,53 @@ def test_suggestions_follow_the_rules_for_any_transaction_t504(
     assert found.withheld == expected
     if expected is None and owners:
         assert {s.script_hex for s in found.suggestions} == unrecorded
+
+
+# --- Remembered rejections (ADR 0047) ---------------------------------------------------------------
+
+S1 = STRANGER.script_hex or ""
+S2 = STRANGER_2.script_hex or ""
+
+
+def test_a_rejected_owner_is_named_with_its_rejection_and_the_others_stay_choices_adr0047() -> None:
+    found = suggest_cospend(
+        [EXCHANGES, MINE, STRANGER, STRANGER_2], PLAIN, None, confirmed=True, rejected={S1: {EXCHANGE: 11}}
+    )
+    first, second = found.suggestions
+    assert (first.script_hex, first.rejected, first.all_rejected) == (S1, (Rejected(EXCHANGE, 11),), False)
+    assert (second.script_hex, second.rejected, second.all_rejected) == (S2, (), False)
+    assert found.candidates == (Candidate(ME, (7,)), Candidate(EXCHANGE, ()))  # every one, as before
+
+
+def test_a_suggestion_whose_every_candidate_is_rejected_is_still_returned_marked_adr0047() -> None:
+    found = suggest_cospend(
+        [EXCHANGES, MINE, STRANGER], PLAIN, None, confirmed=True, rejected={S1: {ME: 2, EXCHANGE: 3}}
+    )
+    (only,) = found.suggestions
+    assert only.rejected == (Rejected(ME, 2), Rejected(EXCHANGE, 3))
+    assert only.all_rejected is True
+
+
+def test_a_rejection_of_an_owner_not_among_the_candidates_isnt_shown() -> None:
+    found = suggest_cospend([MINE, STRANGER], PLAIN, None, confirmed=True, rejected={S1: {EXCHANGE: 3}})
+    assert found.suggestions == (Suggestion(S1, "bcrt1qstranger"),)
+
+
+def test_a_withheld_transaction_withholds_whatever_was_rejected() -> None:
+    found = suggest_cospend([MINE, STRANGER], PLAIN, True, confirmed=True, rejected={S1: {ME: 2}})
+    assert (found.suggestions, found.withheld) == ((), "mixing_flag")
+
+
+def test_past_the_limit_nothing_is_listed_only_the_reason_t205() -> None:
+    many = {f"{i:04x}": {ME: i} for i in range(COSPEND_LIMIT + 1)}  # more rejections than the limit
+    assert suggest_cospend([MINE, STRANGER], PLAIN, None, confirmed=True, rejected=many) == CoSpend(
+        (), (), "too_many"
+    )
+    # the suggestions, candidates and rejections shown count together
+    inputs = [MINE] + [CoSpendInput(f"0014{i:040x}", None, None, None) for i in range(COSPEND_LIMIT // 2)]
+    rejected = {i.script_hex or "": {ME: n} for n, i in enumerate(inputs[1:], 1)}
+    assert suggest_cospend(inputs, PLAIN, None, confirmed=True, rejected=rejected).withheld == "too_many"
+    assert suggest_cospend(inputs, PLAIN, None, confirmed=True).withheld is None
+    at_limit = inputs[: COSPEND_LIMIT // 2]  # 1 candidate, 999 suggestions, 999 rejections: 1,999
+    found = suggest_cospend(at_limit, PLAIN, None, confirmed=True, rejected=rejected)
+    assert found.withheld is None and len(found.suggestions) == COSPEND_LIMIT // 2 - 1
