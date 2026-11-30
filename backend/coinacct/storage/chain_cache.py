@@ -245,6 +245,15 @@ def position(conn: sqlite3.Connection, txid: str, blockhash: str) -> int | None:
     return None if row is None or row[0] is None else int(row[0])
 
 
+def place(conn: sqlite3.Connection, txid: str, blockhash: str) -> tuple[int, int] | None:
+    """The cached transaction's block height and position in the block (ADR 0046 §1), or None if it
+    isn't cached there or its position isn't known yet."""
+    row = conn.execute(
+        "SELECT height, position FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
+    ).fetchone()
+    return None if row is None or row[1] is None else (int(row[0]), int(row[1]))
+
+
 def get_tx(conn: sqlite3.Connection, txid: str, blockhash: str) -> Tx | None:
     """The cached transaction, with its confirmations counted from the reference tip."""
     row = conn.execute(

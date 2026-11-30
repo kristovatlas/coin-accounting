@@ -265,6 +265,7 @@ def test_two_spends_naming_one_transaction_block_naming_each_event_adr0041(world
         (TxOut(990, "0014" + "33" * 20, "witness_v0_keyhash"),),
     )
     chain_cache.put_tx(world.db, tx, 150, tip)
+    chain_cache.put_position(world.db, tx.txid, tx.blockhash or "", 1, tip)  # as a sync records it
     world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
     first = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 500, usd="30.00", txid=tx.txid)
     second = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 490, usd="30.00", txid=tx.txid)
@@ -448,8 +449,11 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world
         (TxIn(Outpoint(funding.txid, 0), 0xFFFFFFFD, TxOut(1_000, script, keyhash)),),
         (TxOut(500, stranger, keyhash), TxOut(500, stranger, keyhash)),
     )
-    chain_cache.put_tx(world.db, funding, 100, tip)
-    chain_cache.put_tx(world.db, spending, 150, tip)
+    for cached, height in ((funding, 100), (spending, 150)):
+        chain_cache.put_tx(world.db, cached, height, tip)
+        chain_cache.put_position(
+            world.db, cached.txid, cached.blockhash or "", 1, tip
+        )  # as a sync records it
     exchange = ac.add_entity(world.db, "Another exchange", "exchange")
     x = ac.add_tax_account(world.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
     world.add("buy", x, "2023-12-31T12:00:00Z", 500, usd="1.00")

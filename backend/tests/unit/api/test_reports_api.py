@@ -95,6 +95,7 @@ class World:
         when = int(datetime.fromisoformat(at).timestamp())
         tx = Tx(f"{n:064x}", f"{100 + n:064x}", 800 - n, when, tuple(ins), tuple(outs))
         chain_cache.put_tx(self.db, tx, 100 + n, TIP)
+        chain_cache.put_position(self.db, tx.txid, tx.blockhash or "", 1, TIP)  # as a sync records it
         return tx
 
     def coin(self, event_id: int, at: str, sats: int) -> TxIn:

@@ -79,8 +79,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, timedelta
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
@@ -95,6 +95,7 @@ from coinacct.tax import tracing as engine_tracing
 from coinacct.tax.engine import (
     Acquisition,
     Allocation,
+    ChainPlace,
     Coin,
     Disposal,
     Event,
@@ -199,6 +200,8 @@ type Check = Literal[
     "fee_mismatch",
     "unpaid_output",
     "other_method",
+    "chain_order",
+    "chain_date",
 ]
 
 
@@ -219,10 +222,14 @@ class Unchecked:
     (§2); `other_method`, its wallet's recorded standing method isn't oldest-first (`specific`), which
     coin tracing doesn't support yet (§3, "Other methods"), so the wallet isn't traced and uses its own
     method, provisionally: each of its spends blocks, and so does each linked arrival into it and each
-    self-transfer into it from a traced wallet, so the wallet blocks whether or not it has spent yet."""
+    self-transfer into it from a traced wallet, so the wallet blocks whether or not it has spent yet.
+    `chain_order` and `chain_date` (ADR 0046 §1, `_ordered`): its ordering moment would reach the
+    stored event `other`, of an account its transaction touches, or fall on another date than its
+    block time (pushed there by the chain event `other`), so its account isn't traced in this run."""
 
     event: int
     reason: Check
+    other: int | None = None  # the other stored event a chain-order block names
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +241,9 @@ class Traced:
     spends: dict[int, Tx]  # each traced wallet's leaving event: the transaction it names
     owners: Mapping[str, int]  # each of the user's scripts: the self-custody account that owns it
     unchecked: tuple[Unchecked, ...]
+    # each traced spend's place in the chain, and its ordering moment (ADR 0046 §1, `_ordered`)
+    places: Mapping[int, ChainPlace] = field(default_factory=dict)
+    moments: Mapping[int, datetime] = field(default_factory=dict)
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
@@ -257,6 +267,9 @@ class Chain:
     owners: Mapping[str, int]
     other_method: frozenset[int] = frozenset()
     confirmations: int = DEFAULT_CONFIRMATIONS
+    # each named txid's one cached copy's block height and position, where known (ADR 0046 §5)
+    places: Mapping[str, tuple[int, int]] = field(default_factory=dict)
+    zone: tzinfo = UTC  # the user's time zone, for a chain event's tax date (ADR 0046 §1)
 
 
 def traced_wallets(
@@ -270,6 +283,7 @@ def traced_wallets(
     coin two cached spends name (T-207)."""
     unchecked: list[Unchecked] = []
     spends, left_out = _spends(stored, chain, unchecked)
+    spends, places, moments = _ordered(stored, spends, chain, unchecked, left_out)
     by_id = {s.id: s.event for s in stored}
     spent_txs = {tx.txid for tx in spends.values()}
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
@@ -302,7 +316,7 @@ def traced_wallets(
         for a in sorted(chain.self_custody - left_out)
     }
     blocked = tuple(sorted(unchecked, key=lambda u: (u.event, u.reason)))
-    return Traced(wallets, coins, spends, chain.owners, blocked)
+    return Traced(wallets, coins, spends, chain.owners, blocked, places, moments)
 
 
 def _spends(
@@ -331,7 +345,7 @@ def _spends(
             unchecked.append(Unchecked(s.id, "other_method"))
             continue
         tx = _one(chain.txs, e.txid)
-        if tx is None:
+        if tx is None or tx.txid not in chain.places:  # no place in the chain yet: the next sync's
             left_out.add(e.account)
             unchecked.append(Unchecked(s.id, "no_transaction"))
         else:
@@ -357,6 +371,82 @@ def _spends(
         if tx.confirmations < chain.confirmations:
             unchecked.append(Unchecked(i, "unconfirmed"))
     return spends, left_out
+
+
+def _ordered(
+    stored: Sequence[Stored],
+    spends: Mapping[int, Tx],
+    chain: Chain,
+    unchecked: list[Unchecked],
+    left_out: set[int],
+) -> tuple[dict[int, Tx], dict[int, ChainPlace], dict[int, datetime]]:
+    """The traced spends in chain order, each with its place and its ordering moment (ADR 0046 §1,
+    1b-block): the later of its block time and the previous one's moment. A spend whose moment would
+    pass an off-chain stored event of an account its transaction touches (`_crossed`), or fall on
+    another date in the user's time zone than its block time, blocks (`chain_order`, `chain_date`,
+    naming the other event), and its account is left out; the rest are ordered again without it, as
+    its spends now run at their recorded times. Each pass leaves out an account, so it ends."""
+    by_id = {s.id: s.event for s in stored}
+    while True:
+        live = {i: tx for i, tx in spends.items() if by_id[i].account not in left_out}
+        places = {i: _place(tx, chain) for i, tx in live.items()}
+        moments: dict[int, datetime] = {}
+        blocked: list[Unchecked] = []
+        last: tuple[datetime, int] | None = None
+        for i in sorted(live, key=lambda i: (places[i].height, places[i].position, i)):
+            start = places[i].block_time
+            at = start if last is None or last[0] <= start else last[0]
+            if at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date():
+                blocked.append(Unchecked(i, "chain_date", None if last is None else last[1]))
+            else:
+                crossed = _crossed(i, (start, at), live, stored, chain)
+                if crossed is not None:
+                    blocked.append(Unchecked(i, "chain_order", crossed))
+            moments[i] = at
+            last = (at, i)
+        if not blocked:
+            return live, places, moments
+        for u in blocked:
+            unchecked.append(u)
+            left_out.add(by_id[u.event].account)
+
+
+def _place(tx: Tx, chain: Chain) -> ChainPlace:
+    """A cached spend's place in the chain: its block's height, its position there, its block time."""
+    height, position = chain.places[tx.txid]
+    if tx.block_time is None:  # pragma: no cover - a confirmed, cached transaction has one
+        raise ImportRefused("the chain cache holds a transaction with no block time (T-207): sync again")
+    return ChainPlace(height, position, datetime.fromtimestamp(tx.block_time, UTC))
+
+
+def _crossed(
+    i: int, window: tuple[datetime, datetime], live: Mapping[int, Tx], stored: Sequence[Stored], chain: Chain
+) -> int | None:
+    """The first off-chain stored event (any event that isn't a traced spend) of an account spend `i`'s
+    transaction touches that would run before the spend though recorded at or after its block time: its
+    moment lies from the block time, included, to the ordering moment, excluded (ADR 0046 §1). At an
+    equal moment a chain event runs first (`engine_events`), so one at the ordering moment runs after the
+    spend, as it should. None if there is none."""
+    start, at = window
+    touched = _touched(next(s.event for s in stored if s.id == i), live[i], chain.owners)
+    crossed = [
+        (s.event.at, s.id)
+        for s in stored
+        if s.id not in live and start <= s.event.at < at and ({s.event.account, s.event.to} & touched)
+    ]
+    return min(crossed)[1] if crossed else None
+
+
+def _touched(e: events.Event, tx: Tx, owners: Mapping[str, int]) -> set[int | None]:
+    """The accounts a spend's transaction moves sats of or into: its own and its destination, and the
+    owners of the coins it spends and pays."""
+    accounts: set[int | None] = {e.account}
+    if e.to is not None:
+        accounts.add(e.to)
+    accounts |= {owners.get(i.spent.script_hex) for i in tx.inputs if i.spent is not None}
+    accounts |= {owners.get(o.script_hex) for o in tx.outputs}
+    accounts.discard(None)
+    return accounts
 
 
 def _into_other_method(stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]) -> None:
@@ -419,7 +509,9 @@ def _coins(
     return tuple(c for _, c in out)
 
 
-def _wallet_tx(s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced) -> WalletTx:
+def _wallet_tx(
+    s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced, place: ChainPlace | None
+) -> WalletTx:
     """A traced wallet's spend as its transaction (ADR 0041 §2, §6): every input, in vin order, with its
     owner among the user's accounts, and every output. An output of the user's is its owner's, and pays
     a self-transfer when it is the destination's; any other output pays the event (a deposit's, to its
@@ -445,7 +537,16 @@ def _wallet_tx(s: Stored, leaving: Disposal | Transfer, tx: Tx, traced: Traced) 
             account = None
         outputs.append(engine_tracing.Output(vout, o.sats, bytes.fromhex(o.script_hex), account, pays, kind))
     return WalletTx(
-        f"{_TX}{s.id}", leaving.account, leaving.on, leaving.at, tx.txid, inputs, tuple(outputs), leaving
+        f"{_TX}{s.id}",
+        leaving.account,
+        leaving.on,
+        leaving.at,
+        tx.txid,
+        inputs,
+        tuple(outputs),
+        leaving,
+        (),
+        place,
     )
 
 
@@ -499,9 +600,24 @@ def engine_events(
     out: list[Event] = []
     coins = {} if traced is None else traced.coins
     spends = {} if traced is None else traced.spends
-    for s in sorted(stored, key=lambda s: (s.event.at, s.id)):
+    places: Mapping[int, ChainPlace] = {} if traced is None else traced.places
+    moments: Mapping[int, datetime] = {} if traced is None else traced.moments
+
+    def order(s: Stored) -> tuple[datetime, tuple[int, ...], int]:
+        """A traced spend runs at its ordering moment, in chain order (ADR 0046 §1); an event at the same
+        moment of an account it touches has blocked it already (`_ordered`)."""
+        place = places.get(s.id)
+        if place is None:
+            return s.event.at, (1,), s.id
+        return moments[s.id], (0, place.height, place.position), s.id
+
+    for s in sorted(stored, key=order):
         e = s.event
-        on = e.at.astimezone(zone).date()
+        place = places.get(s.id)
+        # a traced spend's tax date is its block time's, and its moment the ordering moment (ADR 0046 §1)
+        moment = e.at if place is None else moments[s.id]
+        on = (e.at if place is None else place.block_time).astimezone(zone).date()
+        raw_at = None if place is None else place.block_time
         ident, account = str(s.id), str(e.account)
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
@@ -526,14 +642,25 @@ def engine_events(
         if e.kind in DISPOSALS:
             if e.usd is None:  # pragma: no cover - the storage layer requires the proceeds
                 raise engine.EngineError(f"event {ident!r}: a disposal names its proceeds")
-            leaving = Disposal(ident, account, on, e.at, e.kind, e.sats, e.usd, picks, identified_at)  # type: ignore[arg-type]
+            leaving = Disposal(
+                ident,
+                account,
+                on,
+                moment,
+                e.kind,  # type: ignore[arg-type]  # one of the engine's disposal kinds
+                e.sats,
+                e.usd,
+                picks,
+                identified_at,
+                raw_at,
+            )
         else:
             leaving = Transfer(
                 ident,
                 account,
                 str(e.to),
                 on,
-                e.at,
+                moment,
                 e.kind,  # type: ignore[arg-type]  # one of the engine's transfer kinds
                 e.sats,
                 e.fee_sats,
@@ -542,9 +669,10 @@ def engine_events(
                 e.missing_basis,
                 e.missing_acquired,
                 coins.get(s.id, ()),
+                raw_at,
             )
         tx = spends.get(s.id)
-        out.append(leaving if tx is None or traced is None else _wallet_tx(s, leaving, tx, traced))
+        out.append(leaving if tx is None or traced is None else _wallet_tx(s, leaving, tx, traced, place))
     return out
 
 
@@ -634,7 +762,7 @@ class Ledger:
                     confirmations = settings.confirmations(reader)
                 except settings.SettingsError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
-                traced = _read_wallets(reader, stored, tax_accounts, confirmations)
+                traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone)
                 reader.execute("COMMIT")
             finally:
                 reader.close()
@@ -684,6 +812,7 @@ def _read_wallets(
     stored: Sequence[Stored],
     tax_accounts: Sequence[accounts.TaxAccount],
     confirmations: int,
+    zone: tzinfo = UTC,
 ) -> Traced:
     """The tracking starts, links and chain data `traced_wallets` checks, in the reader's snapshot, with
     the confirmation threshold read there too (T-207). A damaged record or cached row is refused with
@@ -701,6 +830,13 @@ def _read_wallets(
         named = {s.event.txid for s in stored if s.event.account in self_custody and s.event.txid is not None}
         named |= {h.link.txid for held in links.values() for h in held}
         txs = {txid: tuple(chain_cache.cached_txs(reader, txid)) for txid in sorted(named)}
+        places = {
+            txid: found
+            for txid, copies in txs.items()
+            if len(copies) == 1
+            and copies[0].blockhash is not None
+            and (found := chain_cache.place(reader, txid, copies[0].blockhash)) is not None
+        }
     except tracing.TracingError as e:  # fixed messages, the remedy for damage (T-408)
         raise ImportRefused(str(e)) from None
     except DbBusy:
@@ -708,5 +844,5 @@ def _read_wallets(
     except DbError as e:  # the chain cache's fixed messages name the remedy (T-207, T-408)
         raise ImportRefused(str(e)) from None
     return traced_wallets(
-        stored, links, starts, Chain(self_custody, txs, owners, other_method, confirmations)
+        stored, links, starts, Chain(self_custody, txs, owners, other_method, confirmations, places, zone)
     )
