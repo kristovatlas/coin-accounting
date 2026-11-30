@@ -412,7 +412,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
    - **Mixing:** detection only suggests; the user's flag alone changes the plan (ADR 0010). Auto-*setting* the flag (`source` `auto`) is left to the owner (T-504).
    - **Receipts** from income and gifts name no payer yet (T-511).
 
-   What M4 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-504, T-505, T-511) and the `review-panel` issues #300, #303, #348, #402, #403, #405, #406, #409, #411–#413, #415, #416, #429–#431, #433, #434, #447, #448, #450, #451 and #453–#455.
+   What M4 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-504, T-505, T-511) and the `review-panel` issues #300, #303, #348, #402, #403, #405, #406, #409, #411–#413, #415, #416, #429–#434, #447, #448, #450, #451 and #453–#455.
 6. **M5 prices:** USD from Coin Metrics' daily reference rate with Bitstamp as the cross-check (ADR 0039), display FX for all pairs, proxy support.
 7. **M6 lot engine:**
    - events, per-account basis
