@@ -34,6 +34,7 @@ from tests.unit.services.test_ledger import (
     STRANGER,
     WALLET_SCRIPT,
     Chain,
+    cover,
     h,
 )
 
@@ -500,6 +501,7 @@ def test_a_provably_unspendable_output_isnt_a_received_coin_adr0041(
     conn, ledger = db
     burned = "6a" + "00" * 20
     conn.execute("UPDATE address SET script_hex = ? WHERE script_hex = ?", (burned, WALLET_SCRIPT))
+    cover(conn)
     receive(chain, script=burned, outputs=(TxOut(2_000, burned, "nulldata"), TxOut(6_990, STRANGER, KEYHASH)))
     run = ledger.run()
     assert received(run) == [] and run.unchecked == ()
@@ -544,6 +546,7 @@ def test_an_output_paying_the_wallet_that_no_row_records_blocks_t207(
     second = "0014" + "55" * 20
     receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)))
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "unscanned_output"),)
 
 
@@ -554,6 +557,7 @@ def test_a_row_naming_another_script_of_the_same_wallet_blocks_as_cache_damage_t
     conn, ledger = db
     second = "0014" + "55" * 20
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     receive(chain)
     conn.execute("UPDATE activity SET script_hex = ? WHERE txid = ?", (second, h(50)))
     assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "cache_mismatch"),)
@@ -619,6 +623,7 @@ def test_a_linked_output_isnt_checked_as_a_receipt_adr0041(
     conn, ledger = db
     second = "0014" + "55" * 20
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)))
     bought = ARRIVED - timedelta(minutes=1)  # before its coin's block, so it doesn't cross it (ADR 0046)
     buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, 3_000, D("5.00")), at=AT)
@@ -648,6 +653,7 @@ def test_a_self_spends_output_the_scan_hasnt_recorded_isnt_a_receipt_gap_adr0041
     tr.set_tracking_start(conn, chain.wallet, START, at=AT)
     second = "0014" + "55" * 20
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     receive(
         chain,
         spends=TxOut(9_000, OTHER_SCRIPT, KEYHASH),
@@ -665,6 +671,7 @@ def test_a_burned_output_the_scan_hasnt_recorded_isnt_a_receipt_gap_adr0041(
     tr.set_tracking_start(conn, chain.wallet, START, at=AT)
     burn = "6a" + "55" * 20
     ac.add_addresses(conn, [(burn, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     pool(chain)
     receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, burn, "nulldata")))
     assert not [u for u in ledger.run().unchecked if isinstance(u, UncheckedCoin)]

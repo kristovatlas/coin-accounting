@@ -27,6 +27,7 @@ from coinacct.storage.db import open_db, open_reader
 from coinacct.storage.settings import set_confirmations, set_time_zone
 from coinacct.tax.reports import NOT_RECORDED, POSITIONS
 from coinacct.tax.rules import RULESET
+from tests.unit.services.test_ledger import cover
 
 from .asgi import PORT, Reply, call
 
@@ -62,6 +63,7 @@ class World:
             self.db, [(WALLET_SCRIPT, None)], entity_id=1, tax_account_id=self.wallet, source="manual"
         )
         set_tip(self.db, TIP)
+        cover(self.db)
         self._txs = 0
         exchange = ac.add_entity(self.db, "Some exchange", "exchange")
         self.exchange = ac.add_tax_account(

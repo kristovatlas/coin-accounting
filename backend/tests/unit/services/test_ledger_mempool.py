@@ -18,7 +18,7 @@ from coinacct.storage import accounts as ac
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
-from tests.unit.services.test_ledger import OTHER_SCRIPT, STRANGER, WALLET_SCRIPT, Chain, h
+from tests.unit.services.test_ledger import OTHER_SCRIPT, STRANGER, WALLET_SCRIPT, Chain, cover, h
 
 COIN = Outpoint(h(1), 0)  # the bought coin (`Chain.bought`)
 BOTH = frozenset({WALLET_SCRIPT, OTHER_SCRIPT})  # every script the traced wallets own
@@ -84,6 +84,7 @@ def test_unconfirmed_activity_of_untraced_or_other_scripts_blocks_nothing(data: 
     untraced = ac.add_tax_account(conn, "Untraced", "self_custody")
     script = "0014" + "66" * 20
     ac.add_addresses(conn, [(script, None)], entity_id=1, tax_account_id=untraced, source="manual")
+    cover(conn)
     chain.bought()
     run = run_with(data, at_tip(chain, (receive(STRANGER), receive(script, h(72)))))
     assert run.unchecked == ()
@@ -96,6 +97,7 @@ def test_a_wallet_whose_method_tracing_doesnt_support_is_checked_too_t207(data: 
     manual = ac.add_tax_account(conn, "Manual", "self_custody", standing_method="specific")
     script = "0014" + "67" * 20
     ac.add_addresses(conn, [(script, None)], entity_id=1, tax_account_id=manual, source="manual")
+    cover(conn)
     chain.bought()
     run = run_with(data, at_tip(chain, (receive(script, h(73)),)))
     assert UncheckedCoin(manual, h(73), "unconfirmed") in run.unchecked
@@ -110,6 +112,7 @@ def test_a_script_the_pass_didnt_cover_blocks_its_wallet_t205(data: Data) -> Non
     assert run.unchecked == (UncheckedWallet(chain.other),)
     added = "0014" + "68" * 20
     ac.add_addresses(data[0], [(added, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(data[0])
     assert run_with(data, at_tip(chain)).unchecked == (UncheckedWallet(chain.wallet),)
 
 

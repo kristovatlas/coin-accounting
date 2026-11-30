@@ -47,7 +47,7 @@ from coinacct.chain.txs import ChainRpc, NodeError
 from coinacct.domain.addresses import AddressError, parse_address
 from coinacct.domain.keys import refuse_private
 from coinacct.domain.secret import Secret
-from coinacct.storage import accounts
+from coinacct.storage import accounts, chain_cache
 from coinacct.storage.accounts import AccountsError, Source
 from coinacct.storage.chain_state import recorded_chain
 from coinacct.storage.db import Connection, DbBusy, DbError, transaction
@@ -322,6 +322,30 @@ def covered_scripts(
                 return None
             out.add(o[4:-1])
     return None if names else frozenset(out - set(busy))
+
+
+def scanned_scripts(conn: Connection) -> frozenset[str]:
+    """The scripts the chain sync has scanned through the reference tip (#465, T-210): every script of
+    every scan subject (`subjects`) whose coverage stops at the reference tip, by height and hash, or
+    whose history starts above it (nothing to scan yet). A descriptor's derived scripts count over its
+    current window only, whose subject a grown window renames, so a grown window counts as unscanned
+    until it is scanned. Empty without a reference tip: no sync has caught up yet."""
+    tip = chain_cache.reference_tip(conn)
+    if tip is None:
+        return frozenset()
+    by_subject = {descriptor_subject(d): d for d in accounts.descriptors(conn)}
+    out: set[str] = set()
+    for scan in subjects(conn):
+        if scan.start_height <= tip.height:
+            covered = chain_cache.coverage(conn, scan.subject)
+            if covered is None or (covered.stop_height, covered.stop_hash) != (tip.height, tip.blockhash):
+                continue
+        d = by_subject.get(scan.subject)
+        if d is not None:  # its derived scripts, all within its window
+            out.update(script for _, script in accounts.descriptor_scripts(conn, d.id))
+        else:  # an address bucket: its `raw(script)` members
+            out.update(str(o)[4:-1] for o in scan.scanobjects)
+    return frozenset(out)
 
 
 def subjects(conn: Connection) -> list[Scan]:
