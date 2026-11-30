@@ -103,6 +103,9 @@ Routes:
   owner can link one of their coins (`present`), withdrawing a holding one with the other answer;
   `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
   is logged).
+  `GET /api/block-times` lists the user's block time overrides that hold; `POST /api/block-times` sets
+  one for a cached confirmed transaction (ADR 0046 §6: within two hours of its block time, in whole
+  seconds), replacing a holding one; `POST /api/block-times/withdraw` withdraws one (T-408: each is logged).
   A refusal is a 422 with a fixed message, a busy DB 503.
 
 FastAPI's docs, OpenAPI schema and default validation errors are off: the docs page loads
@@ -851,6 +854,15 @@ class LinkBody(LinkRef):
     sats: int = Field(strict=True, ge=1, le=MAX_SATS)
 
 
+class BlockTimeBody(Strict):
+    txid: str = Field(pattern=HASH)
+    at: Annotated[AwareDatetime, BeforeValidator(_iso_moment)]
+
+
+class OverrideRef(Strict):
+    id: RowId
+
+
 def _tracing_routes(app: FastAPI, service: tracing_service.Tracing, authenticated: list[Any]) -> None:
     @app.get("/api/tracking-starts", dependencies=authenticated)
     def tracking_starts() -> dict[str, Any]:
@@ -896,6 +908,30 @@ def _tracing_routes(app: FastAPI, service: tracing_service.Tracing, authenticate
     @app.post("/api/events/links/remove", dependencies=authenticated)
     def remove_link(body: LinkRef) -> dict[str, int]:
         service.remove_link(body.id, body.txid, body.vout)
+        return {"id": body.id}
+
+    @app.get("/api/block-times", dependencies=authenticated)
+    def block_times() -> dict[str, Any]:
+        return {
+            "block_times": [
+                {
+                    "id": o.id,
+                    "txid": o.txid,
+                    "blockhash": o.blockhash,
+                    "at": o.at.isoformat(),
+                    "made_at": o.made_at,
+                }
+                for o in service.block_times()
+            ]
+        }
+
+    @app.post("/api/block-times", status_code=201, dependencies=authenticated)
+    def set_block_time(body: BlockTimeBody) -> dict[str, int]:
+        return {"id": service.set_block_time(body.txid, body.at)}
+
+    @app.post("/api/block-times/withdraw", dependencies=authenticated)
+    def withdraw_block_time(body: OverrideRef) -> dict[str, int]:
+        service.withdraw_block_time(body.id)
         return {"id": body.id}
 
 
@@ -973,10 +1009,18 @@ def _untraced(item: Any) -> dict[str, Any]:
             coin["other"] = item.other
         if item.other_txid is not None:
             coin["other_txid"] = item.other_txid
+        if item.spends:  # it spends the wallet's coins, and no stored event records it
+            coin["spends"] = True
         return coin
     # the engine's: the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), a
     # received coin's outpoint, or a wallet's without a tracking start, and the fixed reason only, never
     # the engine's detail, free text the API doesn't promise (T-403)
+    if item.event.startswith(ledger_service.UNNAMED):  # a wallet transaction no stored event names
+        return {
+            "kind": "untraced",
+            "transaction": item.event.removeprefix(ledger_service.UNNAMED),
+            "reason": item.reason,
+        }
     if item.event.startswith(ledger_service.RECEIVED):
         return {
             "kind": "untraced",
@@ -997,6 +1041,8 @@ def _blocking(item: Any) -> dict[str, Any]:
         }
     if isinstance(item, ledger_service.UnknownBasis):
         return {"kind": "unknown_basis", "lot": item.lot}
+    if isinstance(item, ledger_service.UncheckedWallet):  # its unconfirmed transactions aren't known
+        return {"kind": "untraced", "account": item.account, "reason": item.reason}
     if isinstance(item, ledger_service.Untraced | ledger_service.Unchecked | ledger_service.UncheckedCoin):
         return _untraced(item)
     if isinstance(item, report_service.Reorged):  # a report's only, from the review queue (T-506)
@@ -1158,10 +1204,12 @@ def _report_body(report: Any) -> dict[str, Any]:
 
 
 def _stopped(stopped: str | None) -> int | dict[str, str] | None:
-    """The event the late-choice replay stopped at: a stored event's id, or a received coin's outpoint
-    (`rx<outpoint>`, which names no stored event; ADR 0041 §4)."""
+    """The event the late-choice replay stopped at: a stored event's id, a received coin's outpoint
+    (`rx<outpoint>`, which names no stored event; ADR 0041 §4), or an unnamed wallet transaction's txid."""
     if stopped is None:
         return None
+    if stopped.startswith(ledger_service.UNNAMED):
+        return {"transaction": stopped.removeprefix(ledger_service.UNNAMED)}
     return (
         {"outpoint": stopped.removeprefix(ledger_service.RECEIVED)}
         if stopped.startswith(ledger_service.RECEIVED)
@@ -1190,11 +1238,32 @@ def _movement(m: Any) -> dict[str, Any]:
         "dropped_at": None if m.dropped_at is None else m.dropped_at.isoformat(),
         "ignored_by_automatic": m.ignored_by_automatic,  # automatic mode didn't use it (ADR 0021 §1)
         "standing_order": m.standing_order,  # FIFO was the account's standing order, not the fallback
-        # a received coin's is its outpoint's: it names no stored event, so the run lists none for it
-        "txid": m.event.outpoint.rsplit(":", 1)[0]
-        if isinstance(m.event, report_service.Received)
-        else m.txid,
+        "txid": _movement_txid(m.event, m.txid),
+        **_block_time(m.event),
     }
+
+
+def _block_time(e: Any) -> dict[str, str | None]:
+    """A chain event's block time, and the user's override of it, which set its tax date and where its
+    moment starts (ADR 0046 §6): shown together, so a date the user stated is never taken for the
+    chain's. None for an event with no place in the chain."""
+    place = e.place if isinstance(e, report_service.WalletTx | report_service.Received) else None
+    return {
+        "block_time": None if place is None else place.block_time.isoformat(),
+        "block_time_override": None
+        if place is None or place.override is None
+        else place.override.isoformat(),
+    }
+
+
+def _movement_txid(e: Any, listed: str | None) -> str | None:
+    """A movement's transaction: a received coin's outpoint's, and a wallet transaction's own (neither
+    names a stored event, so the run lists none for an unnamed one or a coin), else the run's."""
+    if isinstance(e, report_service.Received):
+        return str(e.outpoint.rsplit(":", 1)[0])
+    if isinstance(e, report_service.WalletTx):
+        return str(e.txid)
+    return listed
 
 
 def _pick(p: Any) -> dict[str, Any]:
@@ -1207,8 +1276,10 @@ def _event(e: Any) -> dict[str, Any]:
     txid and its kind (`leaving_kind`: a sale, spend, gift, deposit or self-transfer; ADR 0041 §2):
     the coins it spends chose its lots."""
     if isinstance(e, report_service.WalletTx):
-        if e.leaving is None or e.also:  # pragma: no cover - the ledger passes no consolidation yet (#293)
+        if e.also:  # pragma: no cover - the ledger passes no transaction with several leaving events
             raise TypeError("a wallet transaction the ledger doesn't pass")
+        if e.leaving is None:  # one no stored event names (a consolidation): its txid names it
+            return {"transaction": e.txid, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}
         return _event(e.leaving) | {"txid": e.txid, "leaving_kind": e.leaving.kind}
     if isinstance(e, report_service.Received):  # a coin, not a stored event: its outpoint names it
         return {"outpoint": e.outpoint, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}

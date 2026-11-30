@@ -13,8 +13,10 @@ T-207, T-210, T-212).
   Every `SyncResult` reports the whole queue.
 - Before the target becomes the last-seen tip, the mempool pass is rebuilt at that tip, one subject
   at a time (§8.4; `chain.mempool`), so one busy script over the limit only hides its own unconfirmed
-  activity (T-205); `mempool_refused` names the subjects without a pass. The pass is display-only:
-  a refused or failed pass never holds up confirmed progress. Only a tip that moved during it leaves
+  activity (T-205); `mempool_refused` names the subjects without a pass. The pass never holds up
+  confirmed progress: a refused or failed one only leaves the ledger blocking the traced wallets it
+  couldn't cover (`services.jobs.LastMempool`, ADR 0041 §5). Between blocks, `mempool_refresh` runs
+  the pass alone. Only a tip that moved during it leaves
   the catch-up unfinished.
 - Last, the transactions the stored events and lot links name are cached, up to a bound per sync
   (`services.named_txs`, #372), so the ledger can trace wallet spends and check links. Like the
@@ -65,6 +67,8 @@ log = logging.getLogger(__name__)
 
 # §8.2: a range whose guard failed is retried, then the subject waits for the next sync.
 RANGE_RETRIES: Final = 3
+# A mempool pass splits an address bucket over the limit into this many calls at most (T-205)
+SPLIT_LIMIT: Final = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +91,7 @@ class SyncResult:
     # The caching of the transactions events and links name (`services.named_txs`); None if it didn't
     # run (cancelled, or no tip yet).
     named: NamedTxs | None = None
+    mempool_refused_scripts: tuple[str, ...] = ()  # busy scripts refused within a split bucket (T-205)
 
 
 def at_startup(rpc: ChainRpc, conn: Connection) -> str | None:
@@ -154,10 +159,11 @@ def sync(
     complete = not waiting and not over_budget
     pending: tuple[PendingActivity, ...] | None = None
     refused: list[str] = []
+    busy: list[str] = []
     if cancelled():
         complete = False
     elif target is not None:
-        pending, refused = _mempool_pass(rpc, subjects, target)
+        pending, refused, busy = _mempool_pass(rpc, subjects, target)
         complete = complete and pending is not None
     if complete and change is not None:
         try:
@@ -175,6 +181,7 @@ def sync(
         pending,
         tuple(refused),
         named,
+        tuple(busy),
     )
 
 
@@ -187,22 +194,69 @@ def _nothing_to_scan(conn: Connection, subject: Scan, target: Tip | None) -> boo
     )
 
 
+@dataclass(frozen=True, slots=True)
+class MempoolPass:
+    """A mempool pass alone (`mempool_refresh`): the unconfirmed activity (None if the tip moved under
+    it, or there is no tip yet), the subjects it refused, the busy scripts it refused within a split
+    address bucket, and the tip it ran at."""
+
+    pending: tuple[PendingActivity, ...] | None
+    refused: tuple[str, ...] = ()
+    refused_scripts: tuple[str, ...] = ()
+    tip: Tip | None = None
+
+
+def mempool_refresh(rpc: ChainRpc, conn: Connection, subjects: Sequence[Scan]) -> MempoolPass:
+    """A mempool pass alone, at the cache's reference tip, between blocks (ADR 0041 §5, T-207). Nothing
+    is stored."""
+    target = reference_tip(conn)
+    if target is None:
+        return MempoolPass(None)
+    pending, refused, scripts = _mempool_pass(rpc, subjects, target)
+    return MempoolPass(pending, tuple(refused), tuple(scripts), target)
+
+
+def _split(rpc: ChainRpc, subject: Scan, target: Tip, pending: list[PendingActivity]) -> list[str] | None:
+    """An address bucket over the limit, one script at a time (T-205): a busy script refuses only its
+    own pass, never its bucket's other scripts, which may be a wallet's. The busy scripts, or None for
+    a subject that isn't a bucket of at most `SPLIT_LIMIT` raw scripts (refused whole)."""
+    objects = subject.scanobjects
+    raw = all(isinstance(o, str) and o.startswith("raw(") and o.endswith(")") for o in objects)
+    if not raw or not 1 < len(objects) <= SPLIT_LIMIT:
+        return None
+    busy: list[str] = []
+    for o in objects:
+        try:
+            pending.extend(mempool.pending_activity(rpc, [o], target))
+        except ActivityBudgetError:
+            busy.append(str(o)[4:-1])
+    return busy
+
+
 def _mempool_pass(
     rpc: ChainRpc, subjects: Sequence[Scan], target: Tip
-) -> tuple[tuple[PendingActivity, ...] | None, list[str]]:
-    """The mempool pass at `target`, one subject at a time. None if the tip moved during it."""
+) -> tuple[tuple[PendingActivity, ...] | None, list[str], list[str]]:
+    """The mempool pass at `target`, one subject at a time: the activity (None if the tip moved during
+    it), the refused subjects, and the busy scripts refused within split buckets."""
     pending: list[PendingActivity] = []
     refused: list[str] = []
+    busy: list[str] = []
     for i, subject in enumerate(subjects):
         try:
-            pending.extend(mempool.pending_activity(rpc, subject.scanobjects, target))
+            try:
+                pending.extend(mempool.pending_activity(rpc, subject.scanobjects, target))
+            except ActivityBudgetError:
+                split = _split(rpc, subject, target, pending)
+                if split is None:
+                    refused.append(subject.subject)  # only this subject's pass is hidden (T-205)
+                else:
+                    busy.extend(split)
         except StaleScanError:
-            return None, refused  # the tip moved: the next sync catches up first
-        except ActivityBudgetError:
-            refused.append(subject.subject)  # a busy script: only its own pass is hidden (T-205)
+            return None, refused, busy  # the tip moved: the next sync catches up first
         except (MalformedScanError, NodeError) as e:
-            # Display-only: never hold up confirmed progress. Only the class: node text can name scripts.
-            log.warning("the mempool pass failed (%s); unconfirmed activity isn't shown", type(e).__name__)
+            # Never hold up confirmed progress: the ledger blocks the traced wallets of refused subjects
+            # (ADR 0041 §5). Only the class: node text can name scripts.
+            log.warning("the mempool pass failed (%s); its subjects are unchecked", type(e).__name__)
             refused.extend(s.subject for s in subjects[i:])
             break
     # Subjects can share scripts, so the same event can come back twice; across subjects the
@@ -212,9 +266,9 @@ def _mempool_pass(
     events = {(p.kind, p.txid, p.n) for p in unique}
     if len(spends) != len(set(spends)) or len(events) != len(unique):
         # Two spends of one output, or one event reported two different ways: fail closed (T-205).
-        log.warning("the mempool pass contradicted itself across subjects; unconfirmed activity isn't shown")
-        return (), [s.subject for s in subjects]
-    return tuple(unique), refused
+        log.warning("the mempool pass contradicted itself across subjects; every subject is unchecked")
+        return (), [s.subject for s in subjects], []
+    return tuple(unique), refused, busy
 
 
 def _extend(  # noqa: PLR0911 - one outcome per way a range can end

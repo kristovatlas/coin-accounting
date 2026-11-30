@@ -6,6 +6,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,11 +14,13 @@ import pytest
 
 from coinacct.api.app import create_app
 from coinacct.api.session import Sessions
+from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
 from coinacct.services.startup import NodeStatus
 from coinacct.services.tracing import Tracing
 from coinacct.storage import accounts as ac
-from coinacct.storage.chain_state import record_chain
+from coinacct.storage import chain_cache as cc
+from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import DataDir, open_data_dir
 from coinacct.storage.db import open_db, open_reader, transaction
 
@@ -27,6 +30,7 @@ TOKEN = "launch-token-for-tests"
 NOW = "2026-10-14T12:00:00+00:00"
 START = "2025-01-01T00:00:00Z"
 TXID = "ab" * 32
+BLOCK_TIME = datetime(2024, 3, 2, 23, 30, tzinfo=UTC)
 OTHER = "cd" * 32
 
 
@@ -348,3 +352,75 @@ def test_a_sqlite_error_is_a_503_or_a_fixed_422_never_a_500(
         assert w.log_size() == 1  # only the buy
     finally:
         w.db.close()
+
+
+# Block time overrides (ADR 0046 §6; T-408, T-403)
+
+
+def _cached(world: World) -> str:
+    """A stranger's transaction, cached confirmed in block 120 at 23:30 on 2 March 2024; no log rows."""
+    tip = Tip(f"{10_200:064x}", 200)
+    set_tip(world.db, tip)
+    tx = Tx(
+        TXID,
+        f"{10_120:064x}",
+        81,
+        int(BLOCK_TIME.timestamp()),
+        (TxIn(Outpoint(OTHER, 0), 0, None),),
+        (TxOut(4_900, "0014" + "33" * 20, "witness_v0_keyhash"),),
+    )
+    cc.put_tx(world.db, tx, 120, tip)
+    return TXID
+
+
+def test_a_block_time_override_is_set_listed_and_withdrawn_as_the_users_t408(world: World) -> None:
+    txid = _cached(world)
+    reply = world.post("/api/block-times", {"txid": txid, "at": "2024-03-03T01:30:00+01:00"})
+    assert reply.status == 201
+    new = reply.json()["id"]
+    [held] = world.get("/api/block-times").json()["block_times"]
+    assert (held["id"], held["txid"], held["at"], held["made_at"]) == (
+        new,
+        txid,
+        "2024-03-03T00:30:00+00:00",  # in UTC
+        NOW,
+    )
+    assert world.post("/api/block-times/withdraw", {"id": new}).json() == {"id": new}
+    assert world.get("/api/block-times").json() == {"block_times": []}
+    assert [s for _, s, _ in world.logged("override")] == [txid, txid]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"at": "2024-03-03T00:30:00"},  # no time zone
+        {"at": "2024-03-03T00:30:00.5Z"},  # not whole seconds
+        {"at": "2024-03-03T01:30:01Z"},  # more than two hours off
+        {"at": 1709425800},  # no Unix time
+        {"txid": "ef" * 32},  # not cached
+        {"txid": "AB" * 32},
+        {"extra": 1},
+    ],
+)
+def test_an_invalid_block_time_override_is_refused_without_echoing_it(
+    world: World, body: dict[str, Any]
+) -> None:
+    txid = _cached(world)
+    reply = world.post("/api/block-times", {"txid": txid, "at": "2024-03-03T00:30:00Z", **body})
+    assert reply.status == 422
+    assert all(str(v).encode() not in reply.body for v in body.values())
+    assert world.get("/api/block-times").json() == {"block_times": []}
+    assert world.log_size() == 0
+
+
+def test_withdrawing_an_unknown_override_is_refused(world: World) -> None:
+    assert world.post("/api/block-times/withdraw", {"id": 9999}).status == 422
+    assert world.log_size() == 0
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("GET", "/api/block-times"), ("POST", "/api/block-times"), ("POST", "/api/block-times/withdraw")],
+)
+def test_every_block_time_route_needs_a_session_t104(world: World, method: str, path: str) -> None:
+    assert call(world.app, method, path, json_body={}).status == 401

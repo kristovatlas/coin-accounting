@@ -14,9 +14,10 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   shows it (`Run.blocking`: the engine's conditions, a wallet transaction's named by its leaving event,
   then the ledger's own checks of coin-traced wallets' chain data, an unconfirmed transaction
   included, ADR 0041), and the stored events built on a transaction a reorg removed while the review
-  queue holds it (`Reorged`). Not yet passed: unconfirmed transactions only the mempool holds, which
-  no event or link names in the chain cache (#293). A blocking condition of any year blocks every
-  report (`Blocked`).
+  queue holds it (`Reorged`). Unconfirmed transactions only the mempool holds block their traced
+  wallets from the chain jobs' last mempool pass, and so does a traced wallet with a script no
+  holding pass covered; offline, no pass runs and none blocks. A blocking
+  condition of any year blocks every report (`Blocked`).
 - **Stale choices** (ADR 0044, #323): every report, blocked or not, lists each event whose stored
   choice of lots the engine couldn't apply (`Stale`), with the warning that the user's identification
   wasn't used and the method that was: the account's FIFO standing order, or FIFO otherwise (the
@@ -61,6 +62,7 @@ from coinacct.services.ledger import (
     Run,
     Unchecked,
     UncheckedCoin,
+    UncheckedWallet,
     named,
     refused,
     run_upto,
@@ -209,9 +211,12 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 5  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+_HASH_FORMAT: Final = 8  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
 # 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
-# and the reorged txids no event names
+# and the reorged txids no event names; 6: the unnamed wallet transactions' blocks (`spends`); 7: the
+# wallets whose unconfirmed transactions the last mempool pass couldn't check; 8: each chain place's block
+# time override (ADR 0046 §6), the overrides that no longer hold (`override_stale`), and every holding
+# override's stored record (`Run.overrides`: id, txid, block, time and when it was made)
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,15 +319,17 @@ def input_hash(run: Run) -> str:
     - every stored choice of lots (`Run.chosen`), the ones set aside as stale or by automatic mode too
     - each stored event's txid (`Run.txids`) and the events a reorg's review queue holds (`Run.reorged`),
       and the queued txids no event names (`Run.reorged_txids`)
+    - every block time override that holds, applied or stale, as stored (`Run.overrides`: its id, txid,
+      the block it was set against, its time and when it was made; ADR 0046 §6)
     - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
       inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
       the chain cache, and the coins received from outside (`Received`); each chain event's place
-      (height, position in block, block time), and each event's recorded time (`raw_at`) beside its
-      ordering moment (ADR 0046)
+      (height, position in block, block time, and the user's block time override), and each event's
+      recorded time (`raw_at`) beside its ordering moment (ADR 0046)
     - what the ledger's own chain checks block (`Run.unchecked`: a bad or ambiguous link, an
-      unconfirmed or untraceable transaction, a chain-order or date block with the other event it
-      names, and a received transaction it can't pass, `UncheckedCoin`), so a blocked run and an
-      unblocked one never share a hash
+      unconfirmed or untraceable transaction, an override that no longer holds, a chain-order or date
+      block with the other event it names, and a received transaction it can't pass, `UncheckedCoin`),
+      so a blocked run and an unblocked one never share a hash
 
     Not covered yet: price rows (no report reads a price yet); the change-log records of links and
     tracking starts; the time-zone database's version (#316); and a disposal's form facts, which come from
@@ -349,6 +356,7 @@ def _payload(run: Run) -> str:
         "txids": _canonical(sorted(run.txids.items())),
         "reorged": _canonical(sorted(run.reorged)),
         "reorged_txids": _canonical(sorted(run.reorged_txids)),
+        "overrides": _canonical(run.overrides),
         # sorted on keys that never compare None with a number (a `TypeError` would escape `_Unhashable`)
         "unchecked": _canonical(
             sorted(
@@ -363,12 +371,15 @@ def _payload(run: Run) -> str:
         "unchecked_coins": _canonical(
             sorted(
                 (
-                    [u.account, u.txid, u.reason, u.other, u.other_txid]
+                    [u.account, u.txid, u.reason, u.other, u.other_txid, u.spends]
                     for u in run.unchecked
                     if isinstance(u, UncheckedCoin)
                 ),
-                key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3], x[4] or ""),
+                key=lambda x: (x[0], x[1], x[2], -1 if x[3] is None else x[3], x[4] or "", x[5]),
             )
+        ),
+        "unchecked_wallets": _canonical(
+            sorted([u.account, u.reason] for u in run.unchecked if isinstance(u, UncheckedWallet))
         ),
         "wallets": None
         if run.wallets is None

@@ -98,6 +98,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
     # the bootstrap file is written and the browser opened.
     sessions = Sessions(bootstrap_token, ttl=ttl, on_claimed=on_claimed)
     import_service = None
+    mempool = jobs.LastMempool()  # the chain jobs' last mempool pass, which the ledger checks (ADR 0041 §5)
     history_service = None
     graph_service = None
     tag_service = None
@@ -117,7 +118,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
         graph_service = graph.Graph(db, open_reader, import_service.node())
         tag_service = tags.Tagging(db, open_reader, import_service)
         event_service = events.Events(db, open_reader)
-        ledger_service = ledger.Ledger(open_reader)
+        ledger_service = ledger.Ledger(open_reader, mempool.get)
         report_service = reports.Reports(ledger_service)
         if data_dir is not None:
             stopping = shutdown  # the coordinator: once a shutdown is requested, exports are refused
@@ -157,6 +158,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
             db=db,
             subjects=functools.partial(imports.subjects, db),
             discover=discovery.extend_windows,
+            mempool=mempool,
         )
         starter = functools.partial(_start_and_connect, start, import_service)
     return Runtime(app=app, sessions=sessions, shutdown=shutdown, status=status, start_chain_jobs=starter)

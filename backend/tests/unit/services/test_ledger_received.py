@@ -13,10 +13,12 @@ from pathlib import Path
 
 import pytest
 
+from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin
 from coinacct.storage import accounts as ac
+from coinacct.storage import block_times
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
 from coinacct.storage import tracing as tr
@@ -671,3 +673,32 @@ def test_a_burned_output_the_scan_hasnt_recorded_isnt_a_receipt_gap_adr0041(
 def cc_tip(height: int) -> Tip:
     """The block at `height` on the cached chain, as a fork point."""
     return Tip(h(10_000 + height), height)
+
+
+def test_a_receipt_both_pending_and_cached_shallow_blocks_once_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A pass from the tip before the one the snapshot holds can still list a transaction the cache has
+    since taken at one confirmation: it blocks once, as the first block leaves the wallet out of the
+    receipts' checks (ADR 0041 §5)."""
+    receive(chain, height=Chain.TIP_HEIGHT)  # one confirmation
+    view = MempoolView((PendingActivity("receive", WALLET_SCRIPT, h(50), 0, 2_000),), None, h(1))
+    run = Ledger(db[1]._open_reader, lambda: view).run()
+    assert run.unchecked.count(UncheckedCoin(chain.wallet, h(50), "unconfirmed")) == 1
+
+
+def test_an_override_sets_a_received_coins_tax_date_not_its_tracking_test_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0046 §6: the override sets the coin's tax date and moment; whether it came before the
+    tracking start is still judged by its block time (§2)."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(chain)
+    override = ARRIVED + timedelta(hours=2)
+    block_times.set_block_time(conn, h(50), override, made_at=AT)
+    run = ledger.run()
+    assert run.unchecked == ()
+    (r,) = received(run)
+    assert (r.on, r.at, r.place) == (override.date(), override, ChainPlace(120, 1, ARRIVED, override))

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import sqlite3
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,8 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from coinacct.services import chain_sync
-from coinacct.services.ledger import Ledger, Unchecked
+from coinacct.services import chain_sync, imports
+from coinacct.services.jobs import JobWorker, LastMempool, TipPoller
+from coinacct.services.ledger import Ledger, Unchecked, UncheckedCoin
 from coinacct.services.named_txs import NamedTxs
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
@@ -117,3 +119,68 @@ def test_a_sync_caches_a_wallet_spend_whole_and_the_ledger_traces_it_t508(
     assert (after.unchecked, after.blocking) == ((), ())
     [traced] = [e for e in after.inputs if isinstance(e, WalletTx)]
     assert traced.txid == spend
+
+
+def test_a_consolidation_no_event_records_is_cached_and_traced_adr0041(
+    node: RegtestNode, conn: sqlite3.Connection, data: DataDir
+) -> None:
+    """The wallet moves its coin to another of its own addresses and nobody records it: the sync sees
+    the spend on the wallet's script, caches the transaction, and the ledger traces it as a wallet
+    transaction with no leaving event, the buy's lot moving onto the new coin (ADR 0041 §2)."""
+    rpc = app_client(node)
+    own, other = node.admin("getnewaddress"), node.admin("getnewaddress")
+    received = node.admin("sendtoaddress", [own, "0.01"])
+    [received_in] = node.mine(1)
+    raw = node.admin("getrawtransaction", [received, True])
+    n = next(o["n"] for o in raw["vout"] if o["scriptPubKey"].get("address") == own)
+    unsigned = node.admin("createrawtransaction", [[{"txid": received, "vout": n}], [{other: "0.0099"}]])
+    moved = node.admin("sendrawtransaction", [node.admin("signrawtransactionwithwallet", [unsigned])["hex"]])
+    node.mine(11)  # past the confirmation threshold (T-207)
+
+    wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    scripts = [node.admin("getaddressinfo", [a])["scriptPubKey"] for a in (own, other)]
+    ac.add_addresses(conn, [(s, None) for s in scripts], entity_id=1, tax_account_id=wallet, source="manual")
+    tr.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
+    bought_at = block_time(node, received_in) - timedelta(minutes=1)  # before its coin's block (ADR 0046)
+    buy = ev.add_event(conn, ev.Event("buy", wallet, bought_at, RECEIVED, Decimal("10.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(received, n, RECEIVED), at=AT)
+
+    assert chain_sync.at_startup(rpc, conn) is None
+    # the scan records the wallet's activity; the named step then caches what it saw spend the coin
+    assert chain_sync.sync(rpc, conn, imports.subjects(conn)).complete
+    [copy] = cc.cached_txs(conn, moved)
+    assert copy.whole
+
+    run = Ledger(functools.partial(open_reader, data)).run()
+    assert (run.unchecked, run.blocking) == ((), ())
+    [traced] = [e for e in run.inputs if isinstance(e, WalletTx) and e.leaving is None]
+    assert (traced.txid, traced.account) == (moved, str(wallet))
+
+
+def test_an_unconfirmed_payment_to_a_traced_wallet_blocks_it_until_mined_adr0041(
+    node: RegtestNode, conn: sqlite3.Connection, data: DataDir
+) -> None:
+    """ADR 0041 §5, T-207: a payment to a traced wallet that only the mempool holds blocks the wallet
+    through the chain jobs' kept mempool pass; once mined past the threshold and synced, it no longer
+    does. Through the real poller, subjects and `RpcClient`."""
+    rpc = app_client(node)
+    own = node.admin("getnewaddress")
+    wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    script = node.admin("getaddressinfo", [own])["scriptPubKey"]
+    ac.add_addresses(conn, [(script, None)], entity_id=1, tax_account_id=wallet, source="manual")
+    tr.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
+    assert chain_sync.at_startup(rpc, conn) is None
+
+    last = LastMempool()
+    poller = TipPoller(rpc, conn, JobWorker(), lambda: imports.subjects(conn), mempool=last)
+    ledger = Ledger(functools.partial(open_reader, data), last.get)
+    poller._sync(threading.Event())
+    assert last.get() is not None and ledger.run().unchecked == ()  # nothing pending yet
+
+    paid = node.admin("sendtoaddress", [own, "0.01"])
+    poller._sync(threading.Event())
+    assert ledger.run().unchecked == (UncheckedCoin(wallet, paid, "unconfirmed"),)
+
+    node.mine(11, OUTSIDE)  # past the confirmation threshold (T-207)
+    poller._sync(threading.Event())
+    assert ledger.run().unchecked == ()  # mined: the cache holds it, and the pass no longer does

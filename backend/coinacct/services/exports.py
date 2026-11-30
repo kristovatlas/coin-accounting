@@ -36,7 +36,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
 
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import RECEIVED
+from coinacct.services.ledger import RECEIVED, UNNAMED
 from coinacct.services.reports import (
     AuditTrail,
     Blocked,
@@ -45,6 +45,7 @@ from coinacct.services.reports import (
     IncomeSummary,
     Received,
     Report,
+    WalletTx,
     YearSummary,
 )
 from coinacct.storage.datadir import DataDir
@@ -238,6 +239,9 @@ _PARTS: Final = [
     ),  # a wallet transaction's leaving event: sell, spend, gift_out, ...
     Column("on", DAY),
     Column("txid", T, optional=True),
+    # a chain event's block time, and the user's override of it that set its tax date (ADR 0046 §6)
+    Column("block_time", T, optional=True),
+    Column("block_time_override", T, optional=True),
     Column("method", T, optional=True),
     Column("stale_choice", T),
     Column("standing_order", T),  # FIFO was the account's standing order, not the fallback
@@ -336,14 +340,18 @@ def _head(m: Any) -> dict[str, object]:
     shown = e if leaving is None else leaving
     always = getattr(shown, "donor_always_long", None)
     outpoint = e.outpoint if isinstance(e, Received) else None  # its engine id isn't a stored event's
+    unnamed = isinstance(e, WalletTx) and leaving is None  # no stored event records it: its txid names it
+    place = e.place if isinstance(e, WalletTx | Received) else None
     return {
-        "event": None if outpoint is not None else shown.id,
+        "event": None if outpoint is not None or unnamed else shown.id,
         "outpoint": outpoint,
         "account": getattr(shown, "account", None),
         "kind": m.kind,
         "leaving_kind": None if leaving is None else leaving.kind,
         "on": e.on,
-        "txid": m.txid if outpoint is None else outpoint.rsplit(":", 1)[0],
+        "txid": outpoint.rsplit(":", 1)[0] if outpoint is not None else e.txid if unnamed else m.txid,
+        "block_time": _at(None if place is None else place.block_time),
+        "block_time_override": _at(None if place is None else place.override),
         "method": m.method,
         "stale_choice": _yes(m.stale),
         "standing_order": _yes(m.standing_order),
@@ -461,10 +469,13 @@ def _late(report: Any) -> Rendered:
 
 
 def _stopped_at(stopped: str) -> str:
-    """Where the late-choice replay stopped, as the JSON report names it: a stored event, or a received
-    coin by its outpoint (its engine id names no stored event; ADR 0041 §4)."""
+    """Where the late-choice replay stopped, as the JSON report names it: a stored event, a received
+    coin by its outpoint, or an unnamed wallet transaction by its txid (their engine ids name no stored
+    event; ADR 0041 §2, §4)."""
     if stopped.startswith(RECEIVED):
         return f"received coin {stopped.removeprefix(RECEIVED)}"
+    if stopped.startswith(UNNAMED):  # a wallet transaction no stored event names (ADR 0041 §2)
+        return f"transaction {stopped.removeprefix(UNNAMED)}"
     return f"event {stopped}"
 
 

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from coinacct.chain.scans import Scan
 from coinacct.domain.keys import PrivateKeyError
 from coinacct.rpc import RpcCallError
 from coinacct.services import imports
@@ -212,6 +213,37 @@ def test_subjects_scan_each_descriptor_and_the_lone_addresses_in_buckets(
         desc.scanobjects == ({"desc": TPUB_DESC + "#abcdefgh", "range": [0, 2]},) and desc.start_height == 7
     )
     assert lone.scanobjects == (f"raw({lone_script})",) and lone.start_height == 9
+
+
+def test_a_mempool_pass_covers_its_scans_scripts_but_the_refused_ones_adr0041(
+    conn: sqlite3.Connection, wallet: int
+) -> None:
+    """The mempool pass's coverage, as scripts (ADR 0041 §5): a descriptor's derived ones over the
+    window it scanned, a bucket's own; a refused subject the sync didn't run, or a scan holding
+    anything else, can't be mapped (None)."""
+    preview = imports.preview_descriptor(Node(), conn, TPUB_DESC, gap_limit=3)
+    imports.import_descriptor(conn, preview, entity_id=ME, tax_account_id=wallet, start_height=7)
+    lone_address, lone_script = p2wpkh(5)
+    imports.import_addresses(
+        conn,
+        imports.preview_addresses(conn, lone_address),
+        entity_id=ME,
+        tax_account_id=wallet,
+        start_height=9,
+    )
+    scans = imports.subjects(conn)
+    [desc, lone] = scans
+    derived = frozenset(script for _, script in ac.descriptor_scripts(conn, ac.descriptors(conn)[0].id))
+    assert len(derived) == 3
+    assert imports.covered_scripts(conn, scans, []) == derived | {lone_script}
+    assert imports.covered_scripts(conn, scans, [desc.subject]) == frozenset({lone_script})
+    assert imports.covered_scripts(conn, scans, [lone.subject]) == derived
+    assert imports.covered_scripts(conn, scans, [desc.subject, lone.subject]) == frozenset()
+    assert imports.covered_scripts(conn, scans, [lone.subject, "addrs:0:gone"]) is None
+    # a scan holding something other than a raw script: its scripts can't be told
+    odd = Scan("addrs:0:odd", ("addr(" + lone_address + ")",), start_height=0)
+    assert imports.covered_scripts(conn, [odd], []) is None
+    assert imports.covered_scripts(conn, [odd], [odd.subject]) == frozenset()
 
 
 def test_many_addresses_are_a_few_subjects(conn: sqlite3.Connection, wallet: int) -> None:

@@ -27,15 +27,17 @@ import itertools
 import logging
 import queue
 import threading
+import time
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
 from coinacct.chain import node_checks
+from coinacct.chain.mempool import UNKNOWN, MempoolView
 from coinacct.chain.scans import Scan
 from coinacct.chain.txs import ChainRpc
 from coinacct.domain.secret import Secret
-from coinacct.services import chain_sync
+from coinacct.services import chain_sync, imports
 from coinacct.services.discovery import Grown
 from coinacct.storage.chain_cache import scan_marker
 from coinacct.storage.db import Connection
@@ -43,6 +45,9 @@ from coinacct.storage.db import Connection
 log = logging.getLogger(__name__)
 
 POLL_SECONDS: Final = 30.0
+# A mempool pass older than this checks nothing (ADR 0041 §5, T-207): every poll on an unchanged tip
+# refreshes it, so only a node that stopped answering lets one age this far.
+MEMPOOL_MAX_AGE: Final = 5 * POLL_SECONDS
 KEEP_FINISHED: Final = 50  # finished jobs kept for `job()`; older ones (and their results) go
 STOP_SECONDS: Final = 2.0
 # The shutdown step's waits: the poller's join, the abort call, the worker's join (T-405).
@@ -183,10 +188,47 @@ class JobWorker:
 Discover = Callable[[ChainRpc, Connection, Collection[str], Callable[[], bool]], Grown]
 
 
+class LastMempool:
+    """The last mempool pass, for the ledger (ADR 0041 §5, T-207): in memory only, never stored (PLAN
+    §1, the pass is ephemeral). None while no chain jobs run (offline); once they start, `UNKNOWN`
+    until a sync finishes a pass, and again after a sync that failed or that the tip moved under, so
+    every traced wallet blocks until a pass holds (fail closed)."""
+
+    def __init__(
+        self, *, max_age: float = MEMPOOL_MAX_AGE, now: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._lock = threading.Lock()
+        self._view: MempoolView | None = None
+        self._at = 0.0
+        self._max_age, self._now = max_age, now
+
+    def get(self) -> MempoolView | None:
+        """The last pass; one older than `max_age` covers nothing, though what it saw still blocks."""
+        with self._lock:
+            view, age = self._view, self._now() - self._at
+        if view is not None and age > self._max_age:
+            return MempoolView(view.pending, None, view.tip)
+        return view
+
+    def now(self) -> float:
+        """The clock passes are stamped with: a pass is stamped when it starts, never after."""
+        return self._now()
+
+    def age(self) -> float | None:
+        """Seconds since the last pass was set, or None if none was."""
+        with self._lock:
+            return None if self._view is None else self._now() - self._at
+
+    def set(self, view: MempoolView, *, at: float | None = None) -> None:
+        """Keep `view`, as of `at` (when its pass started), or now."""
+        with self._lock:
+            self._view, self._at = view, self._now() if at is None else at
+
+
 class TipPoller:
     """Polls the node's tip and queues a tip-change job when it moves (§3, §8.4)."""
 
-    def __init__(  # noqa: PLR0913 - the node, the DB, the worker, what to scan, and discovery
+    def __init__(  # noqa: PLR0913 - the node, the DB, the worker, what to scan, discovery and the mempool
         self,
         rpc: ChainRpc,
         conn: Connection,
@@ -195,9 +237,13 @@ class TipPoller:
         *,
         interval: float = POLL_SECONDS,
         discover: Discover | None = None,
+        mempool: LastMempool | None = None,
     ) -> None:
         self._rpc, self._conn, self._worker, self._subjects = rpc, conn, worker, subjects
         self._discover = discover
+        self._mempool = mempool
+        if mempool is not None:
+            mempool.set(UNKNOWN)  # online: nothing is checked until a sync finishes a pass
         self._interval = interval
         self._last: object = None
         self._requested = threading.Event()
@@ -219,7 +265,7 @@ class TipPoller:
         if self._worker.pending("sync"):
             return None  # a sync running now keeps any request for the one after it
         if best == self._last and not self._requested.is_set():
-            return None
+            return self._refresh_due()
         self._requested.clear()  # the job queued here reads the subjects when it starts
         self._last = best
         return self._worker.submit("sync", self._sync)
@@ -237,11 +283,26 @@ class TipPoller:
         if cancelled.is_set():
             self._last = None
             return None
+        started = None if self._mempool is None else self._mempool.now()  # the pass is no newer than this
         try:
-            result = chain_sync.sync(self._rpc, self._conn, self._subjects(), cancelled.is_set)
+            scans = self._subjects()  # a failed read re-queues the sync as a failed sync does
+            result = chain_sync.sync(self._rpc, self._conn, scans, cancelled.is_set)
         except BaseException:
             self._last = None  # failed: the next poll queues the sync again, tip moved or not
+            if self._mempool is not None:
+                self._mempool.set(UNKNOWN)
             raise
+        if self._mempool is not None and started is not None:
+            self._mempool.set(
+                UNKNOWN
+                if result.pending is None or result.target is None
+                else MempoolView(
+                    result.pending,
+                    self._covered(scans, result.mempool_refused, result.mempool_refused_scripts),
+                    result.target.blockhash,
+                ),
+                at=started,
+            )
         if not result.complete and (result.waiting or not result.over_budget):
             self._last = None  # unfinished: the next poll queues the sync again
         elif result.target is not None:
@@ -254,6 +315,48 @@ class TipPoller:
         if result.named is not None and result.named.more:
             self.request_sync()  # more transactions events name than one sync caches (#372)
         return result
+
+    def _refresh_due(self) -> int | None:
+        """On an unchanged tip, a mempool pass alone once the last is half a poll old (ADR 0041 §5,
+        T-207): transactions arrive between blocks, so every poll refreshes it. The job's id, or None."""
+        mempool = self._mempool
+        if mempool is None or self._worker.pending("mempool"):
+            return None
+        age = mempool.age()
+        if age is not None and age < self._interval / 2:
+            return None
+        return self._worker.submit("mempool", self._refresh)
+
+    def _refresh(self, cancelled: threading.Event) -> None:
+        mempool = self._mempool
+        if mempool is None or cancelled.is_set():
+            return
+        started = mempool.now()
+        try:
+            scans = self._subjects()
+            found = chain_sync.mempool_refresh(self._rpc, self._conn, scans)
+        except BaseException:
+            mempool.set(UNKNOWN)
+            raise
+        mempool.set(
+            UNKNOWN
+            if found.pending is None or found.tip is None
+            else MempoolView(
+                found.pending, self._covered(scans, found.refused, found.refused_scripts), found.tip.blockhash
+            ),
+            at=started,
+        )
+
+    def _covered(
+        self, scans: Sequence[Scan], refused: Sequence[str], busy: Sequence[str]
+    ) -> frozenset[str] | None:
+        """The scripts the pass covered; None, covering none, if the DB can't say (fail closed). Read
+        before `_grow_windows`, so a grown window's scripts aren't counted until a pass runs over them."""
+        try:
+            return imports.covered_scripts(self._conn, scans, refused, busy)
+        except Exception as e:
+            log.warning("mapping the mempool pass's refused subjects failed: %s", type(e).__name__)
+            return None
 
     def _grow_windows(
         self, discover: Discover, result: chain_sync.SyncResult, cancelled: threading.Event
@@ -346,7 +449,7 @@ def no_subjects() -> Sequence[Scan]:
     return ()
 
 
-def start_chain_jobs(  # noqa: PLR0913 - the endpoint, its credentials, the DB, the subjects and discovery
+def start_chain_jobs(  # noqa: PLR0913 - the endpoint, its credentials, the DB, the subjects, discovery and the mempool
     host: str,
     port: int,
     user: str,
@@ -355,12 +458,13 @@ def start_chain_jobs(  # noqa: PLR0913 - the endpoint, its credentials, the DB, 
     db: Connection,
     subjects: Callable[[], Sequence[Scan]] = no_subjects,
     discover: Discover | None = None,
+    mempool: LastMempool | None = None,
 ) -> ChainJobs:
     """Start the job worker and the tip poller against the configured node (online mode only)."""
     rpc = node_checks.connect(host, port, user, password)
     abort_rpc = node_checks.connect(host, port, user, password, timeout=ABORT_SECONDS)
     worker = JobWorker()
-    poller = TipPoller(rpc, db, worker, subjects, discover=discover)
+    poller = TipPoller(rpc, db, worker, subjects, discover=discover, mempool=mempool)
     worker.start()
     poller.start()
     return ChainJobs(abort_rpc, db, worker, poller)
