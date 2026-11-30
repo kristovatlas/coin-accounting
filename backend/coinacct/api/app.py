@@ -39,6 +39,14 @@ Routes:
   stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
   coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
   busy DB 503.
+- Report exports (bearer; PLAN §8, M7, ADR 0045, T-702, T-108), through `services.exports`: `POST
+  /api/exports/<report>` with `{"year": "YYYY"}` (or `{"as_of": "YYYY-MM-DD"}` for holdings) and
+  `"format": "csv"` (any report) or `"json"` (the audit trail) writes the report under
+  `<data>/exports/` under a name the app chooses, and replies 201 with that name; `POST
+  /api/exports/<report>/download` with the same body replies with the file itself, as an attachment,
+  for the browser to save once the user has confirmed where (architecture §6). A blocked report is a
+  409 with the report's JSON reply (what blocks it, and the envelope); a write the app refuses (shutdown
+  has begun, or the volume can't take it) a 503 with a fixed message.
 - Reports (bearer; PLAN §8, M7, ADR 0011, ADR 0040, ADR 0044, T-507 to T-510), through
   `services.reports.Reports`, each from one ledger run: `GET /api/reports/8949?year=YYYY` (Form 8949's
   rows and box totals), `/api/reports/income?year=YYYY`, `/api/reports/summary?year=YYYY` (realized
@@ -104,7 +112,7 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -118,6 +126,7 @@ from coinacct.domain.chain import MAX_SATS
 from coinacct.domain.keys import PrivateKeyError
 from coinacct.services import doxx as doxx_service
 from coinacct.services import events as event_service
+from coinacct.services import exports as export_service
 from coinacct.services import imports as import_service
 from coinacct.services import ledger as ledger_service
 from coinacct.services import price_cache
@@ -249,6 +258,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     settings: settings_service.Settings | None = None,
     planner: doxx_service.Planner | None = None,
     reports: report_service.Reports | None = None,
+    exports: export_service.Exports | None = None,
 ) -> SecurityMiddleware:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -282,6 +292,14 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     @app.exception_handler(Busy)
     async def busy(request: Request, exc: Busy) -> Response:
         return JSONResponse({"error": str(exc)}, status_code=503)
+
+    @app.exception_handler(export_service.ExportError)
+    async def unwritten(request: Request, exc: Exception) -> Response:
+        return JSONResponse({"error": str(exc)}, status_code=503)  # storage's fixed messages (T-403)
+
+    @app.exception_handler(export_service.ExportBlocked)
+    async def blocked(request: Request, exc: export_service.ExportBlocked) -> Response:
+        return JSONResponse(_report_json(exc.report), status_code=409)
 
     @app.exception_handler(NotFound)
     async def not_found(request: Request, exc: NotFound) -> Response:
@@ -354,6 +372,8 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     for service, routes in later:
         if service is not None:
             routes(app, service, authenticated)
+    if reports is not None and exports is not None:
+        _export_routes(app, reports, exports, authenticated)
     return SecurityMiddleware(app, port=port)
 
 
@@ -1215,6 +1235,59 @@ def _report_routes(app: FastAPI, reports: report_service.Reports, authenticated:
     @app.get("/api/reports/holdings", dependencies=authenticated)
     def holdings(as_of: Annotated[str, Query(max_length=16)]) -> dict[str, Any]:
         return _report_json(reports.holdings(_as_of(as_of)))
+
+
+class ExportRequest(Strict):
+    year: str | None = Field(default=None, max_length=8)
+    as_of: str | None = Field(default=None, max_length=16)
+    format: Literal["csv", "json"] = "csv"
+
+
+type ExportWhich = Literal["8949", "income", "summary", "holdings", "audit-trail"]
+_EXPORT_PARAM: Final = "holdings take as_of (YYYY-MM-DD) and every other report a year (YYYY), not both"
+_JSON_ONLY_AUDIT: Final = "only the audit trail is exported as JSON; every report is exported as CSV"
+
+
+def _export_routes(
+    app: FastAPI, reports: report_service.Reports, exports: export_service.Exports, authenticated: list[Any]
+) -> None:
+    def rendered(which: ExportWhich, body: ExportRequest) -> tuple[int | date, Any]:
+        """The report, built in this request (ADR 0045), and its rendered export."""
+        if (which == "holdings") != (body.as_of is not None) or (body.year is None) == (body.as_of is None):
+            raise ImportRefused(_EXPORT_PARAM)
+        if body.format == "json" and which != "audit-trail":
+            raise ImportRefused(_JSON_ONLY_AUDIT)
+        param: int | date
+        if body.as_of is not None:
+            param = _as_of(body.as_of)
+            out: report_service.Report[Any] = reports.holdings(param)
+        else:
+            param = _year(body.year or "")
+            build = {
+                "8949": reports.form_8949,
+                "income": reports.income,
+                "summary": reports.summary,
+                "audit-trail": reports.audit_trail,
+            }[which]
+            out = build(param)
+        if body.format == "json":
+            return param, export_service.Exports.json_of(out, _report_json(out))
+        return param, export_service.csv_of(out, param)
+
+    @app.post("/api/exports/{which}", status_code=201, dependencies=authenticated)
+    def save(which: ExportWhich, body: ExportRequest) -> dict[str, str]:
+        param, text = rendered(which, body)
+        return {"name": exports.save(which, param, body.format, text)}
+
+    @app.post("/api/exports/{which}/download", dependencies=authenticated)
+    def download(which: ExportWhich, body: ExportRequest) -> Response:
+        param, text = rendered(which, body)
+        export = exports.export(which, param, body.format, text)
+        # the app's own name: no user text reaches the header (T-401); the browser saves it (§6, R-5)
+        disposition = f'attachment; filename="{export.name}"'
+        return Response(
+            export.text, media_type=export.media_type, headers={"Content-Disposition": disposition}
+        )
 
 
 def _price_routes(app: FastAPI, reader: price_cache.PriceReader, authenticated: list[Any]) -> None:
