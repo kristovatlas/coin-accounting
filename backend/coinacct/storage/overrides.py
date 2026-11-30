@@ -121,15 +121,18 @@ def set_override(  # noqa: PLR0913 - the coin, the owner, the answer and the tim
 
 def withdraw_override(conn: sqlite3.Connection, override_id: int, *, at: str) -> None:
     """Undo an override that still holds; refused for one already withdrawn or unknown."""
-    with transaction(conn):
-        row = conn.execute(
-            f"SELECT {_COLUMNS} FROM doxx_override"  # noqa: S608 - a fixed column list
-            " WHERE id = ? AND withdrawn_at IS NULL",
-            (override_id,),
-        ).fetchone()
-        if row is None:
-            raise OverrideConflict(NOT_HOLDING)
-        _withdraw(conn, _override(row), at)
+    try:
+        with transaction(conn):
+            row = conn.execute(
+                f"SELECT {_COLUMNS} FROM doxx_override"  # noqa: S608 - a fixed column list
+                " WHERE id = ? AND withdrawn_at IS NULL",
+                (override_id,),
+            ).fetchone()
+            if row is None:
+                raise OverrideConflict(NOT_HOLDING)
+            _withdraw(conn, _override(row), at)
+    except sqlite3.IntegrityError:
+        raise AccountsError("that override wasn't withdrawn") from None
 
 
 def holding(conn: sqlite3.Connection) -> list[Override]:

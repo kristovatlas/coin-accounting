@@ -127,10 +127,10 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     expect(asked).toHaveLength(1);
     expect(asked[0]).toContain("An exchange is certain");
     await expect(page.locator("#planner-overrides li")).toContainText(`${outpoint}: An exchange can't link it`);
-    await expect(page.locator("#planner-suppressed")).toContainText(`${outpoint}: An exchange (certain, received from them)`);
+    await expect(page.locator("#planner-suppressed")).toContainText(`${outpoint}: An exchange (certain, received from them, as you recorded)`);
     await expect(row.locator(".planner-link", { hasText: "received from them" })).toHaveCount(0);
     // the coin says what was removed, and its group isn't a plain "No known link"
-    await expect(row.locator(".planner-removed")).toContainText("Removed by you: An exchange (certain, received from them)");
+    await expect(row.locator(".planner-removed")).toContainText("Removed by you: An exchange (certain, received from them, as you recorded)");
     await expect(groups.filter({ has: page.locator(".planner-set", { hasText: "after your removals" }) })).toHaveCount(1);
     await expect(groups.filter({ has: page.locator(".planner-set", { hasText: /^No known link$/ }) })).toHaveCount(0);
     await expect(page.locator("#planner-edit-error")).toHaveCount(0);
