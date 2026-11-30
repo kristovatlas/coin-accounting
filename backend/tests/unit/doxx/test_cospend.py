@@ -1,0 +1,173 @@
+"""Co-spend suggestions (`doxx.cospend`, ADR 0010, PLAN §3, T-504): the common-input heuristic, as
+suggestions only, for the user's addresses and anyone's tagged ones; withheld for a transaction that
+is or looks like a mix, or is unconfirmed. Synthetic data only."""
+
+from __future__ import annotations
+
+from hypothesis import given
+from hypothesis import strategies as st
+
+from coinacct.doxx.cospend import (
+    COINJOIN_EQUAL_OUTPUTS,
+    Candidate,
+    CoSpend,
+    CoSpendInput,
+    Suggestion,
+    looks_like_coinjoin,
+    suggest_cospend,
+)
+
+ME, EXCHANGE = 1, 4
+MINE = CoSpendInput("0014" + "aa" * 20, "bcrt1qmine", ME, 7)
+MINE_TOO = CoSpendInput("0014" + "ab" * 20, None, ME, 9)
+EXCHANGES = CoSpendInput("0014" + "dd" * 20, None, EXCHANGE, None)  # tagged as an exchange's
+STRANGER = CoSpendInput("0014" + "cc" * 20, "bcrt1qstranger", None, None)
+STRANGER_2 = CoSpendInput("0014" + "cd" * 20, None, None, None)
+UNKNOWN_COIN = CoSpendInput(None, None, None, None)  # a coinbase, or a prevout not held
+PLAIN = [50_000, 19_000]  # payment and change: not a mix
+
+
+def test_an_unknown_input_spent_with_the_users_coin_is_suggested_as_the_users_t504() -> None:
+    assert suggest_cospend([MINE, STRANGER], PLAIN, None, confirmed=True) == CoSpend(
+        (Candidate(ME, (7,)),), (Suggestion(STRANGER.script_hex or "", "bcrt1qstranger"),), None
+    )
+
+
+def test_an_unknown_input_spent_with_a_tagged_address_is_suggested_as_its_owners_t504() -> None:
+    # PLAN §3: "addresses co-spent with a tagged address are suggested as the same entity"
+    found = suggest_cospend([EXCHANGES, STRANGER], PLAIN, None, confirmed=True)
+    assert found == CoSpend(
+        (Candidate(EXCHANGE, ()),), (Suggestion(STRANGER.script_hex or "", "bcrt1qstranger"),), None
+    )
+
+
+def test_inputs_of_several_owners_make_each_a_candidate() -> None:
+    found = suggest_cospend([EXCHANGES, MINE_TOO, STRANGER, MINE], PLAIN, None, confirmed=True)
+    assert [s.script_hex for s in found.suggestions] == [STRANGER.script_hex]
+    assert found.candidates == (Candidate(ME, (7, 9)), Candidate(EXCHANGE, ()))
+
+
+def test_nothing_is_suggested_or_withheld_when_nothing_recorded_is_spent() -> None:
+    assert suggest_cospend([STRANGER, STRANGER_2], PLAIN, True, confirmed=False) == CoSpend((), (), None)
+    assert suggest_cospend([], PLAIN, None, confirmed=True) == CoSpend((), (), None)
+
+
+def test_an_address_already_recorded_isnt_suggested() -> None:
+    # the owners still come back, so the UI can show a shared spend with nothing to suggest
+    assert suggest_cospend([MINE, EXCHANGES, MINE_TOO], PLAIN, None, confirmed=True) == CoSpend(
+        (Candidate(ME, (7, 9)), Candidate(EXCHANGE, ())), (), None
+    )
+
+
+def test_an_input_whose_coin_is_unknown_has_nothing_to_suggest() -> None:
+    assert suggest_cospend([MINE, UNKNOWN_COIN], PLAIN, None, confirmed=True) == CoSpend(
+        (Candidate(ME, (7,)),), (), None
+    )
+
+
+def test_an_input_spending_an_empty_script_isnt_suggested() -> None:
+    # the parser allows an empty scriptPubKey; the user DB holds no such address
+    assert suggest_cospend(
+        [MINE, CoSpendInput("", None, None, None)], PLAIN, None, confirmed=True
+    ) == CoSpend((Candidate(ME, (7,)),), (), None)
+
+
+def test_each_address_is_suggested_once() -> None:
+    found = suggest_cospend([MINE_TOO, STRANGER, MINE, STRANGER, STRANGER_2], PLAIN, None, confirmed=True)
+    assert found.withheld is None
+    assert [s.script_hex for s in found.suggestions] == [STRANGER.script_hex, STRANGER_2.script_hex]
+    assert found.candidates == (Candidate(ME, (7, 9)),)
+
+
+def test_a_transaction_the_user_flagged_as_mixing_suggests_nothing_t504() -> None:
+    assert suggest_cospend([MINE, STRANGER], PLAIN, True, confirmed=True) == CoSpend(
+        (Candidate(ME, (7,)),), (), "mixing_flag"
+    )
+
+
+def test_an_unconfirmed_transaction_suggests_nothing_t506() -> None:
+    # it may be replaced or never confirm: nothing from it reaches the records
+    withheld = CoSpend((Candidate(ME, (7,)),), (), "unconfirmed")
+    assert suggest_cospend([MINE, STRANGER], PLAIN, None, confirmed=False) == withheld
+    assert suggest_cospend([MINE, STRANGER], PLAIN, False, confirmed=False) == withheld
+
+
+def test_a_transaction_a_reorg_removed_and_that_waits_for_review_suggests_nothing_t506() -> None:
+    # even mined again since: what was built on it is checked first
+    assert suggest_cospend([MINE, STRANGER], PLAIN, False, confirmed=True, queued=True) == CoSpend(
+        (Candidate(ME, (7,)),), (), "queued_for_review"
+    )
+
+
+def test_an_unflagged_transaction_that_looks_like_a_coinjoin_suggests_nothing_t504() -> None:
+    outputs = [100_000] * COINJOIN_EQUAL_OUTPUTS + [3_210]
+    assert suggest_cospend([MINE, STRANGER], outputs, None, confirmed=True) == CoSpend(
+        (Candidate(ME, (7,)),), (), "looks_like_coinjoin"
+    )
+
+
+def test_the_users_explicit_not_mixing_overrides_the_coinjoin_guess() -> None:
+    outputs = [100_000] * COINJOIN_EQUAL_OUTPUTS
+    found = suggest_cospend([MINE, STRANGER], outputs, False, confirmed=True)
+    assert found.withheld is None and [s.script_hex for s in found.suggestions] == [STRANGER.script_hex]
+
+
+def test_the_coinjoin_guess_needs_enough_outputs_of_one_non_zero_value() -> None:
+    assert looks_like_coinjoin([5] * COINJOIN_EQUAL_OUTPUTS)
+    assert not looks_like_coinjoin([5] * (COINJOIN_EQUAL_OUTPUTS - 1) + [6])
+    assert not looks_like_coinjoin([0] * (COINJOIN_EQUAL_OUTPUTS + 2))  # OP_RETURNs carry no value
+    assert not looks_like_coinjoin([])
+
+
+def _input(script: str | None, entity: int | None, account: int | None) -> CoSpendInput:
+    # the schema: the user's address has one account; anyone else's none; an unrecorded one no owner
+    if entity is None:
+        return CoSpendInput(script, None, None, None)
+    return CoSpendInput(script, None, entity, account if entity == ME else None)
+
+
+inputs = st.builds(
+    _input,
+    st.one_of(st.none(), st.sampled_from(["", "00", "01", "02", "03"])),
+    st.one_of(st.none(), st.sampled_from([ME, EXCHANGE, 5])),
+    st.integers(1, 3),
+)
+
+
+@given(
+    st.lists(inputs, max_size=8),
+    st.lists(st.integers(0, 4), max_size=8),
+    st.sampled_from([None, True, False]),
+    st.booleans(),
+    st.booleans(),
+)
+def test_suggestions_follow_the_rules_for_any_transaction_t504(
+    ins: list[CoSpendInput], outs: list[int], mixing: bool | None, confirmed: bool, queued: bool
+) -> None:
+    found = suggest_cospend(ins, outs, mixing, confirmed=confirmed, queued=queued)
+    unrecorded = {i.script_hex for i in ins if i.entity_id is None and i.script_hex}
+    owners = {i.entity_id for i in ins if i.entity_id is not None}
+    assert {s.script_hex for s in found.suggestions} <= unrecorded
+    assert len({s.script_hex for s in found.suggestions}) == len(found.suggestions)
+    assert {c.entity_id for c in found.candidates} == owners
+    for c in found.candidates:  # the user's accounts among the recorded inputs; none for anyone else
+        accounts = {i.tax_account_id for i in ins if i.entity_id == ME and i.tax_account_id is not None}
+        assert c.tax_account_ids == (tuple(sorted(accounts)) if c.entity_id == ME else ())
+    if found.withheld is not None or not owners:
+        assert found.suggestions == ()
+    expected = (
+        None
+        if not owners
+        else "mixing_flag"
+        if mixing is True
+        else "unconfirmed"
+        if not confirmed
+        else "queued_for_review"
+        if queued
+        else "looks_like_coinjoin"
+        if mixing is None and looks_like_coinjoin(outs)
+        else None
+    )
+    assert found.withheld == expected
+    if expected is None and owners:
+        assert {s.script_hex for s in found.suggestions} == unrecorded
