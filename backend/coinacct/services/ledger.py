@@ -130,6 +130,7 @@ from coinacct.tax.engine import (
 
 # the engine's result types are re-exported for the API, which imports only services (architecture §2)
 __all__ = [
+    "RECEIVED",
     "REFUSED",
     "Allocation",
     "GiftGiven",
@@ -138,6 +139,7 @@ __all__ = [
     "Moved",
     "Run",
     "Unchecked",
+    "UncheckedCoin",
     "UnknownBasis",
     "Untraced",
     "automatic_accounts",

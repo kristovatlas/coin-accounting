@@ -1,0 +1,259 @@
+"""Coins received from outside the user's wallets (ADR 0041 §4, ADR 0046 §1, §2; THREAT_MODEL T-508,
+T-509): the ledger passes each to the engine as `Received`, in chain order, where it draws from its
+wallet's pool if it arrived before the tracking start, and blocks otherwise."""
+
+from __future__ import annotations
+
+import functools
+import sqlite3
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from coinacct.domain.chain import Outpoint, TxOut
+from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin
+from coinacct.storage import chain_cache as cc
+from coinacct.storage import events as ev
+from coinacct.storage import tracing as tr
+from coinacct.storage.chain_state import record_chain
+from coinacct.storage.datadir import open_data_dir
+from coinacct.storage.db import open_db, open_reader
+from coinacct.tax.engine import Received, UnknownBasis, Untraced
+from tests.unit.services.test_ledger import (
+    AT,
+    KEYHASH,
+    OTHER_SCRIPT,
+    SPENT,
+    STRANGER,
+    WALLET_SCRIPT,
+    Chain,
+    h,
+)
+
+D = Decimal
+ARRIVED = datetime(2024, 6, 1, 12, tzinfo=UTC)  # the coin's block time
+START = datetime(2024, 7, 1, tzinfo=UTC)  # a tracking start after it
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Iterator[tuple[sqlite3.Connection, Ledger]]:
+    d = tmp_path / "data"
+    d.mkdir(mode=0o700)
+    data = open_data_dir(str(d))
+    conn = open_db(data)
+    record_chain(conn, "regtest")
+    yield conn, Ledger(functools.partial(open_reader, data))
+    conn.close()
+
+
+@pytest.fixture
+def chain(db: tuple[sqlite3.Connection, Ledger]) -> Chain:
+    return Chain(db[0])
+
+
+def receive(  # noqa: PLR0913 - the coin, its block, and how the transaction pays it
+    chain: Chain,
+    txid: str = h(50),
+    height: int = 120,
+    when: datetime = ARRIVED,
+    sats: int = 2_000,
+    *,
+    script: str = WALLET_SCRIPT,
+    spends: TxOut | None = None,
+    outputs: tuple[TxOut, ...] | None = None,
+    cached: bool = True,
+) -> str:
+    """A transaction from outside paying `sats` to `script` on output 0, as the chain sync records it:
+    the scan's activity row, and (`cached`) its cached copy."""
+    spent = spends or TxOut(9_000, STRANGER, KEYHASH)
+    paid = outputs or (TxOut(sats, script, KEYHASH), TxOut(spent.sats - sats - 10, STRANGER, KEYHASH))
+    if cached:
+        chain.tx(txid, height, when, ((Outpoint(h(98), 0), spent),), paid)
+    cc.put_activity(
+        chain.conn,
+        [
+            cc.Activity("receive", script, txid, n, o.sats, h(10_000 + height), height)
+            for n, o in enumerate(paid)
+            if o.script_hex == script
+        ],
+        chain.tip,
+    )
+    return f"{txid}:0"
+
+
+def received(run: Run) -> list[Received]:
+    return [e for e in run.inputs if isinstance(e, Received)]
+
+
+def pool(chain: Chain, sats: int = 5_000) -> int:
+    """A buy into the wallet linked to no coin: its lots are in the wallet's pool."""
+    return ev.add_event(
+        chain.conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(days=30), sats, D("5.00")), at=AT
+    )
+
+
+def test_a_coin_received_before_the_tracking_start_draws_from_the_pool_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    buy = pool(chain)
+    coin = receive(chain)
+    run = ledger.run()
+    assert run.unchecked == () and run.blocking == ()
+    (r,) = received(run)
+    assert (r.id, r.account, r.outpoint, r.value, r.on, r.at) == (
+        f"rx{coin}",
+        str(chain.wallet),
+        coin,
+        2_000,
+        ARRIVED.date(),
+        ARRIVED,
+    )
+    # its rank is its output's in the whole transaction's canonical order: the stranger's larger change first
+    assert r.place is not None and (r.place.height, r.place.block_time, r.rank) == (120, ARRIVED, 1)
+    assert [(d.received, d.lot, d.sats) for d in run.result.draws] == [(f"rx{coin}", str(buy), 2_000)]
+
+
+def test_a_coin_received_after_the_tracking_start_with_no_link_blocks_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The fixture's tracking start is in 2020: the coin is an unrecorded receipt."""
+    _conn, ledger = db
+    coin = receive(chain)
+    run = ledger.run()
+    assert [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)] == [
+        (f"rx{coin}", "unrecorded_receipt")
+    ]
+
+
+def test_a_pool_short_of_a_received_coin_leaves_a_placeholder_that_blocks_t509(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain, 500)
+    coin = receive(chain)
+    run = ledger.run()
+    assert UnknownBasis(f"rx{coin}@@placeholder") in run.blocking
+    assert sum(d.sats for d in run.result.draws) == 500
+
+
+def test_a_spend_of_a_coin_that_drew_from_the_pool_is_traced_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The received coin runs before the spend (an earlier block), so the spend takes the pool's lot."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    buy = pool(chain)
+    coin = receive(chain, sats=1_000)
+    chain.spend(prevout=Outpoint(h(50), 0))
+    run = ledger.run()
+    assert run.blocking == ()
+    assert [a.lot for a in run.result.allocations] == [str(buy)]
+    assert coin == f"{h(50)}:0"
+
+
+def test_coins_the_wallet_doesnt_receive_from_outside_arent_passed_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A linked coin (its link covers it), a traced spend's change (it holds that spend's lots, §2.6),
+    and a coin from a transaction spending the user's own coin aren't received from outside."""
+    _conn, ledger = db
+    chain.bought()
+    cc.put_activity(
+        chain.conn, [cc.Activity("receive", WALLET_SCRIPT, h(1), 0, 1_000, h(10_100), 100)], chain.tip
+    )
+    chain.spend()
+    cc.put_activity(
+        chain.conn, [cc.Activity("receive", WALLET_SCRIPT, h(2), 1, 390, h(10_150), 150)], chain.tip
+    )
+    receive(chain, h(51), 160, SPENT + timedelta(hours=1), spends=TxOut(9_000, OTHER_SCRIPT, KEYHASH))
+    run = ledger.run()
+    assert received(run) == []
+    assert run.unchecked == ()
+
+
+def test_a_receipt_the_cache_doesnt_hold_yet_blocks_its_wallet_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The sync saw it, but its copy isn't cached (or positioned) yet: until it is, the wallet can't be
+    traced whole, so it blocks and is left out."""
+    _conn, ledger = db
+    receive(chain, cached=False)
+    run = ledger.run()
+    assert run.unchecked == (UncheckedCoin(chain.wallet, h(50), "no_transaction"),)
+    assert str(chain.wallet) not in (run.wallets or {})
+
+
+def test_a_receipt_below_the_confirmation_threshold_waits(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    _conn, ledger = db
+    receive(chain, height=Chain.TIP_HEIGHT)  # one confirmation
+    run = ledger.run()
+    assert received(run) == [] and run.unchecked == ()
+
+
+def test_two_identical_outputs_to_the_wallet_block_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The canonical order can't tell which of two equal coins draws which lots (§2.3)."""
+    _conn, ledger = db
+    same = TxOut(2_000, WALLET_SCRIPT, KEYHASH)
+    receive(chain, outputs=(same, same, TxOut(4_990, STRANGER, KEYHASH)))
+    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "identical_outputs"),)
+
+
+def test_coins_one_transaction_pays_run_in_their_canonical_rank_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Largest first, whatever the output order."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(
+        chain,
+        outputs=(
+            TxOut(1_000, WALLET_SCRIPT, KEYHASH),
+            TxOut(3_000, OTHER_SCRIPT, KEYHASH),
+            TxOut(2_000, WALLET_SCRIPT, KEYHASH),
+        ),
+    )
+    assert [(r.outpoint, r.rank) for r in received(ledger.run())] == [(f"{h(50)}:2", 1), (f"{h(50)}:0", 2)]
+
+
+def test_a_receipt_whose_moment_would_reach_an_event_of_its_wallet_blocks_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The coin's block is dated half an hour before the block before it: pushed to that block's
+    moment, it would pass a buy of its wallet recorded in between, so it blocks naming the buy."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(chain, h(50), 120, ARRIVED)
+    receive(chain, h(51), 130, ARRIVED - timedelta(minutes=30))
+    between = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=10), 50, D("1.00")), at=AT
+    )
+    run = ledger.run()
+    assert run.unchecked == (UncheckedCoin(chain.wallet, h(51), "chain_order", between),)
+    assert received(run) == []
+
+
+def test_a_wallet_without_a_tracking_start_passes_no_receipts(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """It blocks already (`no_tracking_start`); its coins aren't passed."""
+    conn, ledger = db
+    tr.clear_tracking_start(conn, chain.wallet, at=AT)
+    receive(chain)
+    run = ledger.run()
+    assert received(run) == []
+    assert [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)] == [
+        (str(chain.wallet), "no_tracking_start")
+    ]
+    assert not [u for u in run.unchecked if not isinstance(u, Unchecked)]

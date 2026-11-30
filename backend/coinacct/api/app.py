@@ -957,6 +957,32 @@ def _part(part: Any) -> dict[str, Any]:
     return out
 
 
+def _untraced(item: Any) -> dict[str, Any]:
+    """A coin-tracing block (ADR 0041, ADR 0046): the ledger's own checks', or the engine's."""
+    if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
+        found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
+        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
+            found["other"] = item.other
+        return found
+    if isinstance(item, ledger_service.UncheckedCoin):  # a transaction from outside paying a traced wallet
+        coin: dict[str, object] = {"kind": "untraced", "account": item.account, "txid": item.txid}
+        coin["reason"] = item.reason
+        if item.other is not None:
+            coin["other"] = item.other
+        return coin
+    # the engine's: the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), a
+    # received coin's outpoint, or a wallet's without a tracking start, and the fixed reason only, never
+    # the engine's detail, free text the API doesn't promise (T-403)
+    if item.event.startswith(ledger_service.RECEIVED):
+        return {
+            "kind": "untraced",
+            "outpoint": item.event.removeprefix(ledger_service.RECEIVED),
+            "reason": item.reason,
+        }
+    named = "account" if item.reason == "no_tracking_start" else "event"
+    return {"kind": "untraced", named: int(item.event), "reason": item.reason}
+
+
 def _blocking(item: Any) -> dict[str, Any]:
     if isinstance(item, ledger_service.MissingLots):
         return {
@@ -967,17 +993,8 @@ def _blocking(item: Any) -> dict[str, Any]:
         }
     if isinstance(item, ledger_service.UnknownBasis):
         return {"kind": "unknown_basis", "lot": item.lot}
-    if isinstance(item, ledger_service.Untraced):
-        # the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), or a wallet's
-        # without a tracking start, and the fixed reason only, never the engine's detail, free text the
-        # API doesn't promise (T-403)
-        named = "account" if item.reason == "no_tracking_start" else "event"
-        return {"kind": "untraced", named: int(item.event), "reason": item.reason}
-    if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
-        found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
-        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
-            found["other"] = item.other
-        return found
+    if isinstance(item, ledger_service.Untraced | ledger_service.Unchecked | ledger_service.UncheckedCoin):
+        return _untraced(item)
     if isinstance(item, report_service.Reorged):  # a report's only, from the review queue (T-506)
         return {"kind": "reorged", "event": item.event}
     # the ledger passes no opening allocations, so the engine makes no other kind

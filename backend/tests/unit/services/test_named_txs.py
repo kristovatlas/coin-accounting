@@ -206,6 +206,24 @@ def test_the_named_txids_are_a_self_custody_accounts_leaving_events_and_every_li
     assert named_txids(conn) == sorted([LINKED, SPEND])
 
 
+def test_a_transaction_paying_a_self_custody_script_is_named_adr0041(conn: sqlite3.Connection) -> None:
+    """A coin received into a self-custody account is passed to the engine (`Received`, ADR 0041 §4), so
+    the transaction paying it is cached; one paying a script of no account (another entity's), and the
+    wallet's own spends, aren't named this way."""
+    other = ac.add_entity(conn, "Someone", "person")
+    ac.add_addresses(conn, [(STRANGER, None)], entity_id=other, tax_account_id=None, source="manual")
+    cc.put_activity(
+        conn,
+        [
+            cc.Activity("receive", WALLET_SCRIPT, h(70), 0, 5_000, bh(300), 300),
+            cc.Activity("receive", STRANGER, h(71), 0, 5_000, bh(300), 300),
+            cc.Activity("spend", WALLET_SCRIPT, h(72), 0, 5_000, bh(310), 310, Outpoint(h(70), 0)),
+        ],
+        TIP,
+    )
+    assert named_txids(conn) == sorted([LINKED, SPEND, h(70)])
+
+
 def test_a_transaction_already_cached_isnt_asked_for_again(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
