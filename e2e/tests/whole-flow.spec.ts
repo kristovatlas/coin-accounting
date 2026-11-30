@@ -1,0 +1,142 @@
+// The whole flow (PLAN §7 "End-to-end", M7): import a descriptor, open a transaction in the graph, tag an
+// address as an exchange's, record a sale whose lots the exchange account's standing order identifies
+// before the sale (ADR 0008, ADR 0021 §1), and export its Form 8949. Each wallet gets its tracking start
+// in the Coin tracing view first, so coin tracing doesn't block the reports (ADR 0041). The production
+// build under the real CSP. Synthetic regtest data only: the harness mines to a public test address.
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+
+import { expect, type Page, test } from "@playwright/test";
+
+import { MINED_TO, startApp, stop, watchCsp } from "./app";
+
+// A public BIP32 test vector's account key (no private key), as in import-addresses.spec.ts.
+const TPUB =
+  "tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp";
+
+/** A POST through the API with the page's own session: the UI has no form for custodial accounts yet
+ * (#319). Throws on a refusal, so a setup step can't fail silently. */
+async function post(page: Page, path: string, body: object): Promise<number> {
+  return page.evaluate(
+    async ([p, b]) => {
+      const response = await fetch(p, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(b),
+      });
+      if (!response.ok) throw new Error(`POST ${p} was refused: ${response.status}`);
+      return ((await response.json()) as { id: number }).id;
+    },
+    [path, body] as const,
+  );
+}
+
+test("a descriptor is imported, a transaction opened and tagged, and a timely sale's Form 8949 exported", async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  const violations = await watchCsp(page);
+  const app = await startApp();
+  try {
+    await page.goto(pathToFileURL(app.launchFile).href);
+    await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
+
+    // 1. Import a descriptor into a new wallet.
+    await page.locator("#new-wallet-name").fill("Cold wallet");
+    await page.locator("#new-wallet").click();
+    await expect(page.locator("#import-account option")).toHaveText(["Cold wallet"]);
+    await page.locator("#kind-descriptor").check();
+    await page.locator("#gap-limit").fill("3");
+    await page.locator("#import-text").fill(`wpkh(${TPUB}/0/*)`);
+    await page.locator("#preview-button").click();
+    await expect(page.locator("#preview-new li")).toHaveCount(3);
+    await page.locator("#import-button").click();
+    await expect(page.locator("#import-result")).toHaveText("Imported the descriptor. Its addresses are being scanned.");
+
+    // 2. An address with history (the miner's) in a second wallet, scanned, so the graph has a
+    // transaction to open.
+    await page.locator("#new-wallet-name").fill("Miner");
+    await page.locator("#new-wallet").click();
+    await expect(page.locator("#import-account option")).toHaveText(["Cold wallet", "Miner"]);
+    await page.locator("#import-account").selectOption({ label: "Miner" });
+    await page.locator("#kind-addresses").check();
+    await page.locator("#import-text").fill(MINED_TO);
+    await page.locator("#preview-button").click();
+    await page.locator("#import-button").click();
+    await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    const row = page.locator("#holdings-addresses tbody tr", { hasText: MINED_TO });
+    await expect(async () => {
+      await page.locator("#holdings-refresh").click();
+      await expect(row.locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
+    }).toPass({ timeout: 60_000 });
+    const outpoint = (await page.locator("#holdings-utxos .txid").first().textContent())?.trim() ?? "";
+    const [txid, vout] = outpoint.split(":");
+    expect(txid).toMatch(/^[0-9a-f]{64}$/);
+
+    // 3. Open it in the graph, and tag its output's address as an exchange's.
+    const exchange = await post(page, "/api/entities", { name: "An exchange", kind: "exchange" });
+    await page.locator("#graph-txid").fill(txid);
+    await page.locator("#graph-open").click();
+    await expect(page.locator("#graph-panel-txid")).toHaveText(txid);
+    const output = page.locator(`#graph-nodes [data-node="out:${txid}:${vout}"]`);
+    await output.click();
+    await expect(page.locator("#graph-panel-owner")).toHaveText("Owner: You");
+    await page.locator("#tag-owner").selectOption({ label: "An exchange" });
+    await page.locator("#tag-save").click();
+    await expect(page.locator("#tag-result")).toHaveText("Tag saved.");
+    await expect(page.locator("#graph-panel-owner")).toContainText("An exchange");
+
+    // 4. Each wallet's tracking start, in the Coin tracing view.
+    await page.locator("#tracing-refresh").click();
+    const starts = page.locator("#tracking-starts tbody tr");
+    await expect(starts).toHaveCount(2);
+    for (const name of ["Cold wallet", "Miner"]) {
+      const wallet = starts.filter({ hasText: name });
+      await wallet.getByLabel(`Tracking start for ${name} (UTC)`).fill("2024-01-01T00:00:00");
+      await wallet.locator(".set-start").click();
+      await expect(wallet.locator("td").nth(1)).toHaveText(/^2024-01-01T00:00:00/);
+    }
+
+    // 5. The exchange's account, whose standing order (FIFO, set when the account was made) identifies a
+    // sale's lots before the sale; a purchase and a sale in it.
+    const account = await post(page, "/api/tax-accounts", { name: "Broker", kind: "custodial", entity_id: exchange });
+    await post(page, "/api/events", { kind: "buy", account, at: "2025-01-02T10:00:00Z", sats: 100_000, usd: "50.00" });
+    const sale = await post(page, "/api/events", {
+      kind: "sell",
+      account,
+      at: "2025-03-01T10:00:00Z",
+      sats: 40_000,
+      usd: "10.00",
+    });
+
+    // 6. The year's Form 8949 shows the sale, with no late choice, and downloads after the warning.
+    // The sync may still be scanning the wallets' scripts after the re-tag (ADR 0048): retry until it
+    // has, and the report isn't blocked.
+    await page.locator("#report-year").selectOption("2025");
+    const report = page.locator("#report-8949");
+    await expect(async () => {
+      await page.locator("#reports-refresh").click();
+      await expect(report.locator(".form8949-box tbody tr")).toHaveCount(1, { timeout: 2_000 });
+    }).toPass({ timeout: 90_000 });
+    await expect(report.locator(".report-blocked")).toHaveCount(0);
+    const hash = await report.locator(".envelope-input-hash").innerText();
+    await report.locator(".export-download").click();
+    await expect(report.locator(".export-confirm")).toContainText("outside the encrypted data volume");
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      report.locator(".export-confirm-download").click(),
+    ]);
+    const text = await readFile(await download.path(), "utf-8");
+    const [rows, , late, envelope] = text.split("\r\n\r\n");
+    expect(rows.split("\r\n")[1]).toContain(`"0.00040000 BTC","2025-01-02",2025-03-01,10.00,20.00,-10.00,"short","${sale}"`);
+    expect(late.split("\r\n")).toHaveLength(1); // the late choices' header alone: the identification was timely
+    expect(envelope).toContain(`"input_hash","${hash}"`);
+
+    expect(await violations()).toEqual([]);
+  } finally {
+    await stop(app);
+  }
+});

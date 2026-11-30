@@ -449,5 +449,5 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
   - add mempool txs that are then replaced (RBF) or evicted
 
   Then assert that discovery, forward/backward expansion, cache invalidation, doxx tags and lot flow all match expectations.
-- **End-to-end** (Playwright, Linux + macOS): run the backend + UI against regtest and drive the whole flow: import descriptor → expand graph → tag exchange → record sell with timely identification → export 8949. The socket guard log confirms that no unexpected connections were made.
+- **End-to-end** (Playwright, Linux + macOS): run the backend + UI against regtest and drive the whole flow: import descriptor → expand graph → tag exchange → record sell with timely identification → export 8949. The socket guard log confirms that no unexpected connections were made. Built: `e2e/tests/whole-flow.spec.ts` (the sale's lots are identified by the exchange account's standing order, set before the sale; each wallet gets its tracking start in the Coin tracing view first).
 - **Mainnet smoke test:** run **by the human** on their node with a small address set once M1–M3 land. Agents do not take part.
