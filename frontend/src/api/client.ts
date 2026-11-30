@@ -521,7 +521,10 @@ export type Movement = {
   standing_order: boolean;
   txid: string | null;
 };
-export type AuditTrail = { tax_year: number; movements: Movement[]; not_recorded: string[] };
+// `pool`: a coin-traced wallet's lots on no coin at the year's end, probably a duplicate buy or an
+// unrecorded sale (ADR 0041 §4)
+export type PoolLot = { account: number; lot: string; sats: number };
+export type AuditTrail = { tax_year: number; movements: Movement[]; pool: PoolLot[]; not_recorded: string[] };
 /** A report as a route returns it: the envelope, and either its figures or what blocks it. */
 export type Report<T> = Envelope & (Blocked | (Built & T));
 

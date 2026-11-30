@@ -39,8 +39,36 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
     header, *rows = _rows((sold, given, unknown, moved))
     assert header[:4] == ["late_event", "identified_at", "replayed", "standing_part"]
     assert rows == [
-        ["7", AT.isoformat(), "yes", "allocation", "1", "", "500", "5.50", "2024-01-02", "30.00"],
-        ["8", AT.isoformat(), "no", "gift", "2", "", "10", "0.10", "2024-02-02", ""],
-        ["9", AT.isoformat(), "yes", "gift", "3", "", "10", "", "2024-02-02", ""],  # basis unknown
-        ["10", AT.isoformat(), "yes", "moved", "1", "1@10", "20", "0.20", "2024-01-02", ""],
+        [
+            "7",
+            AT.isoformat(),
+            "yes",
+            "allocation",
+            "1",
+            "",
+            "500",
+            "5.50",
+            "2024-01-02",
+            "30.00",
+            "",
+            "long",
+            "cost",
+        ],
+        ["8", AT.isoformat(), "no", "gift", "2", "", "10", "0.10", "2024-02-02", "", "", "", ""],
+        [
+            "9",
+            AT.isoformat(),
+            "yes",
+            "gift",
+            "3",
+            "",
+            "10",
+            "",
+            "2024-02-02",
+            "",
+            "",
+            "",
+            "",
+        ],  # basis unknown
+        ["10", AT.isoformat(), "yes", "moved", "1", "1@10", "20", "0.20", "2024-01-02", "", "4", "", ""],
     ]

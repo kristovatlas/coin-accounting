@@ -244,15 +244,39 @@ _PARTS: Final = [
     Column("late_choice", T),  # the choice was late: the `late` part has the standing method's figures
     Column("dropped_picks", T, optional=True),  # a stale choice, which wasn't used
     Column("dropped_at", T, optional=True),
+    # the event's own figures, as the JSON trail shows them: a transfer's destination and fee, the basis
+    # and date of the sats it moved with no lot, and a received gift's FMV and donor's date (ADR 0011)
+    Column("to_account", T, optional=True),
+    Column("fee_sats", INT, optional=True),
+    Column("missing_basis", D, optional=True),
+    Column("missing_acquired", DAY, optional=True),
+    Column("fmv", D, optional=True),
+    Column("donor_acquired", DAY, optional=True),
+    Column("donor_always_long", T, optional=True),
     Column("part", T),
     Column("lot", T),
     Column("into", T, optional=True),
     Column("sats", INT),
     Column("basis", D, optional=True),
-    Column("acquired", DAY, optional=True),  # a pool draw's is its lot's, not repeated here
+    Column("acquired", DAY, optional=True),  # the lot's date (a received gift's: the donor's)
     Column("proceeds", D, optional=True),
     Column("carried_fee", INT, optional=True),  # fee sats whose basis this part carries (ADR 0043)
     Column("carried_from", T, optional=True),  # the lots that fee basis came from: lot;lot
+    # an allocation's, as Form 8949 takes it: the sale date, the term, which basis rule applied (cost, a
+    # gift's donor basis or its FMV, ADR 0011) with the lot's own bases, and the box's inputs
+    Column("disposed", DAY, optional=True),
+    Column("term", T, optional=True),
+    Column("rule", T, optional=True),
+    Column("lot_basis", D, optional=True),
+    Column("lot_loss_basis", D, optional=True),
+    Column("inherited", T, optional=True),
+    Column("bought", T, optional=True),
+    # a lot's: the account it is in (a moved part's or a created lot's may differ from the event's),
+    # whether it counts as long-term whatever its dates, and a received gift's FMV basis for a loss
+    Column("part_account", T, optional=True),
+    Column("always_long", T, optional=True),
+    Column("loss_basis", D, optional=True),
+    Column("loss_from", DAY, optional=True),
 ]
 
 
@@ -268,72 +292,110 @@ def _from(lots: Sequence[str]) -> str | None:
     return ";".join(lots) or None
 
 
+def _term(long_term: bool) -> str:
+    return "long" if long_term else "short"
+
+
+def _part(kind: str, lot: str, sats: int, basis: object, acquired: object) -> dict[str, object]:
+    return {"part": kind, "lot": lot, "sats": sats, "basis": basis, "acquired": acquired}
+
+
+def _allocation(a: Any) -> dict[str, object]:
+    return {
+        "proceeds": a.proceeds,
+        "carried_fee": a.carried_fee,
+        "carried_from": _from(a.carried_from),
+        "disposed": a.disposed,
+        "term": _term(a.long_term),
+        "rule": a.rule,
+        "lot_basis": a.lot_basis,
+        "lot_loss_basis": a.lot_loss_basis,
+        "inherited": _yes(a.inherited),
+        "bought": _yes(a.bought),
+    }
+
+
+def _created(lot: Any) -> dict[str, object]:
+    return {
+        "part_account": lot.account,
+        "always_long": _yes(lot.always_long),
+        "loss_basis": lot.loss_basis,
+        "loss_from": lot.loss_from,
+    }
+
+
+def _head(m: Any) -> dict[str, object]:
+    """The columns every row of a movement shares: its event's, as the JSON trail shows them. A
+    coin-traced wallet's transaction is shown as its leaving event, as the JSON route shows it (ADR 0041
+    §2): the stored event's id, and its kind beside `wallet_tx`."""
+    e = m.event
+    leaving = getattr(e, "leaving", None)
+    shown = e if leaving is None else leaving
+    always = getattr(shown, "donor_always_long", None)
+    return {
+        "event": shown.id,
+        "account": getattr(shown, "account", None),
+        "kind": m.kind,
+        "leaving_kind": None if leaving is None else leaving.kind,
+        "on": e.on,
+        "txid": m.txid,
+        "method": m.method,
+        "stale_choice": _yes(m.stale),
+        "standing_order": _yes(m.standing_order),
+        "ignored_by_automatic": _yes(m.ignored_by_automatic),
+        "picks": _picks(getattr(shown, "picks", None)),
+        "identified_at": _at(getattr(shown, "identified_at", None)),
+        "late_choice": _yes(m.late is not None),
+        "dropped_picks": _picks(m.dropped_picks),
+        "dropped_at": _at(m.dropped_at),
+        "to_account": getattr(shown, "to", None),
+        "fee_sats": getattr(shown, "fee_sats", None),
+        "missing_basis": getattr(shown, "missing_basis", None),
+        "missing_acquired": getattr(shown, "missing_acquired", None),
+        "fmv": getattr(shown, "fmv", None),
+        "donor_acquired": getattr(shown, "donor_acquired", None),
+        "donor_always_long": None if always is None else _yes(always),
+    }
+
+
 def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
     """One row per lot part an event moved: a disposal's allocation, a gift's lot, a transfer's moved
     part, a lot it created, a received coin's draw or a replaced lot; and one row for an acquisition,
-    whose lot is the event itself."""
+    whose lot is the event itself. Each row carries what the JSON trail shows of its event and part."""
+    names = [c.name for c in _PARTS]
     for m in trail.movements:
         e = m.event
-        # a coin-traced wallet's transaction is shown as its leaving event, as the JSON route shows it
-        # (ADR 0041 §2): the stored event's id, and its kind beside `wallet_tx`
-        leaving = getattr(e, "leaving", None)
-        shown = e if leaving is None else leaving
-        head = [
-            shown.id,
-            getattr(shown, "account", None),
-            m.kind,
-            None if leaving is None else leaving.kind,
-            e.on,
-            m.txid,
-            m.method,
-            _yes(m.stale),
-            _yes(m.standing_order),
-            _yes(m.ignored_by_automatic),
-            _picks(getattr(shown, "picks", None)),
-            _at(getattr(shown, "identified_at", None)),
-            _yes(m.late is not None),
-            _picks(m.dropped_picks),
-            _at(m.dropped_at),
-        ]
+        head = _head(m)
+        rows: list[dict[str, object]] = []
         for a in m.allocations:
-            yield [
-                *head,
-                "allocation",
-                a.lot,
-                None,
-                a.sats,
-                a.basis,
-                a.acquired,
-                a.proceeds,
-                a.carried_fee,
-                _from(a.carried_from),
-            ]
+            rows.append(_part("allocation", a.lot, a.sats, a.basis, a.acquired) | _allocation(a))
         for g in m.gifts:
             basis = None if g.unknown_basis else g.basis
-            yield [*head, "gift", g.lot, None, g.sats, basis, g.acquired, None, None, None]
+            rows.append(
+                _part("gift", g.lot, g.sats, basis, g.acquired) | {"always_long": _yes(g.always_long)}
+            )
         for mv in m.moves:
-            yield [
-                *head,
-                "moved",
-                mv.lot,
-                mv.into,
-                mv.sats,
-                mv.basis,
-                mv.acquired,
-                None,
-                mv.carried_fee,
-                _from(mv.carried_from),
-            ]
-        for part, lots in (("created", m.created), ("replaced", m.replaced)):
+            moved = {
+                "into": mv.into,
+                "part_account": mv.to,
+                "carried_fee": mv.carried_fee,
+                "carried_from": _from(mv.carried_from),
+            }
+            rows.append(_part("moved", mv.lot, mv.sats, mv.basis, mv.acquired) | moved)
+        for kind, lots in (("created", m.created), ("replaced", m.replaced)):
             for lot in lots:
                 basis = None if lot.unknown_basis else lot.basis
-                yield [*head, part, lot.id, None, lot.sats, basis, lot.acquired, None, None, None]
-        for d in m.draws:
-            yield [*head, "drawn", d.lot, d.outpoint, d.sats, None, None, None, None, None]  # onto that coin
-        if not (m.allocations or m.gifts or m.moves or m.created or m.replaced or m.draws):
+                rows.append(_part(kind, lot.id, lot.sats, basis, lot.acquired) | _created(lot))
+        for d in m.draws:  # onto that coin
+            rows.append(_part("drawn", d.lot, d.sats, None, None) | {"into": d.outpoint})
+        if not rows:
             basis = getattr(e, "basis", None)
             kind = "acquired" if hasattr(e, "basis") else "none"
-            yield [*head, kind, e.id, None, e.sats, basis, e.on, None, None, None]
+            # the lot's own date: a received gift's lot takes the donor's (ADR 0011), as the engine does
+            acquired = getattr(e, "donor_acquired", None) or e.on
+            rows.append(_part(kind, e.id, e.sats, basis, acquired))
+        for row in rows:
+            yield [(head | row).get(n) for n in names]
 
 
 def _rows_audit(r: AuditTrail) -> list[Rendered]:
@@ -366,6 +428,9 @@ def _late(report: Any) -> Rendered:
                     None if unknown else p.basis,
                     p.acquired,
                     proceeds,
+                    getattr(p, "to", None),  # a moved part's destination account
+                    _term(p.long_term) if hasattr(p, "long_term") else None,
+                    getattr(p, "rule", None),
                 ]
             )
     return render(
@@ -380,6 +445,9 @@ def _late(report: Any) -> Rendered:
             Column("basis", D, optional=True),
             Column("acquired", DAY),
             Column("proceeds", D, optional=True),
+            Column("to_account", T, optional=True),
+            Column("term", T, optional=True),
+            Column("rule", T, optional=True),
         ],
         rows,
     )

@@ -69,6 +69,7 @@ test("the reports view shows a year's sale, its audit trail and every report's e
     await expect(trail).toHaveCount(2);
     await expect(page.locator(`#report-audit-trail .audit-entry[data-event="${sale}"]`)).toContainText("FIFO");
     await expect(page.locator("#report-audit-trail .audit-not-recorded li").first()).toBeVisible();
+    await expect(page.locator("#report-audit-trail .audit-pool")).toHaveCount(0); // no lot left on no coin
 
     // Every report carries the envelope, blocked or not (T-507), and ADR 0040's position (PLAN M7).
     for (const id of REPORTS) {

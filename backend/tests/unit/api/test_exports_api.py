@@ -212,6 +212,9 @@ _LATE = [
     "basis",
     "acquired",
     "proceeds",
+    "to_account",
+    "term",
+    "rule",
 ]
 
 
@@ -241,6 +244,8 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
         f"{a}@{deposit}",
     )
     assert (moved["basis"], moved["carried_fee"], moved["carried_from"]) == ("11.00", "1", str(b))
+    # the transfer's destination and fee, and the moved part's account: where the coins went
+    assert (moved["to_account"], moved["fee_sats"], moved["part_account"]) == (str(x), "1", str(x))
     sold = rows[(str(sale), "allocation")]
     assert (sold["account"], sold["method"], sold["picks"], sold["identified_at"]) == (
         str(x),
@@ -255,9 +260,27 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
         "0",
     )
     assert (sold["dropped_picks"], sold["dropped_at"], sold["ignored_by_automatic"]) == ("", "", "no")
+    shown_sale = next(
+        m for m in w.get("/api/reports/audit-trail?year=2025").json()["movements"] if m["event"] == sale
+    )
+    _same_allocation(sold, shown_sale["allocations"][0])
     assert late == [
         _LATE,
-        [str(sale), NOW, "yes", "allocation", f"{a}@{deposit}", "", "500", "5.50", "2024-01-02", "30.00"],
+        [
+            str(sale),
+            NOW,
+            "yes",
+            "allocation",
+            f"{a}@{deposit}",
+            "",
+            "500",
+            "5.50",
+            "2024-01-02",
+            "30.00",
+            "",
+            "long",
+            "cost",
+        ],
     ]
     assert ["late_choice", f"event {sale}"] in envelope
     shown = w.get("/api/reports/audit-trail?year=2025").json()
@@ -267,6 +290,60 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
     row = dict(zip(rows_8949[0], rows_8949[1], strict=True))
     assert (row["event"], row["late_choice"], row["late_replayed"]) == (str(sale), "yes", "yes")
     assert late_8949 == late  # every report carries every late warning
+
+
+def _same_allocation(row: dict[str, str], part: dict[str, Any]) -> None:
+    """An allocation's CSV row says what the JSON trail's part says (T-503)."""
+    yes = {True: "yes", False: "no"}
+    assert (row["disposed"], row["term"], row["rule"]) == (
+        part["disposed"],
+        "long" if part["long_term"] else "short",
+        part["rule"],
+    )
+    assert (row["lot_basis"], row["lot_loss_basis"]) == (
+        part["lot_basis"] or "",
+        part["lot_loss_basis"] or "",
+    )
+    assert (row["inherited"], row["bought"]) == (yes[part["inherited"]], yes[part["bought"]])
+    assert (row["basis"], row["proceeds"], row["acquired"]) == (
+        part["basis"],
+        part["proceeds"],
+        part["acquired"],
+    )
+
+
+def test_a_received_gifts_csv_rows_carry_the_donors_date_and_the_dual_basis_t503(w: Exporting) -> None:
+    """A received gift's lot takes the donor's date (ADR 0011), and the CSV says so, as the JSON trail
+    does: the acquisition's `acquired` is the donor's date, beside its FMV; the sale's row names the
+    basis rule the engine applied and the lot's bases."""
+    gift = w.add(
+        "gift_in",
+        w.exchange,
+        "2025-01-02T12:00:00Z",
+        1_000,
+        usd="10.00",
+        fmv="8.00",
+        donor_acquired="2020-01-01",
+    )
+    sale = w.add("sell", w.exchange, "2025-03-01T12:00:00Z", 1_000, usd="5.00")
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = {(r["event"], r["part"]): r for r in (dict(zip(parts[0], v, strict=True)) for v in parts[1:])}
+    got = rows[(str(gift), "acquired")]
+    assert (got["on"], got["acquired"], got["fmv"], got["donor_acquired"], got["donor_always_long"]) == (
+        "2025-01-02",
+        "2020-01-01",  # the lot's date, not the day it was received
+        "8.00",
+        "2020-01-01",
+        "no",
+    )
+    shown = {m["event"]: m for m in w.get("/api/reports/audit-trail?year=2025").json()["movements"]}
+    assert (shown[gift]["fmv"], shown[gift]["donor_acquired"]) == ("8.00", "2020-01-01")
+    sold = rows[(str(sale), "allocation")]
+    _same_allocation(sold, shown[sale]["allocations"][0])
+    # a loss below the FMV takes the FMV basis, and with it a holding period from the gift (ADR 0011)
+    assert (sold["term"], sold["rule"], sold["lot_loss_basis"]) == ("short", "fmv_at_gift", "8.00")
 
 
 def test_a_csv_export_names_each_choice_automatic_mode_set_aside_adr0021(w: Exporting) -> None:
@@ -377,3 +454,37 @@ def test_the_runtime_serves_the_exports_refused_once_its_shutdown_is_requested_a
     assert (later.status, later.json()) == (503, {"error": STOPPING})
     assert os.listdir(data.root / "exports") == [first.json()["name"]]
     db.close()
+
+
+def test_a_withdrawals_created_lot_names_its_account_in_the_csv_adr0009(w: Exporting) -> None:
+    """A withdrawal's unrecorded sats become a lot in the account they left, moved into the wallet:
+    the CSV names both accounts and the stated basis and date, as the JSON trail does."""
+    withdrawal = w.add(
+        "withdrawal",
+        w.no_form,
+        "2025-02-01T12:00:00Z",
+        300,
+        to=w.wallet,
+        missing_basis="3.00",
+        missing_acquired="2023-01-01",
+    )
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = {(r["event"], r["part"]): r for r in (dict(zip(parts[0], v, strict=True)) for v in parts[1:])}
+    lot = f"{withdrawal}@@unrecorded"
+    created = rows[(str(withdrawal), "created")]
+    assert (created["lot"], created["part_account"], created["basis"], created["acquired"]) == (
+        lot,
+        str(w.no_form),
+        "3.00",
+        "2023-01-01",
+    )
+    assert (created["always_long"], created["loss_basis"], created["loss_from"]) == ("no", "", "")
+    assert (created["to_account"], created["missing_basis"], created["missing_acquired"]) == (
+        str(w.wallet),
+        "3.00",
+        "2023-01-01",
+    )
+    moved = rows[(str(withdrawal), "moved")]
+    assert (moved["into"], moved["part_account"]) == (f"{lot}@{withdrawal}", str(w.wallet))

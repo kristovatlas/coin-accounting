@@ -86,6 +86,8 @@ function blocking(b: Blocking): string {
         : `Event ${b.event} can't be traced: ${b.reason}`;
     case "reorged":
       return `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
+    default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
+      return `Blocked: ${(b as { kind: string }).kind}.`;
   }
 }
 
@@ -587,6 +589,21 @@ export function Reports({ session }: { session: string }) {
             id="report-audit-trail" title={`Audit trail, ${loaded.year}`} report={loaded.trail}>
             {(r) => (
               <>
+                {r.pool.length > 0 && (
+                  <div className="report-warning audit-pool">
+                    <p>
+                      Some lots are on no coin at the end of {r.tax_year}: probably a duplicate purchase or an
+                      unrecorded sale (ADR 0041 §4). Check these accounts&apos; events.
+                    </p>
+                    <ul>
+                      {r.pool.map((p) => (
+                        <li key={`${p.account}:${p.lot}`}>
+                          Account #{p.account}: lot {p.lot}, {btc(p.sats)} BTC
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {r.movements.length === 0 ? (
                   <p>No events in {r.tax_year}.</p>
                 ) : (
