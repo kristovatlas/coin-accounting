@@ -598,6 +598,18 @@ class _Receipt:
     coins: tuple[tuple[int, int, int], ...]
 
 
+def _covered(chain: Chain, links: Mapping[int, Sequence[Linked]]) -> set[str]:
+    """The linked outputs their links cover whole (links over a coin's value block as bad links): their
+    arrivals account for them. One the sync recorded that its links cover only in part is left out, to
+    be checked and passed as a receipt (§4, #293)."""
+    cover: dict[str, int] = {}
+    for held in links.values():
+        for h in held:
+            cover[h.link.outpoint] = cover.get(h.link.outpoint, 0) + h.link.sats
+    part = {f"{r.txid}:{r.vout}" for r in chain.receipts if 0 < cover.get(f"{r.txid}:{r.vout}", 0) < r.sats}
+    return set(cover) - part
+
+
 def _receipts(
     chain: Chain,
     links: Mapping[int, Sequence[Linked]],
@@ -608,16 +620,18 @@ def _receipts(
     by `txid/account` (ADR 0041 §4). Left out: a wallet already left out, or without a start (it blocks
     already); one that spends any of the user's coins (from the user's own wallets, not outside: a traced
     spend's outputs hold its lots, §2.6, and a coin an untraced one made blocks when spent, `uncovered`);
-    a linked output (its arrival brings its lots, ADR 0046 §3's move running it first: `_moves`;
-    spending a part its links don't cover blocks); and a zero-value output. One the cache can't vouch
+    an output its links cover whole (its arrival brings its lots, ADR 0046 §3's move running it first:
+    `_moves`); and a zero-value output. An output its links cover only in part is passed whole: the
+    engine takes the linked part from its arrival's lots, and the rest draws from the pool or blocks as
+    an unrecorded receipt, as an unlinked coin's does (§4, #293). One the cache can't vouch
     for, or below the confirmation threshold, blocks, and its wallet is left out (`UncheckedCoin`)."""
-    linked = {h.link.outpoint for held in links.values() for h in held}
+    linked = _covered(chain, links)
     groups: dict[tuple[str, int], list[Receipt]] = {}
     for r in chain.receipts:
         groups.setdefault((r.txid, r.account), []).append(r)
     out: dict[str, _Receipt] = {}
     for (txid, account), every in sorted(groups.items()):
-        # a zero-value output is no coin (§3), and a linked one is its link's (§4): nothing to check
+        # a zero-value output is no coin (§3), and one its links cover whole is theirs (§4): nothing to check
         rs = [r for r in every if r.sats > 0 and f"{txid}:{r.vout}" not in linked]
         if not rs:
             continue

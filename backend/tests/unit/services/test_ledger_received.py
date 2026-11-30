@@ -702,3 +702,76 @@ def test_an_override_sets_a_received_coins_tax_date_not_its_tracking_test_adr004
     assert run.unchecked == ()
     (r,) = received(run)
     assert (r.on, r.at, r.place) == (override.date(), override, ChainPlace(120, 1, ARRIVED, override))
+
+
+def test_the_part_of_a_coin_its_link_doesnt_cover_draws_from_the_pool_before_the_tracking_start_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A coin of 3,000 sats whose link covers 2,000: the arrival brings its 2,000, and the other 1,000
+    draws from the pool, as an unlinked coin's sats do (ADR 0041 §4)."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pooled = pool(chain)
+    coin = receive(chain, sats=3_000)
+    bought = ARRIVED - timedelta(minutes=1)  # before its coin's block, so it doesn't cross it (ADR 0046)
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, 2_000, D("4.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+    run = ledger.run()
+    assert run.unchecked == () and run.blocking == ()
+    assert [(r.outpoint, r.value) for r in received(run)] == [(coin, 3_000)]
+    assert [(d.received, d.lot, d.sats) for d in run.result.draws] == [(f"rx{coin}", str(pooled), 1_000)]
+
+
+def test_the_part_of_a_coin_its_link_doesnt_cover_blocks_after_the_tracking_start_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """After the tracking start (the fixture's, in 2020) the uncovered 1,000 sats are an unrecorded
+    receipt, which blocks: before, they held no lot at all until spent (ADR 0041 §3, §4)."""
+    conn, ledger = db
+    coin = receive(chain, sats=3_000)
+    bought = ARRIVED - timedelta(minutes=1)
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, 2_000, D("4.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+    run = ledger.run()
+    assert run.unchecked == ()
+    assert [(b.event, b.reason, b.detail) for b in run.blocking if isinstance(b, Untraced)] == [
+        (
+            f"rx{coin}",
+            "unrecorded_receipt",
+            f"1000 sats of {coin} no link covers, received after the tracking start",
+        )
+    ]
+    assert run.result.draws == ()
+
+
+def test_a_coin_its_links_cover_whole_draws_nothing_and_blocks_nothing_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Two arrivals linked to one coin, 1,000 + 2,000 of its 3,000 sats: covered whole, so no receipt."""
+    conn, ledger = db
+    receive(chain, sats=3_000)
+    bought = ARRIVED - timedelta(minutes=1)
+    for sats in (1_000, 2_000):
+        buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, sats, D("4.00")), at=AT)
+        tr.add_link(conn, buy, tr.Link(h(50), 0, sats), at=AT)
+    run = ledger.run()
+    assert run.unchecked == () and run.blocking == ()
+    assert received(run) == []
+
+
+def test_a_moved_arrival_covers_its_part_before_the_rest_draws_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The arrival is recorded half an hour after its coin's block: ADR 0046 §3's move runs it at the
+    coin's start, before the coin is received, so only the uncovered 1,000 sats draw from the pool."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pooled = pool(chain)
+    coin = receive(chain, sats=3_000)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED + timedelta(minutes=30), 2_000, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+    run = ledger.run()
+    assert run.unchecked == () and run.blocking == ()
+    assert [(d.received, d.lot, d.sats) for d in run.result.draws] == [(f"rx{coin}", str(pooled), 1_000)]
