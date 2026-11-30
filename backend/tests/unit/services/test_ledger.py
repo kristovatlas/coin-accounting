@@ -1756,7 +1756,7 @@ def test_cached_places_that_cant_all_be_true_refuse_the_run_t207(
     if damage == "two-blocks-one-height":
         conn.execute("UPDATE tx_cache SET height = 150 WHERE txid = ?", (h(3),))
     with pytest.raises(
-        ImportRefused, match="disagrees with itself about a block .T-408.: remove the user DB's cache"
+        ImportRefused, match=r"disagrees with itself about a block \(T-408\): remove the user DB's cache"
     ):
         ledger.run()
 

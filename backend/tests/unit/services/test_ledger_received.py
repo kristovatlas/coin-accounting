@@ -296,6 +296,6 @@ def test_a_receipt_dated_otherwise_than_its_blocks_other_rows_refuses_the_run_t2
     chain.spend()
     receive(chain, h(50), 150, ARRIVED)  # block 150's time is SPENT, not ARRIVED
     with pytest.raises(
-        ImportRefused, match="disagrees with itself about a block .T-408.: remove the user DB's cache"
+        ImportRefused, match=r"disagrees with itself about a block \(T-408\): remove the user DB's cache"
     ):
         ledger.run()
