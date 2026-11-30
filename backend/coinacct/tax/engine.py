@@ -761,6 +761,8 @@ class _Engine:
                 raise EngineError(f"opening allocation {event.id!r} comes before every other 2025 event")
             in_2025 = in_2025 or (not isinstance(event, OpeningAllocation) and event.on >= OPENING_DAY)
             if not isinstance(event, Acquisition | OpeningAllocation):
+                if isinstance(event, WalletTx):
+                    _check_shape(event)
                 last_moment = _checked_moment(event, last_moment)
                 if isinstance(event, WalletTx | Received):
                     chain, placed = _checked_place(event, chain, placed)
@@ -2097,6 +2099,23 @@ def _touched(event: Disposal | Transfer | WalletTx | Received) -> set[str]:
             if isinstance(leaving, Transfer):
                 accounts.add(leaving.to)
     return accounts
+
+
+def _check_shape(event: WalletTx) -> None:
+    """The fields of a wallet transaction the chain checks read (`_checked_moment`, `_touched`) before
+    `_checked_wallet_tx` sees it, checked first with its messages, so malformed input is refused, never
+    a crash."""
+    c = event
+    if not isinstance(c.inputs, tuple) or not c.inputs or not isinstance(c.outputs, tuple):
+        raise EngineError(f"wallet tx {c.id!r}: its inputs and outputs are tuples, with at least one input")
+    if not all(isinstance(i, Spent) for i in c.inputs):
+        raise EngineError(f"wallet tx {c.id!r}: an input is a Spent naming its outpoint (txid:vout)")
+    if not all(isinstance(o, tracing.Output) for o in c.outputs):
+        raise EngineError(f"tx {c.txid}: an output must be an Output, its account and event names or None")
+    if not isinstance(c.also, tuple):
+        raise EngineError(f"wallet tx {c.id!r}: further leaving events are a tuple, after its leaving event")
+    if not all(e is None or isinstance(e, Disposal | Transfer) for e in (c.leaving, *c.also)):
+        raise EngineError(f"wallet tx {c.id!r}: its leaving event is a Disposal or a Transfer")
 
 
 def _checked_place(

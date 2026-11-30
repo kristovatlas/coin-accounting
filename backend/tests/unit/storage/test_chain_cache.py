@@ -459,6 +459,7 @@ DEEP = "[" * 950 + "]" * 950
         '{"time":null,"in":[],"out":[],"extra":1}',
         '{"time":1.5,"in":[[null,null,0,null]],"out":[[1,"00","x",null]]}',
         '{"time":-1,"in":[[null,null,0,null]],"out":[[1,"00","x",null]]}',
+        '{"time":4294967296,"in":[[null,null,0,null]],"out":[[1,"00","x",null]]}',  # past 32 bits
         '{"time":null,"in":[],"out":[[1,"00","x",null]]}',  # no inputs
         '{"time":null,"in":[[null,null,0,null]],"out":[]}',  # no outputs
         '{"time":null,"in":[[null,0,0,null]],"out":[[1,"00","x",null]]}',
@@ -500,3 +501,13 @@ def test_a_cached_row_above_the_reference_tip_is_refused(conn: sqlite3.Connectio
     )
     with pytest.raises(DbError, match="above the tip"):
         cc.get_tx(conn, h(7), block(120).blockhash)
+
+
+def test_the_last_32_bit_block_time_is_read_back(conn: sqlite3.Connection) -> None:
+    """A header's time is a 32-bit count: its largest value is kept, and converts to a moment."""
+    conn.execute(
+        "INSERT INTO tx_cache (txid, blockhash, height, data) VALUES (?, ?, ?, ?)",
+        ("ab" * 32, "cd" * 32, 1, '{"time":4294967295,"in":[[null,null,0,null]],"out":[[1,"00","x",null]]}'),
+    )
+    (tx,) = cc.cached_txs(conn, "ab" * 32)
+    assert tx.block_time == 4_294_967_295

@@ -283,6 +283,7 @@ def _broken(path: str, value: object) -> dict[str, Any]:
         ("confirmations", -1),
         ("confirmations", True),
         ("blocktime", "yesterday"),
+        ("blocktime", 4_294_967_296),  # past a header's 32-bit time
         ("vin", []),
         ("vout", []),
         ("vout.0.n", 1),

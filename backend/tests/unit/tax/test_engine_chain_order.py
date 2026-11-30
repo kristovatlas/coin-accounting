@@ -268,3 +268,23 @@ def test_the_tracking_start_is_judged_by_a_received_coins_block_time() -> None:
         ("r0", "unrecorded_receipt")
     ]
     assert [(d.received, d.lot, d.sats) for d in result.draws] == [("r", "P", 1_000)]
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"also": None},
+        {"also": ("x",)},
+        {"leaving": "x"},
+        {"inputs": None},
+        {"inputs": ("x",)},
+        {"outputs": ["x"]},
+    ],
+    ids=["also-none", "also-item", "leaving", "inputs-none", "inputs-item", "outputs-list"],
+)
+def test_a_malformed_wallet_tx_is_refused_before_the_chain_checks(malformed: dict[str, Any]) -> None:
+    """The chain checks read a wallet transaction's leaving events, inputs and outputs before its own
+    check: malformed ones are refused, never a crash."""
+    tx = replace(placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON)), **malformed)
+    with pytest.raises(EngineError):
+        run([*COIN, tx], wallets=WALLETS)
