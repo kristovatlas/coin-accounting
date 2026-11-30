@@ -117,10 +117,15 @@ date (time zones run from UTC-12 to UTC+14), and disposals come in the order of 
   confirmed (§5), and that a wallet's tracking start isn't later than when the user entered it (§4).
   The engine needs events in time order and a coin's links before its `Received`; block times aren't
   monotonic, and an allowed link can come up to two hours after its coin's block time, so the caller
-  orders chain events by their place in the chain and gives each one a moment no earlier than the last
-  (#299 holds the open question of how). The engine checks links over the sats that
-  arrived and over the output's value (`Coin.value`, with the links before it), and a coin's value
-  when it is spent.
+  orders chain events by their place in the chain (`ChainPlace`: height, then position in the block,
+  then a received coin's rank among those one transaction pays) and gives each one an ordering moment
+  no earlier than the last (ADR 0046 §1), with its block time as its recorded time (`raw_at`, §2).
+  The engine checks that order, that each moment is at or after its block time, and that every chain
+  event carries its place or none does; it blocks a chain event run after an off-chain event of an
+  account it touches recorded after its block time (`chain_order`), and judges a late choice and the
+  opening deadline by the recorded time, never the ordering moment (T-508). The engine checks links
+  over the sats that arrived and over the output's value (`Coin.value`, with the links before it),
+  and a coin's value when it is spent.
   - **The pool** (ADR 0041 §4) is a wallet's lots on no coin: acquisitions and withdrawals into it that
     link no output, such as a balance from before the wallet was tracked. A coin from outside the
     user's wallets (`Received`, in chain order, after the events that link it) has its part no link

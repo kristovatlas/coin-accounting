@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 
-from coinacct.api.app import _usd, create_app
+from coinacct.api.app import _blocking, _usd, create_app
 from coinacct.api.session import Sessions
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
-from coinacct.services.ledger import Ledger
+from coinacct.services.ledger import Ledger, Unchecked
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache, tracing
@@ -466,3 +466,19 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world
     assert reply.status == 200
     body = reply.json()
     assert (body["blocking"], body["replay_stopped"]) == ([], spend)
+
+
+@pytest.mark.parametrize(
+    ("item", "shown"),
+    [
+        (
+            Unchecked(4, "chain_order", 7),
+            {"kind": "untraced", "event": 4, "reason": "chain_order", "other": 7},
+        ),
+        (Unchecked(4, "chain_date", 3), {"kind": "untraced", "event": 4, "reason": "chain_date", "other": 3}),
+        (Unchecked(4, "no_transaction"), {"kind": "untraced", "event": 4, "reason": "no_transaction"}),
+    ],
+)
+def test_a_chain_order_block_names_the_other_event_adr0046(item: Unchecked, shown: dict[str, object]) -> None:
+    """The ledger's chain-order blocks name the stored event they'd cross (ADR 0046 §1); the others don't."""
+    assert _blocking(item) == shown

@@ -5,8 +5,9 @@ run (THREAT_MODEL T-501, T-507, T-508).
   text, so a lot an acquisition makes is named by that id, and a part of it moved on by `<id>@…`, as the
   stored choices of lots name them (`storage.events`).
 - **Tax dates.** An event's tax date is the date of its moment in the user's time zone (PLAN §7), the
-  `time_zone` setting (`storage.settings`), read in the same snapshot as the events. Events go to the
-  engine in the order of their moments, which keeps their tax dates in order too.
+  `time_zone` setting (`storage.settings`), read in the same snapshot as the events; a traced spend's is
+  its block time's (chain order, below). Events go to the engine in the order of their moments, chain
+  events first at an equal moment, which keeps their tax dates in order too.
 - **Fees.** A buy's fee was withheld from the sats bought (ADR 0043): its lot holds the sats credited, the
   sats less the fee, at the full cash paid. A movement's fee is the engine's `fee_sats`.
 - **Choices.** An event's stored choice of lots becomes its picks, with when it was made; an event
@@ -66,9 +67,15 @@ run (THREAT_MODEL T-501, T-507, T-508).
     threshold (`unconfirmed`, ADR 0041 §5, T-207): the `confirmations` setting (`storage.settings`,
     1 to 100, `DEFAULT_CONFIRMATIONS` until set), read in the same snapshot as the events.
   - **outpoints** are the chain's: a coin two traced spends name stops the run (T-207).
+  - **chain order** (ADR 0046 §1, §5): a spend whose transaction's position in its block isn't known
+    yet waits for the next sync (`no_transaction`). The rest run in chain order, each at its ordering
+    moment, the later of its block time and the moment before it; its tax date and recorded time are
+    its block time's. One whose moment would pass an off-chain stored event of an account its
+    transaction touches (`chain_order`), or fall on another date than its block time (`chain_date`),
+    blocks naming that event, and its account is left out (`_ordered`).
 
   Not yet passed: coins received from outside without a link (`Received`, the pool's draws, §4),
-  whose chain order is #299's open question, and wallet transactions no stored event names (a
+  and wallet transactions no stored event names (a
   consolidation, or an unrecorded spend); a spend of such a coin blocks as `uncovered`.
 
 The engine refuses input it can't use (`EngineError`); the run then stops with a fixed message naming
