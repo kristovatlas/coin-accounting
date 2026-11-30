@@ -136,3 +136,15 @@ def test_the_upgrade_from_schema_17_keeps_the_cache_with_no_positions(tmp_path: 
         assert cc.get_tx(conn, TXID, BLOCK) == tx()  # the row itself unchanged
     finally:
         conn.close()
+
+
+def test_a_place_is_the_height_and_position_and_refuses_a_damaged_one_t408(conn: sqlite3.Connection) -> None:
+    """The ledger's read (ADR 0046 §1): None until the position is known, or for a row not cached in
+    that block; a damaged position is refused, as `position` refuses it."""
+    assert cc.place(conn, TXID, BLOCK, coinbase=False) is None
+    assert cc.place(conn, TXID, "cc" * 32, coinbase=False) is None
+    cc.put_position(conn, TXID, BLOCK, 3, TIP)
+    assert cc.place(conn, TXID, BLOCK, coinbase=False) == (400, 3)
+    conn.execute("UPDATE tx_cache SET position = 0")  # 0 for a transaction that isn't a coinbase
+    with pytest.raises(DbError, match="damaged"):
+        cc.place(conn, TXID, BLOCK, coinbase=False)

@@ -22,6 +22,7 @@ from coinacct.services.ledger import (
     DEFAULT_CONFIRMATIONS,
     Ledger,
     Run,
+    Traced,
     Unchecked,
     _stale_choice,
     automatic_accounts,
@@ -555,16 +556,21 @@ class Chain:
             tr.set_tracking_start(conn, account, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
         self.tip = Tip(h(10_000 + self.TIP_HEIGHT), self.TIP_HEIGHT)
         set_tip(conn, self.tip)
+        self.placed: dict[int, int] = {}  # each block's last position given
 
-    def tx(
+    def tx(  # noqa: PLR0913 - a transaction's fields, and its position
         self,
         txid: str,
         height: int,
         when: datetime,
         inputs: tuple[tuple[Outpoint, TxOut], ...],
         outputs: tuple[TxOut, ...],
+        *,
+        position: int | None = None,
     ) -> Tx:
-        """Cache a confirmed transaction in block `height`, with block time `when`."""
+        """Cache a confirmed transaction in block `height`, with block time `when`, and its position in the
+        block, as a sync records it (ADR 0046 §5): `position`, or the block's next one after its coinbase;
+        `-1` leaves it unknown."""
         tx = Tx(
             txid,
             h(10_000 + height),
@@ -574,6 +580,10 @@ class Chain:
             outputs,
         )
         cc.put_tx(self.conn, tx, height, self.tip)
+        if position is None:
+            self.placed[height] = position = self.placed.get(height, 0) + 1
+        if position >= 0:
+            cc.put_position(self.conn, txid, tx.blockhash or "", position, self.tip)
         return tx
 
     def bought(self, *, script: str = WALLET_SCRIPT, at: datetime = BOUGHT, txid: str | None = None) -> int:
@@ -1041,7 +1051,9 @@ def test_a_link_to_a_traced_spends_output_is_left_out_and_blocks_adr0041(
     conn, ledger = db
     chain.bought()
     chain.spend()
-    late = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 390, D("5.00")), at=AT)
+    late = ev.add_event(  # an hour after the spend's block: no chain-order block (ADR 0046 §1)
+        conn, ev.Event("buy", chain.wallet, SPENT + timedelta(hours=1), 390, D("5.00")), at=AT
+    )
     tr.add_link(conn, late, tr.Link(h(2), 1, 390), at=AT)
     run = ledger.run()
     assert run.unchecked == (Unchecked(late, "bad_link"),)
@@ -1423,3 +1435,344 @@ def test_a_spend_cached_without_its_spent_outputs_is_completed_by_a_sync_and_tra
     assert (after.unchecked, after.blocking) == ((), ())
     (wtx,) = wallet_txs(after)
     assert wtx.txid == h(2)
+
+
+# --- Chain order (ADR 0046 §1, §5; T-501, T-508) ---------------------------------------------------------
+
+KEYHASH = "witness_v0_keyhash"
+
+
+def _second_spend(
+    chain: Chain, block_time: datetime, *, height: int = 160, stored: datetime | None = None
+) -> int:
+    """A spend of the first spend's 390-sat change, 380 sats to a stranger and a 10-sat fee, confirmed in
+    block `height` at `block_time` and stored at `stored` (the block time by default)."""
+    chain.tx(
+        h(3),
+        height,
+        block_time,
+        ((Outpoint(h(2), 1), TxOut(390, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(380, STRANGER, KEYHASH),),
+    )
+    at = block_time if stored is None else stored
+    return ev.add_event(chain.conn, ev.Event("spend", chain.wallet, at, 380, D("20.00"), txid=h(3)), at=AT)
+
+
+@pytest.mark.parametrize("second_stored_first", [False, True], ids=["in-chain-order", "stored-in-reverse"])
+def test_chain_events_run_in_chain_order_at_their_ordering_moments_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, second_stored_first: bool
+) -> None:
+    """The second spend's block is dated half an hour before the first's (block times needn't increase):
+    it runs second, at the first one's moment, its tax date and recorded time its own block time's,
+    whichever was stored first."""
+    _conn, ledger = db
+    chain.bought()
+    earlier = SPENT - timedelta(minutes=30)
+    if second_stored_first:
+        second = _second_spend(chain, earlier)
+        first = chain.spend()
+    else:
+        first = chain.spend()
+        second = _second_spend(chain, earlier)
+    run = ledger.run()
+    assert run.unchecked == ()
+    by_event = {w.leaving.id if w.leaving else "": w for w in wallet_txs(run)}
+    one, two = by_event[str(first)], by_event[str(second)]
+    assert [w.id for w in wallet_txs(run)] == [one.id, two.id]  # chain order, not the stored times'
+    assert (one.place, two.place) == (engine.ChainPlace(150, 1, SPENT), engine.ChainPlace(160, 1, earlier))
+    assert (two.at, two.on, two.leaving.at, two.leaving.raw_at) == (SPENT, earlier.date(), SPENT, earlier)  # type: ignore[union-attr]
+    assert run.result.allocations  # it ran: the second spend's coin came from the first
+
+
+def test_a_spend_whose_position_isnt_known_yet_waits_for_the_next_sync_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    conn.execute("UPDATE tx_cache SET position = NULL WHERE txid = ?", (h(2),))
+    assert Unchecked(spend, "no_transaction") in ledger.run().unchecked
+
+
+def test_an_ordering_moment_on_another_date_than_its_block_time_blocks_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Pushed past midnight by the block before it, the spend would take another tax date than its block
+    time's: it blocks, naming that block's spend, and its wallet is left out."""
+    conn, ledger = db
+    chain.bought()
+    late = datetime(2025, 3, 2, 0, 10, tzinfo=UTC)
+    first = chain.tx(
+        h(2),
+        150,
+        late,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
+    )
+    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, late, 600, D("30.00"), txid=first.txid), at=AT)
+    second = _second_spend(chain, datetime(2025, 3, 1, 23, 55, tzinfo=UTC))
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(second, "chain_date", spend),)
+    assert wallet_txs(run) == []  # the wallet is left out
+
+
+@pytest.mark.parametrize("before", [30, 10, 0], ids=["at-the-block-time", "between", "at-the-moment"])
+def test_an_off_chain_event_the_ordering_moment_would_pass_blocks_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, before: int
+) -> None:
+    """A stored event of the wallet recorded from the second spend's block time to its ordering moment,
+    both included, would run before it (or tie with it) though it came after: the spend blocks, naming
+    it (ADR 0046 §1, "equal or pass"). At the moment itself the first spend, whose block time that is,
+    ties with it first, and only the first block in chain order is kept (`_ordered`)."""
+    conn, ledger = db
+    chain.bought()
+    first = chain.spend()
+    earlier = SPENT - timedelta(minutes=30)
+    second = _second_spend(chain, earlier)
+    between = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, SPENT - timedelta(minutes=before), 50, D("1.00")), at=AT
+    )
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(first if before == 0 else second, "chain_order", between),)
+    assert wallet_txs(run) == []
+
+
+def test_at_an_equal_moment_a_chain_event_sorts_first_adr0046() -> None:
+    """The sort alone: at an equal moment the chain event runs first. The ledger blocks such a tie where
+    the off-chain event is of an account the transaction touches (`chain_order`, ADR 0046 §1)."""
+    stored = [
+        ev.Stored(1, ev.Event("buy", 9, SPENT, 50, D("1.00"))),
+        ev.Stored(2, ev.Event("spend", 9, SPENT, 600, D("30.00"), txid=h(2))),
+    ]
+    traced = Traced({}, {}, {}, {}, (), {2: engine.ChainPlace(150, 1, SPENT)}, {2: SPENT})
+    assert [e.id for e in engine_events(stored, {}, ZoneInfo("UTC"), traced=traced)] == ["2", "1"]
+
+
+def test_a_spends_tax_date_is_its_block_times_in_the_users_zone_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Stored a day after its block, the spend still runs at its block time and takes that date."""
+    conn, ledger = db
+    settings.set_time_zone(conn, "America/New_York")
+    chain.bought()
+    chain.tx(
+        h(2),
+        150,
+        SPENT,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
+    )
+    ev.add_event(
+        conn, ev.Event("spend", chain.wallet, SPENT + timedelta(days=1), 600, D("30.00"), txid=h(2)), at=AT
+    )
+    (one,) = wallet_txs(ledger.run())
+    assert (one.at, one.on, one.leaving.raw_at) == (SPENT, date(2025, 3, 1), SPENT)  # type: ignore[union-attr]
+
+
+def test_an_off_chain_event_at_an_unpushed_spends_block_time_blocks_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A tie between a spend at its own block time and an event of its wallet recorded at that moment
+    blocks too (ADR 0046 §1: an equal moment counts as passing)."""
+    conn, ledger = db
+    chain.bought()
+    spend = chain.spend()
+    tie = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 50, D("1.00")), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(spend, "chain_order", tie),)
+    assert wallet_txs(run) == []
+
+
+def test_an_event_of_an_account_the_spend_doesnt_touch_doesnt_block_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """An exchange's buy recorded inside the second spend's window is not of an account its transaction
+    moves sats of or into: no block."""
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    chain.bought()
+    chain.spend()
+    _second_spend(chain, SPENT - timedelta(minutes=30))
+    ev.add_event(conn, ev.Event("buy", x, SPENT - timedelta(minutes=10), 50, D("1.00")), at=AT)
+    run = ledger.run()
+    assert run.unchecked == ()
+    assert len(wallet_txs(run)) == 2
+
+
+def test_an_arrival_linked_to_a_spent_coin_recorded_after_the_spend_blocks_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The coin's arrival is recorded an hour after its funding block (within the two-hour allowance)
+    but after the block that spends it: run in that order, the coin would be spent before it arrived.
+    Until ADR 0046 §3's move is built, the spend blocks naming the arrival, not as an uncovered coin."""
+    conn, ledger = db
+    funded = SPENT - timedelta(minutes=30)
+    chain.tx(
+        h(1),
+        140,
+        funded,
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),),
+        (TxOut(1_000, WALLET_SCRIPT, KEYHASH), TxOut(3_900, STRANGER, KEYHASH)),
+    )
+    arrival = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, SPENT + timedelta(minutes=30), 1_000, D("10.00")), at=AT
+    )
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    spend = chain.spend()
+    run = ledger.run()
+    assert Unchecked(spend, "chain_order", arrival) in run.unchecked
+    assert wallet_txs(run) == []
+
+
+def test_a_date_change_is_judged_in_the_users_zone_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Both blocks fall on 2 March in UTC, but on either side of midnight in New York: the pushed spend
+    would change its tax date there, so it blocks."""
+    conn, ledger = db
+    settings.set_time_zone(conn, "America/New_York")
+    chain.bought()
+    late = datetime(2025, 3, 2, 5, 10, tzinfo=UTC)  # 00:10 on 2 March in New York
+    first = chain.tx(
+        h(2),
+        150,
+        late,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
+    )
+    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, late, 600, D("30.00"), txid=first.txid), at=AT)
+    second = _second_spend(chain, datetime(2025, 3, 2, 4, 55, tzinfo=UTC))  # 23:55 on 1 March there
+    assert ledger.run().unchecked == (Unchecked(second, "chain_date", spend),)
+
+
+def test_a_damaged_stored_position_refuses_the_run_t408(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A spend's position set to 0 outside the app would order it first in its block: the run is refused
+    with the remedy, never ordered on it."""
+    conn, ledger = db
+    chain.bought()
+    chain.spend()
+    conn.execute("UPDATE tx_cache SET position = 0 WHERE txid = ?", (h(2),))
+    with pytest.raises(ImportRefused, match="damaged"):
+        ledger.run()
+
+
+def test_only_the_first_blocked_spend_blocks_and_one_it_pushed_is_judged_again_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The wallet's spend blocks on a tie. The other wallet's later spend, dated 50 minutes earlier, would
+    have been pushed to the first one's moment past a buy of its own; with the first wallet left out it
+    runs at its own block time, so it doesn't block and its wallet is traced."""
+    conn, ledger = db
+    chain.bought()
+    first = chain.spend()
+    tie = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 50, D("1.00")), at=AT)
+    chain.tx(
+        h(5),
+        100,
+        BOUGHT,
+        ((Outpoint(h(99), 1), TxOut(5_000, STRANGER, KEYHASH)),),
+        (TxOut(1_000, OTHER_SCRIPT, KEYHASH), TxOut(3_900, STRANGER, KEYHASH)),
+    )
+    funded = ev.add_event(conn, ev.Event("buy", chain.other, BOUGHT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, funded, tr.Link(h(5), 0, 1_000), at=AT)
+    earlier = SPENT - timedelta(minutes=50)
+    chain.tx(
+        h(6),
+        160,
+        earlier,
+        ((Outpoint(h(5), 0), TxOut(1_000, OTHER_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, OTHER_SCRIPT, KEYHASH)),
+    )
+    second = ev.add_event(conn, ev.Event("spend", chain.other, earlier, 600, D("30.00"), txid=h(6)), at=AT)
+    ev.add_event(conn, ev.Event("buy", chain.other, SPENT - timedelta(minutes=30), 50, D("1.00")), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(first, "chain_order", tie),)
+    (traced,) = wallet_txs(run)
+    assert traced.leaving.id == str(second)  # type: ignore[union-attr]
+    assert traced.at == earlier
+
+
+def test_a_date_block_names_the_spend_whose_block_time_set_the_moment_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A sets the moment; B, dated earlier the same day, runs at it; C, dated the day before, is pushed
+    onto A's moment, so it names A (overriding B's block time wouldn't clear it), not B."""
+    conn, ledger = db
+    chain.bought()
+    a_time = datetime(2025, 3, 2, 0, 10, tzinfo=UTC)
+    chain.tx(
+        h(2),
+        150,
+        a_time,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
+    )
+    a = ev.add_event(conn, ev.Event("spend", chain.wallet, a_time, 600, D("30.00"), txid=h(2)), at=AT)
+    b_time = datetime(2025, 3, 2, 0, 5, tzinfo=UTC)
+    chain.tx(
+        h(3),
+        160,
+        b_time,
+        ((Outpoint(h(2), 1), TxOut(390, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(100, STRANGER, KEYHASH), TxOut(280, WALLET_SCRIPT, KEYHASH)),
+    )
+    ev.add_event(conn, ev.Event("spend", chain.wallet, b_time, 100, D("5.00"), txid=h(3)), at=AT)
+    c_time = datetime(2025, 3, 1, 23, 55, tzinfo=UTC)
+    chain.tx(
+        h(4),
+        170,
+        c_time,
+        ((Outpoint(h(3), 1), TxOut(280, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(270, STRANGER, KEYHASH),),
+    )
+    c = ev.add_event(conn, ev.Event("spend", chain.wallet, c_time, 270, D("9.00"), txid=h(4)), at=AT)
+    assert ledger.run().unchecked == (Unchecked(c, "chain_date", a),)
+
+
+@pytest.mark.parametrize("damage", ["block-time", "height", "position", "two-blocks-one-height"])
+def test_cached_places_that_cant_all_be_true_refuse_the_run_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, damage: str
+) -> None:
+    """Each row decodes alone; together they put one block at two heights or times, two transactions at
+    one position, or two blocks at one height: the cache is damaged, so the run is refused (§5.3)."""
+    conn, ledger = db
+    chain.bought()
+    chain.spend()
+    when = SPENT + timedelta(hours=1) if damage == "block-time" else SPENT
+    chain.tx(
+        h(3),
+        160 if damage == "two-blocks-one-height" else 150,
+        when,
+        ((Outpoint(h(2), 1), TxOut(390, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(380, STRANGER, KEYHASH),),
+        position=1 if damage == "position" else None,
+    )
+    ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 380, D("20.00"), txid=h(3)), at=AT)
+    if damage == "height":
+        conn.execute("UPDATE tx_cache SET height = 151 WHERE txid = ?", (h(3),))
+    if damage == "two-blocks-one-height":
+        conn.execute("UPDATE tx_cache SET height = 150 WHERE txid = ?", (h(3),))
+    with pytest.raises(ImportRefused, match="disagrees with itself"):
+        ledger.run()
+
+
+def test_spends_in_one_block_at_different_positions_run(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The consistency check's control: the same block, its height and time, two positions."""
+    conn, ledger = db
+    chain.bought()
+    chain.spend()
+    chain.tx(
+        h(3),
+        150,
+        SPENT,
+        ((Outpoint(h(2), 1), TxOut(390, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(380, STRANGER, KEYHASH),),
+    )
+    ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 380, D("20.00"), txid=h(3)), at=AT)
+    run = ledger.run()
+    assert run.unchecked == () and len(wallet_txs(run)) == 2

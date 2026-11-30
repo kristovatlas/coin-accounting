@@ -30,7 +30,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from coinacct.domain.chain import MAX_SATS, Outpoint, Tx, TxIn, TxOut, is_hash, is_hex
+from coinacct.domain.chain import MAX_BLOCK_TIME, MAX_SATS, Outpoint, Tx, TxIn, TxOut, is_hash, is_hex
 from coinacct.storage.chain_state import Tip, last_tip, set_tip
 from coinacct.storage.db import DbError, transaction
 
@@ -257,6 +257,17 @@ def position(
     if coinbase != (found == 0):
         raise DbError("a cached transaction's stored position is damaged (T-408)")
     return found
+
+
+def place(conn: sqlite3.Connection, txid: str, blockhash: str, *, coinbase: bool) -> tuple[int, int] | None:
+    """The cached transaction's block height and position in the block (ADR 0046 §1), or None if it
+    isn't cached there or its position isn't known yet. `coinbase` is the decoded copy's flag: a damaged
+    position is refused, as `position` refuses it (T-408)."""
+    row = conn.execute(
+        "SELECT height FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
+    ).fetchone()
+    found = position(conn, txid, blockhash, coinbase=coinbase)
+    return None if row is None or found is None else (int(row[0]), found)
 
 
 def get_tx(conn: sqlite3.Connection, txid: str, blockhash: str) -> Tx | None:
@@ -514,7 +525,7 @@ def _decode(txid: str, blockhash: str, confirmations: int, data: str) -> Tx:
         if not isinstance(d, dict) or set(d) != {"time", "in", "out"}:
             raise TypeError
         time = d["time"]
-        if time is not None and (type(time) is not int or time < 0):
+        if time is not None and (type(time) is not int or not 0 <= time <= MAX_BLOCK_TIME):
             raise TypeError
         inputs = tuple(_decode_in(i) for i in d["in"])
         outputs = tuple(_decode_out(o) for o in d["out"])

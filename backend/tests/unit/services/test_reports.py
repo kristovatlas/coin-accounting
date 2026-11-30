@@ -13,7 +13,7 @@ import tomllib
 import types
 import typing
 from collections.abc import Callable, Iterator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -230,7 +230,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "0c5580f0373c1366060ad1c6d478e6a4873d0c3c6adef955a23c13070c98da7d"
+PINNED = "5406b7582280377d3b0a05969736ece6dc169eba582415dfea0f48a148c99fad"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -262,6 +262,10 @@ def test_the_input_hash_is_stable_across_runs_t503() -> None:
         pytest.param({"inputs": _event(1, picks=(engine.Pick("1", 499),))}, id="picks"),
         pytest.param({"inputs": _event(1, picks=None, identified_at=None)}, id="standing-method"),
         pytest.param({"inputs": _event(1, identified_at=CHOSEN_AT.replace(hour=10))}, id="identified-at"),
+        pytest.param(
+            {"inputs": _event(1, raw_at=NOON.replace(minute=0, second=1) - timedelta(hours=1))},
+            id="recorded-time",
+        ),
         pytest.param({"inputs": _event(2, fee_sats=11)}, id="fee"),
         pytest.param({"inputs": _event(2, to="3")}, id="destination"),
         pytest.param({"inputs": _event(2, missing_basis=D("3.01"))}, id="missing-basis"),
@@ -306,6 +310,13 @@ def test_the_input_hash_changes_when_any_input_changes_t503(changed: dict[str, o
     assert service.input_hash(_run(**changed)) != service.input_hash(_run())
 
 
+def test_the_input_hash_covers_the_other_event_a_chain_order_block_names_adr0046() -> None:
+    def hashed(other: int) -> str:
+        return service.input_hash(_run(unchecked=(Unchecked(2, "chain_order", other),)))
+
+    assert hashed(3) != hashed(4)
+
+
 @pytest.mark.parametrize(
     "changed",
     [
@@ -316,6 +327,7 @@ def test_the_input_hash_changes_when_any_input_changes_t503(changed: dict[str, o
             {"outputs": (Output(0, 990, bytes.fromhex("0014" + "44" * 20), event="5"),)}, id="output-script"
         ),
         pytest.param({"outputs": (Output(0, 990, bytes.fromhex("0014" + "33" * 20)),)}, id="output-event"),
+        pytest.param({"place": engine.ChainPlace(100, 2, NOON.replace(month=8))}, id="place"),
     ],
 )
 def test_the_input_hash_covers_a_wallet_transactions_chain_data_adr0041(changed: dict[str, object]) -> None:
@@ -607,7 +619,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 3  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 4  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -643,7 +655,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            3,
+            4,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,

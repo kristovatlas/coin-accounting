@@ -1,0 +1,303 @@
+"""Chain events in chain order, at ordering moments, with their raw times (ADR 0046 §1, §2; T-501,
+T-508): the engine checks the caller's order and judges lateness and the opening deadline by the
+recorded times. Hand-worked figures."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from coinacct.tax.engine import (
+    Acquisition,
+    ChainPlace,
+    Disposal,
+    EngineError,
+    Event,
+    LateOpening,
+    OpeningLot,
+    Pick,
+    Received,
+    Spent,
+    Transfer,
+    Untraced,
+    Wallet,
+    WalletTx,
+    run,
+)
+from coinacct.tax.tracing import Output
+from tests.unit.tax.test_engine_opening import HELD, opening
+from tests.unit.tax.test_engine_wallets import BTC, COIN, DAY, PAY, WALLETS, change
+
+D = Decimal
+NOON = datetime(2025, 3, 1, 12, tzinfo=UTC)
+FEE = 10_000
+
+
+def spend(id: str, at: datetime, **kw: Any) -> Disposal:
+    return Disposal(id, "w", DAY, at, "spend", BTC // 2, D("50000.00"), **kw)
+
+
+def placed(leaving: Disposal, at: datetime, place: ChainPlace | None) -> WalletTx:
+    """The wallet's coin c0:0 spent in t1: half pays `leaving`, the rest is change, less the fee."""
+    outs = (Output(0, BTC // 2, PAY, event=leaving.id), change(1, BTC // 2 - FEE))
+    return WalletTx("txt1", "w", DAY, at, "t1", (Spent("c0:0", BTC, "w"),), outs, leaving, (), place)
+
+
+def received(id: str, at: datetime, place: ChainPlace | None, rank: int = 0) -> Received:
+    return Received(id, "w", DAY, at, f"{id}:0", 1_000, place, rank)
+
+
+def test_chain_events_in_chain_order_run_at_their_ordering_moments() -> None:
+    """The second block's time is earlier than the first's: the caller gives it the first's moment, and
+    its place says it comes second (ADR 0046 §1)."""
+    first = placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON))
+    later = NOON - timedelta(minutes=30)  # the next block, dated earlier
+    second = received("r", NOON, ChainPlace(101, 1, later))
+    result = run([*COIN, first, second], wallets=WALLETS)
+    # it ran: received after the tracking start with no link, it blocks as an unrecorded receipt
+    assert [(b.event, b.reason) for b in result.blocking if isinstance(b, Untraced)] == [
+        ("r", "unrecorded_receipt")
+    ]
+
+
+@pytest.mark.parametrize(
+    "second",
+    [ChainPlace(100, 2, NOON), ChainPlace(99, 9, NOON)],
+    ids=["earlier-position", "earlier-block"],
+)
+def test_a_chain_event_out_of_chain_order_is_refused(second: ChainPlace) -> None:
+    first = placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON))
+    with pytest.raises(EngineError, match="out of chain order"):
+        run([*COIN, first, received("r", NOON, second)], wallets=WALLETS)
+
+
+def test_a_moment_before_its_block_time_is_refused() -> None:
+    with pytest.raises(EngineError, match="before its block time"):
+        run(
+            [*COIN, placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON + timedelta(seconds=1)))],
+            wallets=WALLETS,
+        )
+
+
+def test_every_chain_event_carries_its_place_or_none_does() -> None:
+    first = placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON))
+    with pytest.raises(EngineError, match="or none does"):
+        run([*COIN, first, received("r", NOON, None)], wallets=WALLETS)
+    unplaced = placed(spend("s", NOON), NOON, None)
+    with pytest.raises(EngineError, match="or none does"):
+        run(
+            [*COIN, unplaced, received("r", NOON, ChainPlace(101, 1, NOON))],
+            wallets=WALLETS,
+        )
+
+
+@pytest.mark.parametrize(
+    ("place", "match"),
+    [
+        (ChainPlace(-1, 0, NOON), "height"),
+        (ChainPlace(True, 0, NOON), "height"),
+        (ChainPlace(100, -1, NOON), "position"),
+        (ChainPlace(100, 1.0, NOON), "position"),  # type: ignore[arg-type]
+        (ChainPlace(100, 1, NOON.replace(tzinfo=None)), "block time"),
+        (ChainPlace(100, 1, NOON.astimezone(timezone(timedelta(hours=1)))), "block time"),
+        ((100, 1, NOON), "ChainPlace"),
+    ],
+)
+def test_a_malformed_place_is_refused(place: Any, match: str) -> None:
+    with pytest.raises(EngineError, match=match):
+        run([*COIN, placed(spend("s", NOON), NOON, place)], wallets=WALLETS)
+
+
+def test_coins_one_transaction_pays_come_in_their_canonical_rank_after_its_wallet_transaction() -> None:
+    place = ChainPlace(100, 3, NOON)
+    wallet_tx = placed(spend("s", NOON), NOON, place)
+    ok = run(
+        [*COIN, wallet_tx, received("r0", NOON, place, 0), received("r1", NOON, place, 1)], wallets=WALLETS
+    )
+    assert [b.event for b in ok.blocking if isinstance(b, Untraced)] == ["r0", "r1"]  # both ran
+    with pytest.raises(EngineError, match="out of chain order"):
+        run([*COIN, received("r1", NOON, place, 1), received("r0", NOON, place, 0)], wallets=WALLETS)
+    with pytest.raises(EngineError, match="out of chain order"):
+        run([*COIN, received("r0", NOON, place, 0), wallet_tx], wallets=WALLETS)
+    with pytest.raises(EngineError, match="out of chain order"):  # two at one place and rank
+        run([*COIN, received("r0", NOON, place, 0), received("r1", NOON, place, 0)], wallets=WALLETS)
+    for rank in (-1, True):
+        with pytest.raises(EngineError, match="rank"):
+            run([*COIN, received("r0", NOON, place, rank)], wallets=WALLETS)
+
+
+# The engine's own crossing check (ADR 0046 §1's defence in depth): an off-chain event of an account a
+# chain event touches, recorded after the chain event's block time but run before it.
+
+
+@pytest.mark.parametrize("minutes", [10, 0], ids=["after-its-block-time", "at-its-block-time"])
+def test_a_chain_event_run_after_an_off_chain_event_recorded_after_its_block_blocks(minutes: int) -> None:
+    """Recorded at or after the chain event's block time, the off-chain event should come after it (at an
+    equal moment the chain event is first), yet it ran before."""
+    withdrawal = Transfer("x", "ex", "w", DAY, NOON + timedelta(minutes=minutes), "withdrawal", 1_000)
+    moved = placed(
+        spend("s", NOON + timedelta(minutes=20)), NOON + timedelta(minutes=20), ChainPlace(100, 3, NOON)
+    )
+    result = run(
+        [Acquisition("e", "ex", date(2024, 1, 1), "buy", 1_000, D("1.00")), *COIN, withdrawal, moved],
+        wallets=WALLETS,
+    )
+    assert [(b.event, b.reason) for b in result.blocking if isinstance(b, Untraced)] == [
+        ("txt1", "chain_order")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("account", "minutes"),
+    [("w", -1), ("other", 10)],
+    ids=["recorded-before-the-block-time", "another-account"],
+)
+def test_an_off_chain_event_before_the_block_time_or_of_another_account_doesnt_block(
+    account: str, minutes: int
+) -> None:
+    sale = Transfer("o", "ex", account, DAY, NOON + timedelta(minutes=minutes), "withdrawal", 1_000)
+    held = Acquisition("h", "ex", date(2024, 1, 1), "buy", 1_000, D("1.00"))
+    moved = placed(
+        spend("s", NOON + timedelta(minutes=20)), NOON + timedelta(minutes=20), ChainPlace(100, 3, NOON)
+    )
+    result = run([held, *COIN, sale, moved], wallets=WALLETS)
+    assert [b for b in result.blocking if isinstance(b, Untraced) and b.reason == "chain_order"] == []
+
+
+# Raw times (ADR 0046 §2): a late choice is judged against the recorded time, never the ordering moment.
+
+LOTS: list[Event] = [
+    Acquisition("a", "x", date(2024, 1, 1), "buy", 600, D("6.00")),
+    Acquisition("b", "x", date(2024, 2, 1), "buy", 400, D("8.00")),
+]
+
+
+def sell(**kw: Any) -> Disposal:
+    return Disposal("s", "x", DAY, NOON, "sell", 400, D("10.00"), (Pick("b", 400),), **kw)
+
+
+def test_a_choice_after_the_recorded_time_is_late_though_before_the_moment_t508() -> None:
+    chosen = NOON - timedelta(minutes=5)
+    on_time = run([*LOTS, sell(identified_at=chosen)])
+    assert on_time.late == ()
+    late = run([*LOTS, sell(identified_at=chosen, raw_at=NOON - timedelta(minutes=10))])
+    assert [w.disposal for w in late.late] == ["s"]
+    assert run([*LOTS, sell(identified_at=chosen, raw_at=chosen)]).late == ()  # at the recorded time: on time
+
+
+def test_the_replay_judges_by_the_recorded_time_too_t508() -> None:
+    """A choice late by the recorded time is disregarded in the replay: the next late choice is judged
+    against the standing method's lots, not the user's (ADR 0040)."""
+    first = sell(identified_at=NOON - timedelta(minutes=5), raw_at=NOON - timedelta(minutes=10))
+    again = Disposal(
+        "t",
+        "x",
+        DAY,
+        NOON + timedelta(hours=1),
+        "sell",
+        600,
+        D("10.00"),
+        (Pick("a", 600),),
+        NOON + timedelta(hours=2),
+    )
+    late = run([*LOTS, first, again]).late
+    assert [w.disposal for w in late] == ["s", "t"]
+    assert [(p.lot, p.sats) for p in late[1].standing] == [("a", 200), ("b", 400)]  # it sold a's 400 first
+    # on time by its recorded time, the first choice is followed in the replay, and the second matches it
+    assert run([*LOTS, replace(first, raw_at=None), again]).late == ()
+
+
+@pytest.mark.parametrize(
+    ("raw_at", "match"),
+    [
+        (NOON + timedelta(seconds=1), "after its moment"),
+        (NOON.replace(tzinfo=None), "recorded time must be"),
+    ],
+)
+def test_a_recorded_time_after_the_moment_or_not_utc_is_refused(raw_at: datetime, match: str) -> None:
+    with pytest.raises(EngineError, match=match):
+        run([*LOTS, sell(identified_at=NOON, raw_at=raw_at)])
+    leaving = spend("s", NOON, raw_at=raw_at)
+    with pytest.raises(EngineError, match=match):  # a wallet transaction's leaving event is checked too
+        run([*COIN, placed(leaving, NOON, ChainPlace(100, 3, NOON))], wallets=WALLETS)
+
+
+def test_the_opening_deadline_is_the_earliest_recorded_time_not_the_first_in_run_order_t508() -> None:
+    """The second sale ran after the first but was recorded before it (its block time, say): the
+    allocation must come before that (ADR 0046 §2, Rev. Proc. 2024-28 §5.02(4))."""
+    first = Disposal("s1", "x", date(2025, 3, 1), NOON, "sell", 10, D("1.00"))
+    second = Disposal(
+        "s2",
+        "x",
+        date(2025, 3, 1),
+        NOON + timedelta(hours=1),
+        "sell",
+        10,
+        D("1.00"),
+        raw_at=NOON - timedelta(hours=1),
+    )
+    recorded_at = NOON - timedelta(minutes=30)
+    allocation = opening(OpeningLot(1_000, D("12.00"), date(2023, 1, 1)), recorded_at=recorded_at)
+    assert run([*HELD, allocation, first]).opening_late == ()
+    result = run([*HELD, allocation, first, second])
+    assert result.opening_late == (LateOpening("open", recorded_at, NOON - timedelta(hours=1), "s2"),)
+
+
+def test_a_wallet_transactions_block_time_is_its_raw_time_for_the_opening_deadline() -> None:
+    later = NOON + timedelta(hours=2)
+    allocation = opening(
+        OpeningLot(1_000, D("12.00"), date(2023, 1, 1)), account="x", recorded_at=NOON + timedelta(hours=1)
+    )
+    wallet_tx = placed(spend("s", later), later, ChainPlace(100, 3, NOON))
+    result = run([HELD[0], *COIN, HELD[1], allocation, wallet_tx], wallets=WALLETS)
+    assert result.opening_late == (LateOpening("open", NOON + timedelta(hours=1), NOON, "s"),)
+
+
+def test_the_tracking_start_is_judged_by_a_received_coins_block_time() -> None:
+    """The coin's block is dated half an hour before the tracking start, but it runs at the start, pushed
+    by the block before it: it arrived before the start, so it draws from the pool (ADR 0046 §2)."""
+    pool = Acquisition("P", "w", date(2024, 6, 1), "buy", 5_000, D("1.00"))
+    before = received("r0", NOON, ChainPlace(100, 3, NOON))
+    pushed = received("r", NOON, ChainPlace(101, 1, NOON - timedelta(minutes=30)))
+    result = run([pool, before, pushed], wallets={"w": Wallet(NOON)})
+    assert [(b.event, b.reason) for b in result.blocking if isinstance(b, Untraced)] == [
+        ("r0", "unrecorded_receipt")
+    ]
+    assert [(d.received, d.lot, d.sats) for d in result.draws] == [("r", "P", 1_000)]
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"also": None},
+        {"also": ("x",)},
+        {"leaving": "x"},
+        {"inputs": None},
+        {"inputs": ("x",)},
+        {"outputs": ["x"]},
+        {"inputs": (Spent("c0:0", BTC, 5),)},  # type: ignore[arg-type]
+        {"inputs": (Spent("c0:0", BTC, ["w"]),)},  # type: ignore[arg-type]
+        {"outputs": (Output(0, BTC // 2, PAY, account=[], event="s"),)},  # type: ignore[arg-type]
+    ],
+    ids=[
+        "also-none",
+        "also-item",
+        "leaving",
+        "inputs-none",
+        "inputs-item",
+        "outputs-list",
+        "input-account-int",
+        "input-account-list",
+        "output-account-list",
+    ],
+)
+def test_a_malformed_wallet_tx_is_refused_before_the_chain_checks(malformed: dict[str, Any]) -> None:
+    """The chain checks read a wallet transaction's leaving events, inputs and outputs before its own
+    check: malformed ones are refused, never a crash."""
+    tx = replace(placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON)), **malformed)
+    with pytest.raises(EngineError):
+        run([*COIN, tx], wallets=WALLETS)

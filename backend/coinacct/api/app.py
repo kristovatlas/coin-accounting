@@ -974,7 +974,10 @@ def _blocking(item: Any) -> dict[str, Any]:
         named = "account" if item.reason == "no_tracking_start" else "event"
         return {"kind": "untraced", named: int(item.event), "reason": item.reason}
     if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
-        return {"kind": "untraced", "event": item.event, "reason": item.reason}
+        found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
+        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
+            found["other"] = item.other
+        return found
     if isinstance(item, report_service.Reorged):  # a report's only, from the review queue (T-506)
         return {"kind": "reorged", "event": item.event}
     # the ledger passes no opening allocations, so the engine makes no other kind
