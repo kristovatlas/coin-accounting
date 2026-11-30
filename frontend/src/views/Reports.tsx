@@ -145,6 +145,8 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
         <dd className="envelope-ruleset">{r.ruleset}</dd>
         <dt>Time zone</dt>
         <dd className="envelope-time-zone">{r.settings.time_zone}</dd>
+        <dt>Confirmations required</dt>
+        <dd className="envelope-confirmations">{r.settings.confirmations}</dd>
         <dt>Accounts</dt>
         <dd className="envelope-accounts">
           {r.settings.accounts

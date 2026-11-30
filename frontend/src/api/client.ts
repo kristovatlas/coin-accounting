@@ -419,7 +419,7 @@ export type Envelope = {
   automatic: number[];
   app_version: string;
   ruleset: string;
-  settings: { time_zone: string; accounts: AccountSetting[] };
+  settings: { time_zone: string; confirmations: number; accounts: AccountSetting[] };
   input_hash: string;
   input_hash_format: number;
   unsupported: string[];

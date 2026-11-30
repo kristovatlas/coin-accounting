@@ -115,6 +115,10 @@ def test_the_8949_export_is_written_under_the_apps_name_with_its_envelope_t503(w
     fields = dict((k, v) for k, v in envelope[1:] if k not in {"position", "unsupported"})
     shown = w.get("/api/reports/8949?year=2025").json()
     assert fields["tax_year"] == "2025"
+    assert (fields["time_zone"], fields["confirmations"]) == (
+        shown["settings"]["time_zone"],
+        str(shown["settings"]["confirmations"]),
+    )
     assert (fields["input_hash"], fields["ruleset"], fields["app_version"]) == (
         shown["input_hash"],
         shown["ruleset"],

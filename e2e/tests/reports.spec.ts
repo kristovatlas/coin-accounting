@@ -76,6 +76,7 @@ test("the reports view shows a year's sale, its audit trail and every report's e
       await expect(report.locator(".envelope-app-version")).not.toBeEmpty();
       await expect(report.locator(".envelope-ruleset")).not.toBeEmpty();
       await expect(report.locator(".envelope-time-zone")).toHaveText("UTC");
+      await expect(report.locator(".envelope-confirmations")).toHaveText("6");
       await expect(report.locator(".envelope-input-hash")).toHaveText(/^[0-9a-f]{64}$/);
       await expect(report.locator(".envelope-unsupported li").filter({ hasText: "state taxes" })).toHaveCount(1);
       await expect(report.locator(".report-position-late")).toContainText("ADR 0040");

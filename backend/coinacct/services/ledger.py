@@ -592,6 +592,7 @@ class Run:
     chosen: Chosen = field(default_factory=dict)  # every stored choice, a stale one's too: the trail's
     txids: Mapping[int, str] = field(default_factory=dict)  # each stored event's txid, where it has one
     time_zone: str = settings.DEFAULT_TIME_ZONE  # the zone the tax dates were taken in, same snapshot
+    confirmations: int = DEFAULT_CONFIRMATIONS  # the threshold the chain checks used, same snapshot
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -686,6 +687,7 @@ class Ledger:
                 chosen,
                 txids,
                 zone.key,
+                confirmations,
             )
 
 
