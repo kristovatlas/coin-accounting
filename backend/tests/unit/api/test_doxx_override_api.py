@@ -105,8 +105,13 @@ def test_a_removed_link_is_listed_as_suppressed_t511(app: App) -> None:
     app.post("/api/tags/doxx-override", {"txid": h(1), "vout": 0, "entity_id": x, "present": False})
     plan = app.plan()
     assert x not in _coin(plan, h(2), 1)["set"]
-    gone = [s for s in plan["suppressed"] if (s["txid"], s["vout"], s["entity"]) == (h(2), 1, x)]
-    assert gone and gone[0]["confidence"] == "certain" and gone[0]["reason"] == "change_of"
+    gone = [s for s in plan["suppressed"] if (s["txid"], s["vout"], s["link"]["entity"]) == (h(2), 1, x)]
+    assert gone and gone[0]["link"]["confidence"] == "certain" and gone[0]["link"]["reason"] == "change_of"
+    # each entry names the coin the link was kept off, never the link's own transaction or source
+    removed = [s["link"] for s in plan["suppressed"] if (s["txid"], s["vout"]) == (h(1), 0)]
+    assert [r["reason"] for r in removed] == ["received_from"]
+    reused = [s for s in plan["suppressed"] if s["link"]["reason"] == "address_reuse"]
+    assert reused and all(s["txid"] != s["link"]["source"]["txid"] for s in reused)
 
 
 def test_an_override_outside_the_graph_is_unresolved_as_an_override(app: App) -> None:

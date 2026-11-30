@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from coinacct.services import doxx as service
 from coinacct.services.doxx import Link
+from coinacct.storage import accounts as ac
 from coinacct.storage import overrides
 from tests.unit.services.test_doxx import AT, World, by_coin, data, h, op, world
 
@@ -59,3 +60,22 @@ def test_an_override_on_a_coin_outside_the_graph_is_unresolved(world: World) -> 
 def test_a_recorded_receipts_unresolved_entry_keeps_its_kind(world: World) -> None:
     kinds = {(u.entity_id, u.kind) for u in world.planner.plan().unresolved}
     assert (world.stranger, "received") in kinds
+
+
+def test_confirming_an_inferred_heuristic_link_makes_it_certain_and_manual_t504(world: World) -> None:
+    """The co-spend's suggestion for C's coin, confirmed by the user, is the user's certain link."""
+    overrides.set_override(world.conn, h(5), 1, world.exchange, present=True, at=AT)
+    _, links = by_coin(world.planner.plan())[op(5, 1)]
+    mine = [link for link in links if link.entity_id == world.exchange]
+    assert mine == [Link(world.exchange, "certain", "manual", None, None, heuristic=False)]
+
+
+def test_an_added_link_propagates_to_a_reused_address(world: World) -> None:
+    """A new owner added to A's coin reaches the coins paid to A's address again (tx3), certainly, by
+    reuse; the coin itself has it as the user's."""
+    shop = ac.add_entity(world.conn, "Shop S", "merchant", knows_identity=True)
+    overrides.set_override(world.conn, h(1), 0, shop, present=True, at=AT)
+    plan = world.planner.plan()
+    entities, links = by_coin(plan)[op(3, 0)]  # tx3's other coin is spent in the co-spend tx6
+    assert shop in entities
+    assert Link(shop, "certain", "address_reuse", h(1), op(1, 0), heuristic=False) in links

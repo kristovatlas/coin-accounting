@@ -4,9 +4,10 @@
 // persistent note (T-505). Whatever the plan can't see is said prominently, so a missing link is never
 // silent (T-511). Basis and holding period aren't in the plan yet (#293): named, never made up.
 // The user's overrides (ADR 0010: manual overrides persist): a link can be removed from a coin ("they
-// can't link this"), which also takes it off the coins it would have passed on to, or added ("they can
-// link this"), certain, which then propagates; each is listed with an undo, and the links a removal
-// kept off are listed too, so none is lost without a word (T-511).
+// can't link this", asked first for a certain link), which also takes it off the coins it would have
+// passed on to, or added or confirmed ("they can link this"), certain, which then propagates; each is
+// listed with an undo, and the links a removal kept off are listed, and named on each coin they were
+// kept off, whose group heading says so: none is lost without a word (T-511).
 // React renders every value as text (T-104); the plan is fetched from the same origin only.
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -27,6 +28,9 @@ import {
 
 /** What a coin's row may change: the user's override for one owner, then the plan is reloaded. */
 type Edit = (coin: Point, entity: number, present: boolean) => void;
+
+/** The links the user's removals kept off each coin, by outpoint (T-511). */
+type Removed = Map<string, DoxxLink[]>;
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : "Something went wrong.";
@@ -116,16 +120,20 @@ function Link({
  * says how many of its coins are certain; one linked only by inferred links (a heuristic, or through a
  * mixing transaction) "may" know. An empty set is "no known link", qualified whenever the plan says links
  * may be missing: incomplete coverage, or transactions or withdrawals it couldn't follow (T-511). */
-function heading(g: DoxxGroup, plan: Plan, name: (id: number) => string): string {
+function heading(g: DoxxGroup, plan: Plan, name: (id: number) => string, removed: Removed): string {
   if (g.entities.length === 0) {
     const followed =
       plan.uncached.length === 0 &&
       plan.partial.length === 0 &&
       plan.unmatched_events.length === 0 &&
       plan.withdrawals_without_txid.length === 0;
+    // a coin whose links the user removed isn't "no known link" on the rules' word (T-511)
+    const base = g.utxos.some((u) => removed.has(point(u)))
+      ? "No known link after your removals (see each coin)"
+      : "No known link";
     return plan.complete && followed && g.utxos.every((u) => u.complete)
-      ? "No known link"
-      : "No known link (this plan may be missing links: see the notices above)";
+      ? base
+      : `${base} (this plan may be missing links: see the notices above)`;
   }
   const total = g.utxos.length;
   const known: string[] = [];
@@ -147,13 +155,16 @@ function Coin({
   name,
   identities,
   edit,
+  removed,
 }: {
   coin: PlannedCoin;
   name: (id: number) => string;
   identities: Entity[];
   edit: Edit | null;
+  removed: DoxxLink[];
 }) {
-  const linked = new Set(coin.links.map((l) => l.entity));
+  // an owner linked only by inferred links can still be added: that confirms it, certain (T-504)
+  const linked = new Set(coin.links.filter((l) => l.confidence === "certain").map((l) => l.entity));
   const addable = identities.filter((e) => !linked.has(e.id));
   const [adding, setAdding] = useState("");
   return (
@@ -169,7 +180,7 @@ function Coin({
           </p>
         )}
         {coin.links.length === 0 ? (
-          <span className="planner-no-link">No known link</span>
+          <span className="planner-no-link">{removed.length > 0 ? "No known link after your removals" : "No known link"}</span>
         ) : (
           <ul className="planner-links">
             {coin.links.map((l) => (
@@ -178,15 +189,38 @@ function Coin({
                 link={l}
                 name={name}
                 // a manual link is the user's own: undone from the overrides list, not removed here
-                onRemove={edit === null || l.reason === "manual" ? null : () => edit(coin, l.entity, false)}
+                onRemove={
+                  edit === null || l.reason === "manual"
+                    ? null
+                    : () => {
+                        // a certain link is a fact the app knows: removing it is asked first (T-511)
+                        if (
+                          l.confidence !== "certain" ||
+                          window.confirm(
+                            `${name(l.entity)} is certain to be able to link this coin (${REASONS[l.reason] ?? l.reason}). ` +
+                              "Remove the link here and from the coins it passes on to?",
+                          )
+                        )
+                          edit(coin, l.entity, false);
+                      }
+                }
               />
+            ))}
+          </ul>
+        )}
+        {removed.length > 0 && (
+          <ul className="planner-removed">
+            {removed.map((l) => (
+              <li key={`${l.entity}:${l.reason}:${l.txid}:${l.source ? point(l.source) : ""}`}>
+                Removed by you: {name(l.entity)} ({l.confidence}, {REASONS[l.reason] ?? l.reason})
+              </li>
             ))}
           </ul>
         )}
         {edit !== null && addable.length > 0 && (
           <p className="planner-add-link">
             <select aria-label="Who can link this coin" value={adding} onChange={(e) => setAdding(e.target.value)}>
-              <option value="">Someone else can link this…</option>
+              <option value="">Someone else can link this (or confirm an inferred link)…</option>
               {addable.map((e) => (
                 <option key={e.id} value={String(e.id)}>
                   {e.name}
@@ -284,9 +318,9 @@ function Notices({ plan, name }: { plan: Plan; name: (id: number) => string }) {
           Links you removed, and the ones they would have passed on, aren&apos;t counted above:
           <ul>
             {plan.suppressed.map((s) => (
-              <li key={`${point(s)}:${s.entity}:${s.reason}:${s.txid}`}>
-                <span className="txid">{point(s)}</span>: {name(s.entity)} ({s.confidence},{" "}
-                {REASONS[s.reason] ?? s.reason})
+              <li key={`${point(s)}:${s.link.entity}:${s.link.reason}:${s.link.txid}:${s.link.source ? point(s.link.source) : ""}`}>
+                <span className="txid">{point(s)}</span>: {name(s.link.entity)} ({s.link.confidence},{" "}
+                {REASONS[s.link.reason] ?? s.link.reason})
               </li>
             ))}
           </ul>
@@ -357,8 +391,8 @@ export function SellPlanner({ session }: { session: string }) {
     } catch (e) {
       setEditError(message(e)); // the API's fixed refusal text
     } finally {
-      setEditing(false);
       await load(); // whatever happened, show what is stored now
+      setEditing(false); // only once the plan on screen is the stored one
     }
   };
   const edit: Edit | null = editing
@@ -368,6 +402,8 @@ export function SellPlanner({ session }: { session: string }) {
 
   const names = new Map<number, string>([...identities, ...(plan?.entities ?? [])].map((e) => [e.id, e.name]));
   const name = (id: number) => names.get(id) ?? `entity ${id}`;
+  const removed: Removed = new Map();
+  for (const s of plan?.suppressed ?? []) removed.set(point(s), [...(removed.get(point(s)) ?? []), s.link]);
 
   return (
     <section id="sell-planner">
@@ -402,7 +438,7 @@ export function SellPlanner({ session }: { session: string }) {
           )}
           {plan.groups.map((g) => (
             <section key={g.entities.join(",") || "none"} className="planner-group">
-              <h3 className="planner-set">{heading(g, plan, name)}</h3>
+              <h3 className="planner-set">{heading(g, plan, name, removed)}</h3>
               <p className="planner-group-total">
                 {btc(g.sats)} BTC in {g.utxos.length === 1 ? "1 output" : `${g.utxos.length} outputs`}
               </p>
@@ -418,7 +454,14 @@ export function SellPlanner({ session }: { session: string }) {
                 </thead>
                 <tbody>
                   {g.utxos.map((u) => (
-                    <Coin key={point(u)} coin={u} name={name} identities={identities} edit={edit} />
+                    <Coin
+                      key={point(u)}
+                      coin={u}
+                      name={name}
+                      identities={identities}
+                      edit={edit}
+                      removed={removed.get(point(u)) ?? []}
+                    />
                   ))}
                 </tbody>
               </table>

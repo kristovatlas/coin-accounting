@@ -67,9 +67,9 @@ def _logged(o: Override) -> dict[str, Any]:
     }
 
 
-def _withdraw(conn: sqlite3.Connection, held: Override, at: str) -> None:
+def _withdraw(conn: sqlite3.Connection, held: Override, at: str) -> str:
     """Withdraw `held` inside the caller's transaction, at the later of `at` and when it was made, so
-    a clock that moved back can't make an undo fail (as ADR 0047's rejections)."""
+    a clock that moved back can't make an undo fail (as ADR 0047's rejections): that time."""
     when = max(at, held.made_at)
     conn.execute("UPDATE doxx_override SET withdrawn_at = ? WHERE id = ?", (when, held.id))
     append(
@@ -78,6 +78,7 @@ def _withdraw(conn: sqlite3.Connection, held: Override, at: str) -> None:
         ("override", _subject(held), _logged(held), _logged(replace(held, withdrawn_at=when))),
         "user",
     )
+    return when
 
 
 def set_override(  # noqa: PLR0913 - the coin, the owner, the answer and the time
@@ -86,7 +87,8 @@ def set_override(  # noqa: PLR0913 - the coin, the owner, the answer and the tim
     """The user's answer for coin `txid:vout` and `entity_id`: its id. A holding override with the
     other answer is withdrawn first, in the same transaction; one with the same answer refuses it.
     Refused for an owner that doesn't know the user's identity (the user isn't one), checked inside
-    the transaction, so a concurrent edit of the owner can't slip one past."""
+    the transaction, so a concurrent edit of the owner can't slip one past. A replacement is made when
+    the answer it replaces is withdrawn, so the log never has it made before that."""
     if not is_hash(txid) or not 0 <= vout <= MAX_VOUT:
         raise ValueError("an outpoint is a txid and an output index of 32 bits")
     try:
@@ -103,7 +105,7 @@ def set_override(  # noqa: PLR0913 - the coin, the owner, the answer and the tim
                 old = _override(held)
                 if old.present == present:
                     raise OverrideConflict(ALREADY)
-                _withdraw(conn, old, at)
+                at = _withdraw(conn, old, at)
             new = conn.execute(
                 "INSERT INTO doxx_override (txid, vout, entity_id, present, made_at) VALUES (?, ?, ?, ?, ?)",
                 (txid, vout, entity_id, int(present), at),
@@ -113,7 +115,7 @@ def set_override(  # noqa: PLR0913 - the coin, the owner, the answer and the tim
             made = Override(int(new), txid, vout, entity_id, present, at, None)
             append(conn, at, ("override", _subject(made), None, _logged(made)), "user")
     except sqlite3.IntegrityError:
-        raise AccountsError("that override (a malformed time)") from None
+        raise AccountsError("that override wasn't stored") from None
     return made.id
 
 
