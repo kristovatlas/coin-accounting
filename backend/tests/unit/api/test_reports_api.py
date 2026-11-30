@@ -4,6 +4,7 @@ and holdings, each from one ledger run, through `services.reports.Reports`. Synt
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -11,12 +12,14 @@ import pytest
 
 from coinacct.api.app import create_app
 from coinacct.api.session import Sessions
+from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
 from coinacct.services.ledger import Ledger
 from coinacct.services.reports import Reports
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
-from coinacct.storage.chain_state import record_chain
+from coinacct.storage import chain_cache, tracing
+from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
 from coinacct.tax.reports import POSITIONS
@@ -32,6 +35,10 @@ ROUTES = (
     "/api/reports/summary?year=2025",
     "/api/reports/holdings?as_of=2025-12-31",
 )
+# synthetic scripts: the wallet's own, someone else's, and an exchange's deposit address
+WALLET_SCRIPT, STRANGER, EXCHANGE_SCRIPT = ("0014" + byte * 20 for byte in ("11", "33", "44"))
+KEYHASH = "witness_v0_keyhash"
+TIP = Tip(f"{900:064x}", 900)  # every cached transaction is well past the confirmation threshold
 FIFO_WARNING = (
     "your choice of lots for this event couldn't be applied, so it wasn't used: FIFO was used instead"
 )
@@ -45,6 +52,12 @@ class World:
         self.db = open_db(data)
         record_chain(self.db, "regtest")
         self.wallet = ac.add_tax_account(self.db, "Wallet", "self_custody")
+        self.track(self.wallet)
+        ac.add_addresses(
+            self.db, [(WALLET_SCRIPT, None)], entity_id=1, tax_account_id=self.wallet, source="manual"
+        )
+        set_tip(self.db, TIP)
+        self._txs = 0
         exchange = ac.add_entity(self.db, "Some exchange", "exchange")
         self.exchange = ac.add_tax_account(
             self.db, "Exchange", "custodial", entity_id=exchange, issues_1099da=True
@@ -69,6 +82,38 @@ class World:
         event_id: int = reply.json()["id"]
         return event_id
 
+    def track(self, wallet: int) -> None:
+        """Track a self-custody account from 2020: its spends are coin-traced (ADR 0041)."""
+        tracing.set_tracking_start(self.db, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=NOW)
+
+    def _tx(self, at: str, ins: list[TxIn], outs: list[TxOut]) -> Tx:
+        """Cache a transaction confirmed at `at`, each in a later block than the last."""
+        self._txs += 1
+        n = self._txs
+        when = int(datetime.fromisoformat(at).timestamp())
+        tx = Tx(f"{n:064x}", f"{100 + n:064x}", 800 - n, when, tuple(ins), tuple(outs))
+        chain_cache.put_tx(self.db, tx, 100 + n, TIP)
+        return tx
+
+    def coin(self, event_id: int, at: str, sats: int) -> TxIn:
+        """A coin of the wallet's from outside, at the arrival's own time, linked to its lots."""
+        source = TxIn(Outpoint(f"{999:064x}", self._txs), 0xFFFFFFFD, TxOut(sats, STRANGER, KEYHASH))
+        tx = self._tx(at, [source], [TxOut(sats, WALLET_SCRIPT, KEYHASH)])
+        tracing.add_link(self.db, event_id, tracing.Link(tx.txid, 0, sats), at=NOW)
+        return TxIn(Outpoint(tx.txid, 0), 0xFFFFFFFD, TxOut(sats, WALLET_SCRIPT, KEYHASH))
+
+    def buy(self, at: str, sats: int, usd: str) -> tuple[int, TxIn]:
+        """A buy withdrawn to the wallet as one coin: the event and the coin."""
+        event = self.add("buy", self.wallet, at, sats, usd=usd)
+        return event, self.coin(event, at, sats)
+
+    def spend_tx(self, at: str, coins: list[TxIn], paid: int, to: str = STRANGER) -> str:
+        """A wallet transaction spending `coins`, paying `paid` sats to `to`, the rest back as change,
+        with no fee: its txid."""
+        change = sum(c.spent.sats for c in coins if c.spent is not None) - paid
+        outs = [TxOut(paid, to, KEYHASH)] + ([TxOut(change, WALLET_SCRIPT, KEYHASH)] if change else [])
+        return self._tx(at, coins, outs).txid
+
     def identify(self, event_id: int, *choices: tuple[int | str, int]) -> None:
         body = {"id": event_id, "choices": [{"lot": str(lot), "sats": sats} for lot, sats in choices]}
         assert call(self.app, "POST", "/api/events/identify", headers=self.auth, json_body=body).status == 200
@@ -87,14 +132,17 @@ def world(tmp_path: Path) -> Iterator[World]:
 def _sales(w: World) -> dict[str, int]:
     """A wallet spend, a sale on an exchange that issues a 1099-DA and a spend sent straight from an
     exchange that doesn't, each in 2025, with lots of both terms."""
+    wa, coin_a = w.buy("2024-01-02T12:00:00+00:00", 1_000, "10.00")
+    wb, coin_b = w.buy("2025-01-02T12:00:00+00:00", 1_000, "20.00")
+    spent = w.spend_tx("2025-06-01T12:00:00+00:00", [coin_a, coin_b], 1_500)
     ids = {
-        "wa": w.add("buy", w.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00"),
-        "wb": w.add("buy", w.wallet, "2025-01-02T12:00:00Z", 1_000, usd="20.00"),
+        "wa": wa,
+        "wb": wb,
         "xa": w.add("buy", w.exchange, "2024-02-01T12:00:00Z", 1_000, usd="10.00"),
         "xb": w.add("buy", w.exchange, "2025-03-01T12:00:00Z", 1_000, usd="30.00"),
         "na": w.add("buy", w.no_form, "2025-01-05T12:00:00Z", 1_000, usd="10.00"),
         "nsale": w.add("spend", w.no_form, "2025-02-01T12:00:00Z", 1_000, usd="15.00"),
-        "spend": w.add("spend", w.wallet, "2025-06-01T12:00:00Z", 1_500, usd="90.00"),
+        "spend": w.add("spend", w.wallet, "2025-06-01T12:00:00Z", 1_500, usd="90.00", txid=spent),
         "xsale": w.add("sell", w.exchange, "2025-07-01T12:00:00Z", 2_000, usd="100.00"),
     }
     return ids
@@ -144,6 +192,7 @@ def test_form_8949_takes_each_disposals_box_from_its_account_t510(world: World) 
 def test_the_income_summary_and_the_year_summary(world: World) -> None:
     _sales(world)
     miner = ac.add_tax_account(world.db, "Mining wallet", "self_custody")
+    world.track(miner)
     pay = world.add("income", miner, "2025-04-01T12:00:00Z", 2_000, usd="25.00")
     world.add("income", miner, "2024-04-01T12:00:00Z", 1_000, usd="5.00")  # another year's
     income = world.get("/api/reports/income?year=2025").json()
@@ -208,14 +257,25 @@ def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World
         assert world.get(route).json()["blocked"] == [{"kind": "reorged", "event": event}]
 
 
+def test_a_wallet_spend_below_the_confirmation_threshold_blocks_every_report_t207(world: World) -> None:
+    """The ledger's own chain checks block a report too (ADR 0041 §5): with the tip just past the
+    wallet's transactions, each has fewer confirmations than the default threshold."""
+    ids = _sales(world)
+    set_tip(world.db, Tip(f"{950:064x}", 104))  # the spend's block is 103: two confirmations
+    for route in ROUTES:
+        blocked = world.get(route).json()["blocked"]
+        assert {"kind": "untraced", "event": ids["spend"], "reason": "unconfirmed"} in blocked, route
+
+
 def _stale(w: World) -> int:
     """A deposit with no choice moves FIFO's oldest lot; the exchange sale chose the lot it would
     otherwise have moved, so its choice is stale and takes FIFO (as in the ledger's tests)."""
     exchange = ac.add_entity(w.db, "Another exchange", "exchange")
     x = ac.add_tax_account(w.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
-    w.add("buy", w.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
-    b = w.add("buy", w.wallet, "2024-02-02T12:00:00Z", 1_000, usd="20.00")
-    deposit = w.add("deposit", w.wallet, "2024-03-02T12:00:00Z", 1_000, to=x)
+    _, coin_a = w.buy("2024-01-02T12:00:00+00:00", 1_000, "10.00")
+    b, _ = w.buy("2024-02-02T12:00:00+00:00", 1_000, "20.00")
+    sent = w.spend_tx("2024-03-02T12:00:00+00:00", [coin_a], 1_000, to=EXCHANGE_SCRIPT)
+    deposit = w.add("deposit", w.wallet, "2024-03-02T12:00:00Z", 1_000, to=x, txid=sent)
     sale = w.add("sell", x, "2025-03-01T12:00:00Z", 500, usd="30.00")
     w.identify(sale, (f"{b}@{deposit}", 500))
     return sale

@@ -30,7 +30,7 @@ An engine refusal, of the run or of a builder, is the fixed message `ledger.refu
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Final, Literal
@@ -39,7 +39,7 @@ from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, named, refused, run_upto, standing_methods
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
-from coinacct.tax.engine import Disposal, LateIdentification
+from coinacct.tax.engine import Disposal, Event, LateIdentification, WalletTx
 from coinacct.tax.reports import (
     Blocked,
     Form8949,
@@ -116,9 +116,9 @@ def sales(run: Run, tax_year: int) -> dict[str, Sale]:
     """The tax year's disposals' sale facts, by their account (see the module docstring)."""
     kinds = {str(a.id): a for a in run.tax_accounts}
     out: dict[str, Sale] = {}
-    for e in run.inputs:
+    for e in _disposals(run.inputs):
         account = kinds.get(e.account)
-        if not isinstance(e, Disposal) or e.on.year != tax_year or account is None:
+        if e.on.year != tax_year or account is None:
             continue  # an unknown account leaves the disposal without facts: the builder names it
         if account.kind == "self_custody":
             out[e.id] = Sale.default("onchain", tax_year)
@@ -129,6 +129,16 @@ def sales(run: Run, tax_year: int) -> dict[str, Sale]:
         else:
             out[e.id] = Sale.default("onchain", tax_year)  # ADR 0043: sent straight out, I/L
     return out
+
+
+def _disposals(inputs: Sequence[Event]) -> Iterator[Disposal]:
+    """Every disposal in the engine's input, a coin-traced wallet's included: those go in as the
+    leaving events of their wallet transactions (ADR 0041 §2)."""
+    for e in inputs:
+        if isinstance(e, Disposal):
+            yield e
+        elif isinstance(e, WalletTx):
+            yield from (d for d in (e.leaving, *e.also) if isinstance(d, Disposal))
 
 
 def _stale(run: Run) -> tuple[Stale, ...]:
@@ -152,19 +162,25 @@ class Reports:
     def form_8949(self, tax_year: int) -> Report[Form8949]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.form_8949(named(run.result), sales(run, year), year, blocking=blocking)
+            lambda run, blocking: builders.form_8949(
+                named(run.result), sales(run, year), year, blocking=blocking
+            )
         )
 
     def income(self, tax_year: int) -> Report[IncomeSummary]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.income_summary(run.inputs, named(run.result), year, blocking=blocking)
+            lambda run, blocking: builders.income_summary(
+                run.inputs, named(run.result), year, blocking=blocking
+            )
         )
 
     def summary(self, tax_year: int) -> Report[YearSummary]:
         year = _checked_year(tax_year)
         return self._report(
-            lambda run, blocking: builders.year_summary(run.inputs, named(run.result), year, blocking=blocking)
+            lambda run, blocking: builders.year_summary(
+                run.inputs, named(run.result), year, blocking=blocking
+            )
         )
 
     def holdings(self, as_of: date) -> Report[Holdings]:

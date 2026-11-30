@@ -18,6 +18,7 @@ from coinacct.services.ledger import Ledger, run_upto
 from coinacct.services.reports import Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
+from coinacct.storage import tracing
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
@@ -133,6 +134,7 @@ def test_the_prefix_run_takes_the_same_methods_and_a_refusal_is_fixed_t403(
 def test_a_reorged_events_block_is_listed_with_the_engines(db: tuple[sqlite3.Connection, Ledger]) -> None:
     conn, ledger = db
     wallet = ac.add_tax_account(conn, "Wallet", "self_custody")
+    tracing.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)  # else it blocks
     txid = "ef" * 32
     bought = ev.add_event(
         conn, ev.Event("buy", wallet, datetime(2025, 1, 2, tzinfo=UTC), 1_000, D("10.00"), txid=txid), at=AT
