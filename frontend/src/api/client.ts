@@ -423,7 +423,7 @@ export type Plan = {
   entities: { id: number; name: string }[];
   groups: DoxxGroup[];
   suggestions: (Point & { entity: number; from_txid: string })[];
-  unresolved: (Point & { entity: number; why: string })[];
+  unresolved: (Point & { entity: number; why: string; kind: "received" | "override" })[];
   uncached: string[];
   partial: string[];
   detected_mixes: string[]; // unflagged cached transactions that look like a CoinJoin: not counted as mixing
@@ -431,9 +431,19 @@ export type Plan = {
   unmatched_events: number[];
   withdrawals_without_txid: number[];
   not_yet: { field: string; issue: number }[];
+  overrides: DoxxOverride[]; // the user's, holding (ADR 0010: manual overrides persist)
+  suppressed: (Point & { link: DoxxLink })[]; // the coin, and a link the user's removals kept off it (T-511)
 };
+export type DoxxOverride = Point & { id: number; entity: number; present: boolean; made_at: string };
 
 export const getSellPlan = (session: string) => call<Plan>(session, "GET", "/api/sell-planner");
+
+/** The user's answer whether an identity-knowing owner can link a coin; it replaces a holding answer. */
+export const setDoxxOverride = (session: string, coin: Point, entity_id: number, present: boolean) =>
+  call<{ id: number }>(session, "POST", "/api/tags/doxx-override", { ...coin, entity_id, present });
+
+export const withdrawDoxxOverride = (session: string, id: number) =>
+  call<{ id: number }>(session, "POST", "/api/tags/doxx-override/withdraw", { id });
 
 // --- Reports (services/reports; PLAN §8, M7, ADR 0040, ADR 0044, T-503, T-507, T-508) -------------------
 // USD amounts are the API's exact-cent text and are shown as given, never parsed into numbers.

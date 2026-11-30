@@ -36,7 +36,12 @@ the engine (`doxx.engine`) and lists the user's unspent outputs (`history.own_ut
   `as_of` (a catch-up's); one with no txid is listed in `withdrawals_without_txid`. A withdrawal into
   another custodial account can't pay the user's outputs, so it is neither. Other events name no
   payer, so nothing else is a receipt yet.
-- **Overrides:** none are stored yet (PLAN §2's `doxx_tag.manual_override`), so the engine gets none.
+- **Overrides** are the user's (`storage.overrides`, PLAN §2's `doxx_tag.manual_override`): each holding
+  one goes to the engine, which adds a certain `manual` link that propagates, or removes a link that
+  no rule gives back (ADR 0010: manual overrides persist). The plan lists them (`overrides`), the links
+  the removals kept off, on the coin named or downstream (`suppressed`, so no certain link is lost
+  without a word, T-511), and each one the engine couldn't apply in `unresolved` (kind `override`: the
+  coin isn't one of the user's in the graph, a reorg may have removed it).
 
 A group's doxx set is the entities with a link to the coin, certain or inferred; each link keeps the
 engine's provenance. The reply gives an empty set for a coin with no known link; the view must call it
@@ -58,7 +63,7 @@ from coinacct.doxx import engine
 from coinacct.doxx.cospend import looks_like_mix
 from coinacct.services.history import Utxo, own_utxos, scanned_to
 from coinacct.services.imports import ImportRefused, db_errors
-from coinacct.storage import accounts, chain_cache, events, tags
+from coinacct.storage import accounts, chain_cache, events, overrides, tags
 from coinacct.storage.accounts import ME
 from coinacct.storage.chain_cache import Activity, reference_tip, scan_target
 from coinacct.storage.chain_state import Tip, last_tip
@@ -104,11 +109,21 @@ class Suggestion:
 
 @dataclass(frozen=True, slots=True)
 class Unresolved:
-    """A recorded receipt the engine couldn't apply: `not_identity` when its entity can't link coins."""
+    """A recorded receipt or an override the engine couldn't apply: `not_identity` when its entity can't
+    link coins, `not_owned` when the coin isn't one of the user's in the graph."""
 
     outpoint: Outpoint
     entity_id: int
     why: str
+    kind: str = "received"  # or "override"
+
+
+@dataclass(frozen=True, slots=True)
+class Suppressed:
+    """A link the user's removals kept off `outpoint`, there or downstream (T-511)."""
+
+    outpoint: Outpoint
+    link: Link
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +141,8 @@ class Plan:
     incomplete: tuple[str, ...]  # the owned scripts not scanned through `as_of`
     unmatched: tuple[int, ...]  # withdrawal events whose transaction pays none of the account's outputs
     withdrawals_without_txid: tuple[int, ...]  # withdrawal events naming no transaction
+    overrides: tuple[overrides.Override, ...] = ()  # the user's, holding
+    suppressed: tuple[Suppressed, ...] = ()
 
 
 def _text(o: Outpoint) -> str:
@@ -135,6 +152,11 @@ def _text(o: Outpoint) -> str:
 def _outpoint(text: str) -> Outpoint:
     txid, _, vout = text.rpartition(":")
     return Outpoint(txid, int(vout))
+
+
+def _link(t: engine.Tag) -> Link:
+    source = None if t.source is None else _outpoint(t.source)
+    return Link(int(t.entity), t.confidence, t.reason, t.txid, source, t.heuristic)
 
 
 def _key(script: str) -> str:
@@ -322,14 +344,15 @@ def _read(conn: Connection) -> Plan:
     names = {e.id: e.name for e in accounts.entities(conn)}
     identity = frozenset(str(e.id) for e in accounts.entities(conn) if e.knows_identity)
     try:
-        result = engine.doxx(graph.txs, identity, receipts.received)
+        held = overrides.holding(conn)
+        given = [engine.Override(f"{o.txid}:{o.vout}", str(o.entity_id), o.present) for o in held]
+        result = engine.doxx(graph.txs, identity, receipts.received, given)
     except engine.DoxxError:
         raise ImportRefused("the cached chain data doesn't form one history; sync again") from None
     links: dict[str, list[Link]] = {}
     for t in result.tags:
-        source = None if t.source is None else _outpoint(t.source)
-        link = Link(int(t.entity), t.confidence, t.reason, t.txid, source, t.heuristic)
-        links.setdefault(t.outpoint, []).append(link)
+        links.setdefault(t.outpoint, []).append(_link(t))
+    suppressed = tuple(Suppressed(_outpoint(t.outpoint), _link(t)) for t in result.suppressed)
     scanned = scanned_to(conn)
     grouped: dict[tuple[int, ...], list[Coin]] = {}
     for u in own_utxos(conn, activity=own, scanned=scanned):
@@ -339,9 +362,12 @@ def _read(conn: Connection) -> Plan:
         Group(k, sum(c.utxo.sats for c in coins), tuple(coins)) for k, coins in sorted(grouped.items())
     )
     suggestions = tuple(Suggestion(_outpoint(s.outpoint), int(s.entity), s.txid) for s in result.suggested)
-    unresolved = tuple(Unresolved(_outpoint(u.outpoint), int(u.entity), u.why) for u in result.unresolved)
+    unresolved = tuple(
+        Unresolved(_outpoint(u.outpoint), int(u.entity), u.why, u.kind) for u in result.unresolved
+    )
     named = {k for g in groups for k in g.entity_ids} | {s.entity_id for s in suggestions}
-    named |= {u.entity_id for u in unresolved}
+    named |= {u.entity_id for u in unresolved} | {o.entity_id for o in held}
+    named |= {s.link.entity_id for s in suppressed}
     incomplete = tuple(s for s in own if as_of is None or s not in scanned or scanned[s] < as_of.height)
     catching_up = scan_target(conn) is not None and reference_tip(conn) != as_of
     return Plan(
@@ -358,6 +384,8 @@ def _read(conn: Connection) -> Plan:
         incomplete,
         tuple(receipts.unmatched),
         tuple(receipts.without_txid),
+        tuple(held),
+        suppressed,
     )
 
 

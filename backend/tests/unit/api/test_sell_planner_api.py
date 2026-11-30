@@ -98,7 +98,10 @@ def test_suggestions_unresolved_and_what_is_missing_come_too(data: DataDir) -> N
     reply, ids = plan_of(data)
     body = reply.json()
     assert body["suggestions"] == [{"txid": h(11), "vout": 0, "entity": ids["x"], "from_txid": h(11)}]
-    assert body["unresolved"] == [{"txid": h(13), "vout": 0, "entity": ids["y"], "why": "not_identity"}]
+    assert body["unresolved"] == [
+        {"txid": h(13), "vout": 0, "entity": ids["y"], "why": "not_identity", "kind": "received"}
+    ]
+    assert (body["overrides"], body["suppressed"]) == ([], [])
     assert body["uncached"] == [h(1), h(3), h(5), h(10), h(13)]
     assert body["unmatched_events"] == [ids["unmatched"]]
     assert body["partial"] == [] and body["withdrawals_without_txid"] == []
