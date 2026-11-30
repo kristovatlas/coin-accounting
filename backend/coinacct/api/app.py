@@ -39,18 +39,31 @@ Routes:
   stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
   coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
   busy DB 503.
+- Report exports (bearer; PLAN §8, M7, ADR 0045, T-702, T-108), through `services.exports`: `POST
+  /api/exports/<report>` with `{"year": "YYYY"}` (or `{"as_of": "YYYY-MM-DD"}` for holdings) and
+  `"format": "csv"` (any report) or `"json"` (the audit trail) writes the report under
+  `<data>/exports/` under a name the app chooses, and replies 201 with that name; `POST
+  /api/exports/<report>/download` with the same body replies with the file itself, as an attachment,
+  for the browser to save once the user has confirmed where (architecture §6). A blocked report is a
+  409 with the report's JSON reply (what blocks it, and the envelope); a write the app refuses (shutdown
+  has begun, or the volume can't take it) a 503 with a fixed message.
 - Reports (bearer; PLAN §8, M7, ADR 0011, ADR 0040, ADR 0044, T-507 to T-510), through
   `services.reports.Reports`, each from one ledger run: `GET /api/reports/8949?year=YYYY` (Form 8949's
   rows and box totals), `/api/reports/income?year=YYYY`, `/api/reports/summary?year=YYYY` (realized
   short- and long-term totals), `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
   date, without a price) and `/api/reports/audit-trail?year=YYYY` (the year's events in the engine's
   order, each with its lot movements: allocations and fee carries, gifts, moved parts, a created lot,
-  how its lots were chosen, whether late or stale; and what the engine doesn't record yet). Each
-  carries the rule set, the stated positions, every late warning, a stopped late-choice replay, and
-  each stale choice's warning with the method used instead (#323). A
-  blocked report is a 200 with `blocked` (as the ledger's `blocking`, plus `reorged` events) and the
-  stale warnings. A year outside the rule sets, or a malformed date, is a 422 with a fixed message;
-  the CSV export is still to come (T-702).
+  how its lots were chosen (FIFO by the account's standing order or by default), whether late, stale
+  (with the dropped choice) or set aside by automatic mode, and its txid; and what the engine doesn't
+  record yet). Each
+  carries the stated positions, every late warning, a stopped late-choice replay, and each stale
+  choice's warning with the method used instead (#323). Every one, blocked or not, carries the
+  envelope (PLAN §8, T-503, T-507): `app_version`, the `ruleset`, the tax-affecting `settings` (the
+  time zone, the confirmation threshold, and each account's kind, standing order, automatic mode and
+  1099-DA flag), the `input_hash` and its `input_hash_format`, and the `unsupported` situations, all
+  from the same ledger run as its figures. A blocked report is a 200 with `blocked` (as the ledger's
+  `blocking`, plus `reorged` events), the stale warnings and the envelope. A year outside the rule
+  sets, or a malformed date, is a 422 with a fixed message; the CSV export is still to come (T-702).
 - Settings (bearer; PLAN §2, T-207, T-403, T-503), through `services.settings.Settings`:
   `GET /api/settings`, the time zone and the confirmation threshold, with their defaults where unset,
   from one snapshot; `POST /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a
@@ -81,7 +94,8 @@ Routes:
   its confidence, reason, transaction, source coin and whether it rests on the cluster heuristic; the
   receipts the graph suggests and no event records; recorded receipts the engine couldn't apply; the
   transactions the cache doesn't hold (`uncached`) or holds without an input's spent coin
-  (`partial`): links through them may be missing; the owned scripts not scanned through `as_of`
+  (`partial`): links through them may be missing; the cached transactions nobody flagged that look
+  like a CoinJoin, which count as mixing (`detected_mixes`); the owned scripts not scanned through `as_of`
   (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
   those naming no transaction; the user's holding overrides (`overrides`) and the links their removals
   kept off (`suppressed`, T-511); and the fields it doesn't have yet (`not_yet`: basis and holding
@@ -102,7 +116,7 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -116,6 +130,7 @@ from coinacct.domain.chain import MAX_SATS
 from coinacct.domain.keys import PrivateKeyError
 from coinacct.services import doxx as doxx_service
 from coinacct.services import events as event_service
+from coinacct.services import exports as export_service
 from coinacct.services import imports as import_service
 from coinacct.services import ledger as ledger_service
 from coinacct.services import price_cache
@@ -247,6 +262,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     settings: settings_service.Settings | None = None,
     planner: doxx_service.Planner | None = None,
     reports: report_service.Reports | None = None,
+    exports: export_service.Exports | None = None,
 ) -> SecurityMiddleware:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -280,6 +296,14 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     @app.exception_handler(Busy)
     async def busy(request: Request, exc: Busy) -> Response:
         return JSONResponse({"error": str(exc)}, status_code=503)
+
+    @app.exception_handler(export_service.ExportError)
+    async def unwritten(request: Request, exc: Exception) -> Response:
+        return JSONResponse({"error": str(exc)}, status_code=503)  # storage's fixed messages (T-403)
+
+    @app.exception_handler(export_service.ExportBlocked)
+    async def blocked(request: Request, exc: export_service.ExportBlocked) -> Response:
+        return JSONResponse(_report_json(exc.report), status_code=409)
 
     @app.exception_handler(NotFound)
     async def not_found(request: Request, exc: NotFound) -> Response:
@@ -352,6 +376,8 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     for service, routes in later:
         if service is not None:
             routes(app, service, authenticated)
+    if reports is not None and exports is not None:
+        _export_routes(app, reports, exports, authenticated)
     return SecurityMiddleware(app, port=port)
 
 
@@ -568,6 +594,7 @@ def _graph_routes(app: FastAPI, graph: Graph, authenticated: list[Any]) -> None:
             "confirmations": found.confirmations,
             "block_time": found.block_time,
             "mixing": found.mixing,
+            "mixing_detected": found.mixing_detected,
             "cospend": _cospend_json(found.cospend),
             "inputs": [
                 {
@@ -1118,7 +1145,17 @@ def _movement(m: Any) -> dict[str, Any]:
         "method": m.method,
         "late": None if m.late is None else _late(m.late),
         "stale": m.stale,  # the user's choice went stale and FIFO was taken (ADR 0044)
+        # and the choice that was dropped: its lots and sats, and when it was made
+        "dropped_picks": None if m.dropped_picks is None else [_pick(p) for p in m.dropped_picks],
+        "dropped_at": None if m.dropped_at is None else m.dropped_at.isoformat(),
+        "ignored_by_automatic": m.ignored_by_automatic,  # automatic mode didn't use it (ADR 0021 §1)
+        "standing_order": m.standing_order,  # FIFO was the account's standing order, not the fallback
+        "txid": m.txid,
     }
+
+
+def _pick(p: Any) -> dict[str, Any]:
+    return {"lot": p.lot, "sats": p.sats}
 
 
 def _event(e: Any) -> dict[str, Any]:
@@ -1138,12 +1175,19 @@ def _event(e: Any) -> dict[str, Any]:
     }
     if isinstance(e, report_service.Acquisition):
         donor = None if e.donor_acquired is None else e.donor_acquired.isoformat()
-        return out | {"basis": _maybe_usd(e.basis), "fmv": _maybe_usd(e.fmv), "donor_acquired": donor}
+        return out | {
+            "basis": _maybe_usd(e.basis),
+            "fmv": _maybe_usd(e.fmv),
+            "donor_acquired": donor,
+            "donor_always_long": e.donor_always_long,  # an inherited donor lot: always long-term (#241)
+        }
     if not isinstance(e, report_service.Disposal | report_service.Transfer):
+        # fail closed on anything else: an opening allocation's stated method is user text the API
+        # doesn't promise to show (T-403), and an export must escape it (T-702)
         raise TypeError("an event the ledger doesn't pass")  # pragma: no cover
     out |= {
         "at": e.at.isoformat(),
-        "picks": None if e.picks is None else [{"lot": p.lot, "sats": p.sats} for p in e.picks],
+        "picks": None if e.picks is None else [_pick(p) for p in e.picks],
         "identified_at": None if e.identified_at is None else e.identified_at.isoformat(),
     }
     if isinstance(e, report_service.Disposal):
@@ -1158,20 +1202,47 @@ def _event(e: Any) -> dict[str, Any]:
 
 
 def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
-    """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044), or why it is blocked."""
+    """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044, T-507), or why it is
+    blocked: either way with the envelope (the app version, rule set, settings, input hash and its
+    format, and unsupported list)."""
     shown: dict[str, Any] = {
         "stale": [
             {"event": s.event, "method": s.method, "standing_order": s.standing_order, "warning": s.warning}
             for s in out.stale
         ],
         "automatic": list(out.automatic),
+        # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
+        "app_version": out.app_version,
+        "ruleset": out.ruleset,
+        "settings": {
+            "time_zone": out.settings.time_zone,
+            "confirmations": out.settings.confirmations,
+            "accounts": [
+                {
+                    "id": a.id,
+                    "kind": a.kind,
+                    "standing_method": a.standing_method,
+                    "automatic": a.automatic,
+                    "issues_1099da": a.issues_1099da,
+                }
+                for a in out.settings.accounts
+            ],
+        },
+        "input_hash": out.input_hash,
+        "input_hash_format": out.input_hash_format,
+        "unsupported": list(out.unsupported),
     }
     report = out.report
     if isinstance(report, report_service.Blocked):
-        return {"blocked": [_blocking(b) for b in report.blocking], **shown}
+        # the stated positions too (PLAN M7: every report prints ADR 0040's), but no late warnings or
+        # stopped replay: a blocked run has no figures to judge them by
+        return {
+            "blocked": [_blocking(b) for b in report.blocking],
+            "positions": list(report_service.POSITIONS),
+            **shown,
+        }
     return {
         **_report_body(report),
-        "ruleset": report.ruleset,
         "positions": list(report.positions),
         "late": [_late(late) for late in report.late],
         "replay_stopped": None if report.replay_stopped is None else int(report.replay_stopped),
@@ -1199,6 +1270,59 @@ def _report_routes(app: FastAPI, reports: report_service.Reports, authenticated:
     @app.get("/api/reports/holdings", dependencies=authenticated)
     def holdings(as_of: Annotated[str, Query(max_length=16)]) -> dict[str, Any]:
         return _report_json(reports.holdings(_as_of(as_of)))
+
+
+class ExportRequest(Strict):
+    year: str | None = Field(default=None, max_length=8)
+    as_of: str | None = Field(default=None, max_length=16)
+    format: Literal["csv", "json"] = "csv"
+
+
+type ExportWhich = Literal["8949", "income", "summary", "holdings", "audit-trail"]
+_EXPORT_PARAM: Final = "holdings take as_of (YYYY-MM-DD) and every other report a year (YYYY), not both"
+_JSON_ONLY_AUDIT: Final = "only the audit trail is exported as JSON; every report is exported as CSV"
+
+
+def _export_routes(
+    app: FastAPI, reports: report_service.Reports, exports: export_service.Exports, authenticated: list[Any]
+) -> None:
+    def rendered(which: ExportWhich, body: ExportRequest) -> tuple[int | date, Any]:
+        """The report, built in this request (ADR 0045), and its rendered export."""
+        if (which == "holdings") != (body.as_of is not None) or (body.year is None) == (body.as_of is None):
+            raise ImportRefused(_EXPORT_PARAM)
+        if body.format == "json" and which != "audit-trail":
+            raise ImportRefused(_JSON_ONLY_AUDIT)
+        param: int | date
+        if body.as_of is not None:
+            param = _as_of(body.as_of)
+            out: report_service.Report[Any] = reports.holdings(param)
+        else:
+            param = _year(body.year or "")
+            build = {
+                "8949": reports.form_8949,
+                "income": reports.income,
+                "summary": reports.summary,
+                "audit-trail": reports.audit_trail,
+            }[which]
+            out = build(param)
+        if body.format == "json":
+            return param, export_service.Exports.json_of(out, _report_json(out))
+        return param, export_service.csv_of(out, param)
+
+    @app.post("/api/exports/{which}", status_code=201, dependencies=authenticated)
+    def save(which: ExportWhich, body: ExportRequest) -> dict[str, str]:
+        param, text = rendered(which, body)
+        return {"name": exports.save(which, param, body.format, text)}
+
+    @app.post("/api/exports/{which}/download", dependencies=authenticated)
+    def download(which: ExportWhich, body: ExportRequest) -> Response:
+        param, text = rendered(which, body)
+        export = exports.export(which, param, body.format, text)
+        # the app's own name: no user text reaches the header (T-401); the browser saves it (§6, R-5)
+        disposition = f'attachment; filename="{export.name}"'
+        return Response(
+            export.text, media_type=export.media_type, headers={"Content-Disposition": disposition}
+        )
 
 
 def _price_routes(app: FastAPI, reader: price_cache.PriceReader, authenticated: list[Any]) -> None:
@@ -1392,6 +1516,7 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
         "suppressed": [{**_point(s.outpoint), "link": _link_json(s.link)} for s in plan.suppressed],
         "uncached": list(plan.uncached),
         "partial": list(plan.partial),
+        "detected_mixes": list(plan.detected_mixes),
         "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
         "unmatched_events": list(plan.unmatched),
         "withdrawals_without_txid": list(plan.withdrawals_without_txid),

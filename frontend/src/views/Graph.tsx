@@ -432,7 +432,7 @@ function TxPanel(props: {
   const { node, session, accounts, onMixing, onTagged } = props;
   const [version, setVersion] = useState(0); // a saved mixing flag changes what is suggested
   const [saving, setSaving] = useState(false);
-  const [mixing, setMixingChoice] = useState(node.mixing ?? false);
+  const [mixing, setMixingChoice] = useState(node.mixing ?? false); // the user's, never the suggestion's
   const [result, setResult] = useState<string | null>(null);
   const [changes, setChanges] = useState<Change[] | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -477,6 +477,13 @@ function TxPanel(props: {
         />{" "}
         A mixing transaction (CoinJoin, PayJoin)
       </label>{" "}
+      {node.mixing === null && node.detected && (
+        <p id="graph-mixing-detected">
+          This looks like a CoinJoin (several outputs of one value, and coins of others spent alongside yours), and
+          nobody has marked it. The sell planner counts it as mixing only once you mark it: until then, links
+          through it keep their certainty. Tick and save if you know it is a mix.
+        </p>
+      )}
       <button id="graph-mixing-save" type="button" disabled={saving} onClick={save}>
         Save
       </button>

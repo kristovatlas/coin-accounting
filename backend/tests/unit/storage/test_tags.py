@@ -288,15 +288,6 @@ def test_the_mixing_flag_is_set_cleared_and_logged(conn: sqlite3.Connection) -> 
         tags.set_mixing(conn, "not a txid", True, at=AT)
 
 
-def test_the_mixing_txids_are_read_at_once(conn: sqlite3.Connection) -> None:
-    other = "cd" * 32
-    assert tags.mixing_txids(conn) == frozenset()
-    tags.set_mixing(conn, TXID, True, at=AT)
-    tags.set_mixing(conn, other, True, at=AT)
-    tags.set_mixing(conn, other, False, at=LATER)  # cleared: not mixing
-    assert tags.mixing_txids(conn) == {TXID}
-
-
 @pytest.mark.parametrize("bad_id", [-1, 0])
 def test_a_db_with_an_id_below_1_from_before_m0008_is_refused_at_the_upgrade_t408(
     tmp_path: Path, bad_id: int
@@ -431,3 +422,12 @@ def test_one_addresss_history_holds_only_its_own_changes_t408(
         )
     assert [c.subject for c in tags.changes(conn, ("address_tag", SCRIPT))] == [SCRIPT]
     assert [c.subject for c in tags.changes(conn, ("address_tag", other))] == [other]
+
+
+def test_every_set_flag_is_read_at_once_either_way(conn: sqlite3.Connection) -> None:
+    other = "cd" * 32
+    assert tags.flags(conn) == {}
+    tags.set_mixing(conn, TXID, True, at=AT)
+    tags.set_mixing(conn, other, True, at=AT)
+    tags.set_mixing(conn, other, False, at=LATER)  # "not mixing" is a flag too: it overrides detection
+    assert tags.flags(conn) == {TXID: True, other: False}

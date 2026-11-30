@@ -4,6 +4,7 @@ is or looks like a mix, or is unconfirmed. Synthetic data only."""
 
 from __future__ import annotations
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -16,6 +17,7 @@ from coinacct.doxx.cospend import (
     Rejected,
     Suggestion,
     looks_like_coinjoin,
+    looks_like_mix,
     suggest_cospend,
 )
 
@@ -173,6 +175,23 @@ def test_suggestions_follow_the_rules_for_any_transaction_t504(
     assert found.withheld == expected
     if expected is None and owners:
         assert {s.script_hex for s in found.suggestions} == unrecorded
+
+
+@pytest.mark.parametrize(
+    ("outputs", "owned", "looks"),
+    [
+        pytest.param([5, 5, 5], [True, False], True, id="the-users-coin-and-anothers"),
+        pytest.param([5, 5, 5], [False, False], True, id="others-coins-only"),
+        pytest.param([5, 5, 5], [True, True], False, id="only-the-users-coins"),
+        pytest.param([5, 5, 5], [False], False, id="one-input"),
+        pytest.param([5, 5, 6], [True, False], False, id="two-of-one-value"),
+        pytest.param([0, 0, 0], [True, False], False, id="zero-values"),
+    ],
+)
+def test_a_mix_spends_others_coins_and_pays_equal_outputs_t504(
+    outputs: list[int], owned: list[bool], looks: bool
+) -> None:
+    assert looks_like_mix(outputs, owned) is looks
 
 
 # --- Remembered rejections (ADR 0047) ---------------------------------------------------------------
