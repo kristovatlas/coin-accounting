@@ -430,7 +430,7 @@ export type Plan = {
   withdrawals_without_txid: number[];
   not_yet: { field: string; issue: number }[];
   overrides: DoxxOverride[]; // the user's, holding (ADR 0010: manual overrides persist)
-  suppressed: (Point & DoxxLink)[]; // links the user's removals kept off, there and downstream (T-511)
+  suppressed: (Point & { link: DoxxLink })[]; // the coin, and a link the user's removals kept off it (T-511)
 };
 export type DoxxOverride = Point & { id: number; entity: number; present: boolean; made_at: string };
 

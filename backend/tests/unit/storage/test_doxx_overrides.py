@@ -79,6 +79,19 @@ def test_the_other_answer_withdraws_the_holding_one_in_the_same_write(
     ]
 
 
+def test_a_replacement_after_the_clock_moved_back_is_made_when_the_old_one_is_withdrawn_t408(
+    conn: sqlite3.Connection, exchange: int
+) -> None:
+    first = overrides.set_override(conn, TXID, 0, exchange, present=True, at=AT)
+    second = overrides.set_override(conn, TXID, 0, exchange, present=False, at=EARLIER)
+    assert _rows(conn) == [
+        (first, TXID, 0, exchange, 1, AT, AT),
+        (second, TXID, 0, exchange, 0, AT, None),
+    ]
+    log = tags.changes(conn, ("override", f"{TXID}:0"))
+    assert [c.at for c in log] == [AT, AT, AT]  # never made before the answer it replaces is withdrawn
+
+
 def test_the_same_answer_again_is_refused_and_changes_nothing(
     conn: sqlite3.Connection, exchange: int
 ) -> None:
@@ -107,7 +120,7 @@ def test_a_malformed_outpoint_is_refused(
 
 
 def test_a_malformed_time_is_refused_and_nothing_is_kept(conn: sqlite3.Connection, exchange: int) -> None:
-    with pytest.raises(AccountsError, match="malformed time"):
+    with pytest.raises(AccountsError, match="wasn't stored"):
         overrides.set_override(conn, TXID, 0, exchange, present=True, at="2026-11-29 12:00")
     assert _rows(conn) == []
     assert tags.changes(conn) == []

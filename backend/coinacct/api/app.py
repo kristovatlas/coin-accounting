@@ -1389,7 +1389,7 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
             }
             for o in plan.overrides
         ],
-        "suppressed": [{**_point(s.outpoint), **_link_json(s.link)} for s in plan.suppressed],
+        "suppressed": [{**_point(s.outpoint), "link": _link_json(s.link)} for s in plan.suppressed],
         "uncached": list(plan.uncached),
         "partial": list(plan.partial),
         "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
