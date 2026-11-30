@@ -279,8 +279,21 @@ def test_the_tracking_start_is_judged_by_a_received_coins_block_time() -> None:
         {"inputs": None},
         {"inputs": ("x",)},
         {"outputs": ["x"]},
+        {"inputs": (Spent("c0:0", BTC, 5),)},  # type: ignore[arg-type]
+        {"inputs": (Spent("c0:0", BTC, ["w"]),)},  # type: ignore[arg-type]
+        {"outputs": (Output(0, BTC // 2, PAY, account=[], event="s"),)},  # type: ignore[arg-type]
     ],
-    ids=["also-none", "also-item", "leaving", "inputs-none", "inputs-item", "outputs-list"],
+    ids=[
+        "also-none",
+        "also-item",
+        "leaving",
+        "inputs-none",
+        "inputs-item",
+        "outputs-list",
+        "input-account-int",
+        "input-account-list",
+        "output-account-list",
+    ],
 )
 def test_a_malformed_wallet_tx_is_refused_before_the_chain_checks(malformed: dict[str, Any]) -> None:
     """The chain checks read a wallet transaction's leaving events, inputs and outputs before its own

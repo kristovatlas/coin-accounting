@@ -2088,17 +2088,19 @@ def _raw(event: Disposal | Transfer | WalletTx | Received) -> datetime:
 
 
 def _touched(event: Disposal | Transfer | WalletTx | Received) -> set[str]:
-    """The accounts an event moves sats of or into (ADR 0046 §1's "accounts it touches")."""
-    accounts = {event.account}
+    """The accounts an event moves sats of or into (ADR 0046 §1's "accounts it touches"). Read before
+    an event's own checks, so a name that isn't one is refused here, never a crash."""
+    names: list[object] = [event.account]
     if isinstance(event, Transfer):
-        accounts.add(event.to)
+        names.append(event.to)
     if isinstance(event, WalletTx):
-        accounts |= {i.account for i in event.inputs if i.account is not None}
-        accounts |= {o.account for o in event.outputs if o.account is not None}
-        for leaving in (event.leaving, *event.also):
-            if isinstance(leaving, Transfer):
-                accounts.add(leaving.to)
-    return accounts
+        names += [i.account for i in event.inputs if i.account is not None]
+        names += [o.account for o in event.outputs if o.account is not None]
+        names += [leaving.to for leaving in (event.leaving, *event.also) if isinstance(leaving, Transfer)]
+    for name in names:
+        if not isinstance(name, str) or not name:
+            raise EngineError(f"event {event.id!r}: every account it touches is named")
+    return {n for n in names if isinstance(n, str)}
 
 
 def _check_shape(event: WalletTx) -> None:
