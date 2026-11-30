@@ -56,7 +56,16 @@ from typing import Final, Literal, Protocol
 
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, named, refused, run_upto, standing_methods
+from coinacct.services.ledger import (
+    Ledger,
+    Run,
+    Unchecked,
+    UncheckedCoin,
+    named,
+    refused,
+    run_upto,
+    standing_methods,
+)
 from coinacct.storage.accounts import AccountKind
 from coinacct.storage.accounts import Method as StandingOrder
 from coinacct.storage.events import Choice
@@ -181,8 +190,8 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 4  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
-# 4: chain places, recorded times and the chain-order blocks (ADR 0046)
+_HASH_FORMAT: Final = 5  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+# 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,7 +300,8 @@ def input_hash(run: Run) -> str:
       ordering moment (ADR 0046)
     - what the ledger's own chain checks block (`Run.unchecked`: a bad or ambiguous link, an
       unconfirmed or untraceable transaction, a chain-order or date block with the other event it
-      names), so a blocked run and an unblocked one never share a hash
+      names, and a received transaction it can't pass, `UncheckedCoin`), so a blocked run and an
+      unblocked one never share a hash
 
     Not covered yet: price rows (no report reads a price yet); the change-log records of links and
     tracking starts; the time-zone database's version (#316); and a disposal's form facts, which come from
@@ -317,7 +327,14 @@ def _payload(run: Run) -> str:
         "choices": [[i, _canonical(picks), _canonical(at)] for i, (picks, at) in sorted(run.chosen.items())],
         "txids": _canonical(sorted(run.txids.items())),
         "reorged": _canonical(sorted(run.reorged)),
-        "unchecked": _canonical(sorted([u.event, u.reason, u.other] for u in run.unchecked)),
+        "unchecked": _canonical(
+            sorted([u.event, u.reason, u.other] for u in run.unchecked if isinstance(u, Unchecked))
+        ),
+        "unchecked_coins": _canonical(
+            sorted(
+                [u.account, u.txid, u.reason, u.other] for u in run.unchecked if isinstance(u, UncheckedCoin)
+            )
+        ),
         "wallets": None
         if run.wallets is None
         else [[account, _canonical(w)] for account, w in sorted(run.wallets.items())],

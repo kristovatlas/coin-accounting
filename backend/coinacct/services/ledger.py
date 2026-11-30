@@ -118,6 +118,7 @@ from coinacct.tax.engine import (
     OpeningBasisAdded,
     OpeningMismatch,
     Pick,
+    Received,
     Result,
     Spent,
     Transfer,
@@ -152,6 +153,7 @@ __all__ = [
 DEFAULT_CONFIRMATIONS: Final = settings.DEFAULT_CONFIRMATIONS  # T-207's default, until the user sets one
 ALLOWANCE: Final = timedelta(hours=2)  # a lot may enter this long after its output's block time (ADR 0041 §1)
 _TX: Final = "tx"  # a wallet transaction's engine id is its leaving event's, after this prefix
+RECEIVED: Final = "rx"  # a received coin's engine id is its outpoint, after this prefix (`Received`)
 
 type Chosen = Mapping[int, tuple[tuple[Choice, ...], datetime]]
 
@@ -255,6 +257,41 @@ class Unchecked:
     other: int | None = None  # the other stored event a chain-order block names
 
 
+CoinCheck = Literal["no_transaction", "identical_outputs", "chain_order", "chain_date"]
+
+
+@dataclass(frozen=True, slots=True)
+class UncheckedCoin:
+    """Blocking: a transaction from outside the user's wallets that pays traced wallet `account` coins
+    the run can't pass to the engine (ADR 0041 §4, ADR 0046 §1), so the account isn't traced in this
+    run. `no_transaction`: the chain cache has no usable copy of it in the block the chain sync saw it
+    in, or its position there isn't known yet (the next sync caches it, `services.named_txs`), or the
+    copy doesn't pay the account the output the sync recorded. `identical_outputs`: two of its outputs
+    share value and script, so the canonical order can't tell which draws which lots (§2.3).
+    `chain_order` and `chain_date`: as `Unchecked`'s, for its ordering moment, naming the stored event
+    `other`."""
+
+    account: int
+    txid: str
+    reason: CoinCheck
+    other: int | None = None
+
+
+Blocked = Unchecked | UncheckedCoin
+
+
+@dataclass(frozen=True, slots=True)
+class Receipt:
+    """An output paying one of a self-custody account's scripts, as the chain sync recorded it
+    (`chain_cache.activity_for`): `sats` on output `vout` of `txid`, in block `blockhash`."""
+
+    account: int
+    txid: str
+    vout: int
+    sats: int
+    blockhash: str
+
+
 @dataclass(frozen=True, slots=True)
 class Traced:
     """The coin-traced wallets' part of the engine's input (`traced_wallets`)."""
@@ -263,10 +300,11 @@ class Traced:
     coins: dict[int, tuple[Coin, ...]]  # each arrival's checked links, in the canonical order
     spends: dict[int, Tx]  # each traced wallet's leaving event: the transaction it names
     owners: Mapping[str, int]  # each of the user's scripts: the self-custody account that owns it
-    unchecked: tuple[Unchecked, ...]
+    unchecked: tuple[Blocked, ...]
     # each traced spend's place in the chain, and its ordering moment (ADR 0046 §1, `_ordered`)
     places: Mapping[int, ChainPlace] = field(default_factory=dict)
     moments: Mapping[int, datetime] = field(default_factory=dict)
+    received: tuple[Received, ...] = ()  # the coins received from outside (ADR 0041 §4, `_receipts`)
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
@@ -293,6 +331,7 @@ class Chain:
     # each named txid's one cached copy's block height and position, where known (ADR 0046 §5)
     places: Mapping[str, tuple[int, int]] = field(default_factory=dict)
     zone: tzinfo = UTC  # the user's time zone, for a chain event's tax date (ADR 0046 §1)
+    receipts: Sequence[Receipt] = ()  # every output the chain sync saw paying a self-custody script
 
 
 def traced_wallets(
@@ -304,9 +343,12 @@ def traced_wallets(
     """The wallets, links and spends the engine traces, checked against the chain cache (ADR 0041 §1,
     §3, §5, §6). A spend that can't be traced leaves its account out, blocking (`_spends`). Refused: a
     coin two cached spends name (T-207)."""
-    unchecked: list[Unchecked] = []
+    unchecked: list[Blocked] = []
     spends, left_out = _spends(stored, chain, unchecked)
-    spends, places, moments = _ordered(_index(stored, links), spends, chain, unchecked, left_out)
+    blocks = _Blocks(unchecked, left_out)
+    receipts = _receipts(chain, spends, links, frozenset(starts), blocks)
+    order = _ordered(_index(stored, links), spends, receipts, chain, blocks)
+    spends, places, moments = order.spends, order.places, order.moments
     by_id = {s.id: s.event for s in stored}
     spent_txs = {tx.txid for tx in spends.values()}
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
@@ -338,12 +380,131 @@ def traced_wallets(
         str(a): Wallet(None if a not in starts else starts[a].start)
         for a in sorted(chain.self_custody - left_out)
     }
-    blocked = tuple(sorted(unchecked, key=lambda u: (u.event, u.reason)))
-    return Traced(wallets, coins, spends, chain.owners, blocked, places, moments)
+    blocked = tuple(sorted(unchecked, key=_blocked_key))
+    received = tuple(
+        Received(
+            f"{RECEIVED}{r.tx.txid}:{vout}",
+            str(r.account),
+            place.block_time.astimezone(chain.zone).date(),
+            moment,
+            f"{r.tx.txid}:{vout}",
+            sats,
+            place,
+            rank,
+        )
+        for key, r in sorted(receipts.items())
+        if key in order.received
+        for place, moment in (order.received[key],)
+        for vout, sats, rank in r.coins
+    )
+    return Traced(wallets, coins, spends, chain.owners, blocked, places, moments, received)
+
+
+def _blocked_key(u: Blocked) -> tuple[int, int, str, str]:
+    if isinstance(u, Unchecked):
+        return 0, u.event, "", u.reason
+    return 1, u.account, u.txid, u.reason
+
+
+@dataclass(frozen=True)
+class _Blocks:
+    """What the checks so far block, and the accounts they leave out of tracing in this run."""
+
+    unchecked: list[Blocked]
+    left_out: set[int]
+
+    def add(self, found: Blocked, account: int) -> None:
+        self.unchecked.append(found)
+        self.left_out.add(account)
+
+
+@dataclass(frozen=True)
+class _Receipt:
+    """The coins one transaction from outside pays one traced wallet (`_receipts`): `(vout, sats, rank)`,
+    `rank` its output's place in the transaction's canonical order (ADR 0041 §2.3)."""
+
+    account: int
+    tx: Tx
+    coins: tuple[tuple[int, int, int], ...]
+
+
+def _receipts(
+    chain: Chain,
+    spends: Mapping[int, Tx],
+    links: Mapping[int, Sequence[Linked]],
+    started: frozenset[int],
+    blocks: _Blocks,
+) -> dict[str, _Receipt]:
+    """The coins received from outside the user's wallets into each traced wallet with a tracking
+    start, by `txid/account` (ADR 0041 §4). Left out: a wallet already left out, or without a start
+    (it blocks already); a traced spend's transaction (its outputs hold its lots, §2.6); one with fewer
+    confirmations than the threshold, until it has them; one that spends any of the user's coins (from
+    the user's own wallets, not outside: a coin it made blocks when spent, `uncovered`); a linked
+    output (the move that runs its arrival first, ADR 0046 §3, isn't built yet: spending it blocks
+    unless its links cover it); and a zero-value output. One the cache can't vouch for blocks, and its
+    wallet is left out (`UncheckedCoin`)."""
+    spent_txs = {tx.txid for tx in spends.values()}
+    linked = {h.link.outpoint for held in links.values() for h in held}
+    groups: dict[tuple[str, int], list[Receipt]] = {}
+    for r in chain.receipts:
+        groups.setdefault((r.txid, r.account), []).append(r)
+    out: dict[str, _Receipt] = {}
+    for (txid, account), rs in sorted(groups.items()):
+        if account in blocks.left_out or account not in started or txid in spent_txs:
+            continue
+        copies = chain.txs.get(txid, ())
+        tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
+        if (
+            tx is None
+            or tx.blockhash != rs[0].blockhash
+            or txid not in chain.places
+            or any(not _recorded_output(tx, r, account, chain.owners) for r in rs)
+        ):
+            blocks.add(UncheckedCoin(account, txid, "no_transaction"), account)
+            continue
+        if tx.confirmations < chain.confirmations or any(
+            i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs
+        ):
+            continue
+        ranks = _ranks(tx)
+        coins = sorted(
+            (r.vout, r.sats, ranks[r.vout]) for r in rs if f"{txid}:{r.vout}" not in linked and r.sats > 0
+        )
+        if any(ranks[vout] is None for vout, _, _ in coins):
+            blocks.add(UncheckedCoin(account, txid, "identical_outputs"), account)
+            continue
+        if coins:
+            out[f"{txid}/{account}"] = _Receipt(
+                account, tx, tuple((v, n, ranks[v] or 0) for v, n, _ in coins)
+            )
+    return out
+
+
+def _recorded_output(tx: Tx, r: Receipt, account: int, owners: Mapping[str, int]) -> bool:
+    """Whether the cached copy pays the account the output the sync recorded."""
+    if not 0 <= r.vout < len(tx.outputs):
+        return False
+    o = tx.outputs[r.vout]
+    return o.sats == r.sats and owners.get(o.script_hex) == account
+
+
+def _ranks(tx: Tx) -> dict[int, int | None]:
+    """Each output's place in the canonical order (largest first, then by script, ADR 0041 §2.3), or
+    None for one that shares value and script with another: output position never decides."""
+    order = sorted(
+        range(len(tx.outputs)), key=lambda n: (-tx.outputs[n].sats, bytes.fromhex(tx.outputs[n].script_hex))
+    )
+    same: dict[tuple[int, str], int] = {}
+    for o in tx.outputs:
+        same[(o.sats, o.script_hex)] = same.get((o.sats, o.script_hex), 0) + 1
+    return {
+        n: None if same[(tx.outputs[n].sats, tx.outputs[n].script_hex)] > 1 else rank
+        for rank, n in enumerate(order)
+    }
 
 
 def _spends(
-    stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]
+    stored: Sequence[Stored], chain: Chain, unchecked: list[Blocked]
 ) -> tuple[dict[int, Tx], set[int]]:
     """Each spend from a self-custody account that can be traced, if every spend from that account can,
     and the accounts left out. A spend can't be traced if its transaction isn't cached whole
@@ -422,55 +583,90 @@ def _index(stored: Sequence[Stored], links: Mapping[int, Sequence[Linked]]) -> _
     return _Index(by_id, by_account, arrivals)
 
 
+@dataclass(frozen=True)
+class _Order:
+    """The traced spends, each with its place and ordering moment, and each received transaction's
+    place and moment, by its `_receipts` key."""
+
+    spends: dict[int, Tx]
+    places: dict[int, ChainPlace]
+    moments: dict[int, datetime]
+    received: dict[str, tuple[ChainPlace, datetime]]
+
+
 def _ordered(
-    index: _Index, spends: Mapping[int, Tx], chain: Chain, unchecked: list[Unchecked], left_out: set[int]
-) -> tuple[dict[int, Tx], dict[int, ChainPlace], dict[int, datetime]]:
-    """The traced spends in chain order, each with its place and its ordering moment (ADR 0046 §1,
-    1b-block): the later of its block time and the previous one's moment. The first spend in chain order
-    that can't run at its moment blocks (`_unordered`), naming the other event, and its account is left
-    out; the rest are ordered again without it, as its spends now run at their recorded times, so a
-    spend it pushed is judged afresh. Each pass leaves out an account, so it ends."""
+    index: _Index, spends: Mapping[int, Tx], receipts: Mapping[str, _Receipt], chain: Chain, blocks: _Blocks
+) -> _Order:
+    """The traced spends and received transactions in chain order, each with its place and its ordering
+    moment (ADR 0046 §1, 1b-block): the later of its block time and the previous one's moment. The
+    first in chain order that can't run at its moment blocks (`_unordered`), naming the other event,
+    and its account is left out; the rest are ordered again without it, as its spends now run at their
+    recorded times, so one it pushed is judged afresh. Each pass leaves out an account, so it ends."""
     while True:
-        live = {i: tx for i, tx in spends.items() if index.by_id[i].account not in left_out}
-        places = {i: _place(tx, chain) for i, tx in live.items()}
-        moments: dict[int, datetime] = {}
-        found: Unchecked | None = None
-        last: tuple[datetime, int] | None = None
-        for i in sorted(live, key=lambda i: (places[i].height, places[i].position, i)):
-            start = places[i].block_time
+        live = {i: tx for i, tx in spends.items() if index.by_id[i].account not in blocks.left_out}
+        taken = {k: r for k, r in receipts.items() if r.account not in blocks.left_out}
+        places: dict[int | str, ChainPlace] = {i: _place(tx, chain) for i, tx in live.items()}
+        places |= {k: _place(r.tx, chain) for k, r in taken.items()}
+        moments: dict[int | str, datetime] = {}
+        found: tuple[Blocked, int] | None = None
+        last: tuple[datetime, int | str] | None = None
+        for k in sorted(places, key=lambda k: (places[k].height, places[k].position, str(k))):
+            start = places[k].block_time
             at = start if last is None or last[0] <= start else last[0]
-            found = _unordered(i, (start, at), None if last is None else last[1], live, index, chain)
-            if found is not None:  # the first only: the spends after it took their moments from it
+            previous = None if last is None or isinstance(last[1], str) else last[1]
+            found = _unordered(k, (start, at), previous, (live, taken), index, chain)
+            if found is not None:  # the first only: the ones after it took their moments from it
                 break
-            moments[i] = at
-            last = (at, i)
+            moments[k] = at
+            last = (at, k)
         if found is None:
-            return live, places, moments
-        unchecked.append(found)
-        left_out.add(index.by_id[found.event].account)
+            return _Order(
+                live,
+                {i: p for i, p in places.items() if isinstance(i, int)},
+                {i: m for i, m in moments.items() if isinstance(i, int)},
+                {k: (places[k], moments[k]) for k in taken},
+            )
+        blocks.add(*found)
 
 
-def _unordered(  # noqa: PLR0913, PLR0917 - one spend's checks, apart from `_ordered`'s loop
-    i: int,
+def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from `_ordered`'s loop
+    k: int | str,
     window: tuple[datetime, datetime],
     previous: int | None,
-    live: Mapping[int, Tx],
+    chained: tuple[Mapping[int, Tx], Mapping[str, _Receipt]],
     index: _Index,
     chain: Chain,
-) -> Unchecked | None:
-    """Why spend `i` can't run at its ordering moment, the window's end, naming the other event, or None:
-    the moment falls on another date in the user's time zone than its block time (`chain_date`, naming
-    the previous chain event); it reaches (equals or passes) an off-chain stored event of an account its
-    transaction touches (`_crossed`); or an event linked to a coin it spends is recorded at or after it,
-    so the coin would be spent before it arrived (`_arrives_late`; ADR 0046 §3's move isn't built yet).
-    The last two are `chain_order`."""
+) -> tuple[Blocked, int] | None:
+    """Why chain event `k` (a spend's event id, or a received transaction's key) can't run at its
+    ordering moment, the window's end, naming the other event, with the account it leaves out; or
+    None: the moment falls on another date in the user's time zone than its block time (`chain_date`,
+    naming the previous chain event, if it is a spend); it reaches (equals or passes) an off-chain
+    stored event of an account its transaction touches (`_crossed`); or, for a spend, an event linked to
+    a coin it spends is recorded at or after it, so the coin would be spent before it arrived
+    (`_arrives_late`; ADR 0046 §3's move isn't built yet). The last two are `chain_order`."""
+    live, taken = chained
     start, at = window
-    if at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date():
-        return Unchecked(i, "chain_date", previous)
-    crossed = _crossed(window, _touched(index.by_id[i], live[i], chain.owners), index.by_account, live)
+    date_moved = at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date()
+    if isinstance(k, str):
+        r = taken[k]
+        touched = {r.account} | {
+            chain.owners[o.script_hex] for o in r.tx.outputs if o.script_hex in chain.owners
+        }
+        if date_moved:
+            return UncheckedCoin(r.account, r.tx.txid, "chain_date", previous), r.account
+        crossed = _crossed(window, touched, index.by_account, live)
+        return (
+            None
+            if crossed is None
+            else (UncheckedCoin(r.account, r.tx.txid, "chain_order", crossed), r.account)
+        )
+    account = index.by_id[k].account
+    if date_moved:
+        return Unchecked(k, "chain_date", previous), account
+    crossed = _crossed(window, _touched(index.by_id[k], live[k], chain.owners), index.by_account, live)
     if crossed is None:
-        crossed = _arrives_late(live[i], at, index.arrivals, live)
-    return None if crossed is None else Unchecked(i, "chain_order", crossed)
+        crossed = _arrives_late(live[k], at, index.arrivals, live)
+    return None if crossed is None else (Unchecked(k, "chain_order", crossed), account)
 
 
 def _place(tx: Tx, chain: Chain) -> ChainPlace:
@@ -531,7 +727,7 @@ def _touched(e: events.Event, tx: Tx, owners: Mapping[str, int]) -> set[int]:
     return accounts
 
 
-def _into_other_method(stored: Sequence[Stored], chain: Chain, unchecked: list[Unchecked]) -> None:
+def _into_other_method(stored: Sequence[Stored], chain: Chain, unchecked: list[Blocked]) -> None:
     """Each self-transfer from a traced wallet into a wallet whose method isn't oldest-first blocks
     (`other_method`, ADR 0041 §3): its lots go to a wallet coin tracing doesn't follow."""
     for s in sorted(stored, key=lambda s: s.id):
@@ -685,15 +881,24 @@ def engine_events(
     places: Mapping[int, ChainPlace] = {} if traced is None else traced.places
     moments: Mapping[int, datetime] = {} if traced is None else traced.moments
 
-    def order(s: Stored) -> tuple[datetime, tuple[int, ...], int]:
-        """A traced spend runs at its ordering moment, in chain order (ADR 0046 §1); an event at the same
-        moment of an account it touches has blocked it already (`_ordered`)."""
+    def order(s: Stored | Received) -> tuple[datetime, tuple[int, ...], int]:
+        """A traced spend, and a received coin, run at its ordering moment, in chain order (ADR 0046 §1),
+        the coins one transaction pays in their canonical rank; an event at the same moment of an account
+        it touches has blocked it already (`_ordered`)."""
+        if isinstance(s, Received):
+            p = s.place  # `traced_wallets` places every one
+            return s.at, (0,) if p is None else (0, p.height, p.position, s.rank), 0
         place = places.get(s.id)
         if place is None:
             return s.event.at, (1,), s.id
         return moments[s.id], (0, place.height, place.position), s.id
 
-    for s in sorted(stored, key=order):
+    received: tuple[Received, ...] = () if traced is None else traced.received
+    chained: list[Stored | Received] = [*stored, *received]
+    for s in sorted(chained, key=order):
+        if isinstance(s, Received):
+            out.append(s)
+            continue
         e = s.event
         place = places.get(s.id)
         # a traced spend's tax date is its block time's, and its moment the ordering moment (ADR 0046 §1)
@@ -770,7 +975,9 @@ def standing_methods(tax_accounts: Sequence[accounts.TaxAccount]) -> dict[str, M
     return {str(a.id): "fifo" for a in tax_accounts if a.standing_method == "fifo"}
 
 
-type Blocking = MissingLots | UnknownBasis | Untraced | OpeningMismatch | OpeningBasisAdded | Unchecked
+type Blocking = (
+    MissingLots | UnknownBasis | Untraced | OpeningMismatch | OpeningBasisAdded | Unchecked | UncheckedCoin
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -780,7 +987,7 @@ class Run:
     automatic: tuple[int, ...]  # events whose stored choice wasn't used: automatic mode (ADR 0021 §1)
     stale: tuple[int, ...]  # events whose stored choice went stale and took the standing method: warn
     traced: tuple[int, ...] = ()  # wallet spends whose stored choice wasn't used: the coins identify lots
-    unchecked: tuple[Unchecked, ...] = ()  # what the ledger's own chain checks block (`traced_wallets`)
+    unchecked: tuple[Blocked, ...] = ()  # what the ledger's own chain checks block (`traced_wallets`)
     tax_accounts: tuple[accounts.TaxAccount, ...] = ()  # from the same snapshot: kinds and methods
     reorged: tuple[int, ...] = ()  # events whose txid a reorg removed, still in the review queue
     wallets: Mapping[str, Wallet] | None = None  # the coin-traced wallets the run passed the engine
@@ -920,6 +1127,14 @@ def _read_wallets(
         }
         named = {s.event.txid for s in stored if s.event.account in self_custody and s.event.txid is not None}
         named |= {h.link.txid for held in links.values() for h in held}
+        receipts = [
+            Receipt(owner, a.txid, a.n, a.sats, a.blockhash)
+            for script, owner in sorted(owners.items())
+            if owner in self_custody
+            for a in chain_cache.activity_for(reader, script)
+            if a.kind == "receive"
+        ]
+        named |= {r.txid for r in receipts}
         txs = {txid: tuple(chain_cache.cached_txs(reader, txid)) for txid in sorted(named)}
         places = {
             txid: found
@@ -936,5 +1151,8 @@ def _read_wallets(
     except DbError as e:  # the chain cache's fixed messages name the remedy (T-207, T-408)
         raise ImportRefused(str(e)) from None
     return traced_wallets(
-        stored, links, starts, Chain(self_custody, txs, owners, other_method, confirmations, places, zone)
+        stored,
+        links,
+        starts,
+        Chain(self_custody, txs, owners, other_method, confirmations, places, zone, receipts),
     )
