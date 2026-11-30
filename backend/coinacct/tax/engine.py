@@ -234,6 +234,9 @@ class Disposal:
     proceeds: Decimal  # USD, net of disposal costs; 0.00 for a gift given
     picks: tuple[Pick, ...] | None = None  # None: the account's standing method
     identified_at: datetime | None = None  # when the user chose `picks`, timezone-aware UTC
+    # the recorded time a late choice is judged against, where it isn't `at` (ADR 0046 §2): a wallet
+    # transaction's leaving event's block time; never after `at`
+    raw_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -251,6 +254,18 @@ class Transfer:
     missing_basis: Decimal | None = None  # withdrawal only: the basis of sats the account holds no lots for
     missing_acquired: date | None = None  # withdrawal only: and their acquisition date
     coins: tuple[Coin, ...] = ()  # a withdrawal into a coin-traced wallet: the outputs its lots arrived in
+    raw_at: datetime | None = None  # as `Disposal.raw_at` (ADR 0046 §2)
+
+
+@dataclass(frozen=True)
+class ChainPlace:
+    """Where a chain event sits in the chain (ADR 0046 §1): its block's height, its transaction's
+    position in the block, and the block's time as the block records it (the raw time, timezone-aware
+    UTC), which the event's moment is never before."""
+
+    height: int
+    position: int
+    block_time: datetime
 
 
 @dataclass(frozen=True)
@@ -283,6 +298,7 @@ class WalletTx:
     # further leaving events (two payments, a payment and a deposit): unsupported, so the transaction
     # blocks (ADR 0041 §3), each figured by FIFO provisionally
     also: tuple[Disposal | Transfer, ...] = ()
+    place: ChainPlace | None = None  # where it is in the chain (ADR 0046 §1): every chain event's, or none
 
     @property
     def sats(self) -> int:
@@ -299,9 +315,11 @@ class Received:
     id: str
     account: str
     on: date
-    at: datetime  # its block time, timezone-aware UTC
+    at: datetime  # its ordering moment, timezone-aware UTC: its block time, or the last chain event's
     outpoint: str
     value: int
+    place: ChainPlace | None = None  # as `WalletTx.place`
+    rank: int = 0  # its output's place in its transaction's canonical order (ADR 0041 §2.3)
 
     @property
     def sats(self) -> int:
@@ -553,6 +571,7 @@ type UntracedReason = (
         "unrecorded_receipt",
         "no_tracking_start",
         "opening_allocation",
+        "chain_order",
     ]
 )
 
@@ -721,7 +740,10 @@ class _Engine:
         last: date | None = None
         last_moment: datetime | None = None
         in_2025 = False  # an event other than an opening allocation dated 2025-01-01 or later came
-        first: tuple[str, datetime] | None = None  # the first sale, disposition or transfer from 2025
+        first: tuple[str, datetime] | None = None  # the earliest sale, disposition or transfer from 2025
+        chain: tuple[int, int, int] | None = None  # the last chain event's place (ADR 0046 §1)
+        placed: bool | None = None  # whether chain events carry their place: all of them, or none
+        recorded: dict[str, tuple[datetime, str]] = {}  # each account's last off-chain moment, and event
         for event in events:
             _check_common(event)
             if event.id in self._seen:
@@ -735,10 +757,22 @@ class _Engine:
             in_2025 = in_2025 or (not isinstance(event, OpeningAllocation) and event.on >= OPENING_DAY)
             if not isinstance(event, Acquisition | OpeningAllocation):
                 last_moment = _checked_moment(event, last_moment)
-                # any spend counts, a consolidation too: the conservative reading of "transfer"
-                if first is None and not isinstance(event, Received) and event.on >= OPENING_DAY:
+                if isinstance(event, WalletTx | Received):
+                    chain, placed = _checked_place(event, chain, placed)
+                    self._crossed(event, recorded)
+                else:
+                    for account in _touched(event):
+                        recorded[account] = (event.at, event.id)
+                # any spend counts, a consolidation too: the conservative reading of "transfer". The
+                # earliest by its raw time (ADR 0046 §2), not the first in run order
+                raw = _raw(event)
+                if (
+                    not isinstance(event, Received)
+                    and event.on >= OPENING_DAY
+                    and (first is None or raw < first[1])
+                ):
                     leaving = event.leaving if isinstance(event, WalletTx) else None
-                    first = (leaving.id if isinstance(leaving, Disposal | Transfer) else event.id, event.at)
+                    first = (leaving.id if isinstance(leaving, Disposal | Transfer) else event.id, raw)
             self._apply(event)
             self._follow(event)
         holdings = tuple(_left(o) for o in self._lots.values() if o.sats > 0)
@@ -779,6 +813,21 @@ class _Engine:
             self._opening_differs(),
             events,
         )
+
+    def _crossed(self, event: WalletTx | Received, recorded: Mapping[str, tuple[datetime, str]]) -> None:
+        """Block a chain event an off-chain event of an account it touches ran before with a moment after
+        its block time (ADR 0046 §1): the caller's check missed that its ordering moment moved it past
+        that event. A defence in depth: `services/` blocks it first."""
+        if event.place is None:
+            return
+        start = event.place.block_time
+        for account in sorted(_touched(event)):
+            seen = recorded.get(account)
+            if seen is not None and seen[0] > start:
+                self._blocking.append(
+                    Untraced(event.id, "chain_order", f"it runs after {seen[1]!r}, recorded after its block")
+                )
+                return
 
     def _follow(self, event: Event) -> None:
         """Apply `event` to the replay too, after the real run accepted it. An event the replay can't
@@ -1003,7 +1052,7 @@ class _Engine:
             return picks, missing, None
         if self._replay:  # the replay disregards a late choice, and an on-time one it can't follow
             given = self._given.pop(e.id, None)  # the real run's whole identification, fee lots included
-            if e.identified_at is not None and e.identified_at <= e.at:
+            if e.identified_at is not None and e.identified_at <= _recorded(e):
                 try:
                     if given is None:
                         return self._checked_picks(e, e.picks), 0, None
@@ -1018,7 +1067,7 @@ class _Engine:
             raise EngineError(f"event {e.id!r}: a chosen set of lots needs the time it was chosen")
         _check_moment(e.identified_at, f"event {e.id!r}: its identification time")
         picks = self._checked_picks(e, e.picks)
-        if e.identified_at > e.at:
+        if e.identified_at > _recorded(e):  # against the recorded time (ADR 0046 §2)
             judge = self._shadow if self._shadow is not None else self  # these lots once it has stopped
             # the same sats as the real run (_follow checks it), so never short: valid picks cover them
             standing, _ = judge._standing(e.account, e.sats)
@@ -2018,9 +2067,74 @@ def _checked_opening(e: OpeningAllocation) -> list[Decimal]:
     return bases
 
 
+def _recorded(e: Disposal | Transfer) -> datetime:
+    """The recorded time a choice of `e`'s lots is judged against (ADR 0046 §2)."""
+    return e.at if e.raw_at is None else e.raw_at
+
+
+def _raw(event: Disposal | Transfer | WalletTx | Received) -> datetime:
+    """An event's raw time (ADR 0046 §2): a chain event's block time, else its recorded time."""
+    if isinstance(event, WalletTx | Received):
+        return event.at if event.place is None else event.place.block_time
+    return _recorded(event)
+
+
+def _touched(event: Disposal | Transfer | WalletTx | Received) -> set[str]:
+    """The accounts an event moves sats of or into (ADR 0046 §1's "accounts it touches")."""
+    accounts = {event.account}
+    if isinstance(event, Transfer):
+        accounts.add(event.to)
+    if isinstance(event, WalletTx):
+        accounts |= {i.account for i in event.inputs if i.account is not None}
+        accounts |= {o.account for o in event.outputs if o.account is not None}
+        for leaving in (event.leaving, *event.also):
+            if isinstance(leaving, Transfer):
+                accounts.add(leaving.to)
+    return accounts
+
+
+def _checked_place(
+    event: WalletTx | Received, last: tuple[int, int, int] | None, placed: bool | None
+) -> tuple[tuple[int, int, int] | None, bool]:
+    """A chain event's place, checked (ADR 0046 §1): every chain event carries one, or none does; it
+    comes after the last one's in chain order (height, position, then a received coin's rank; a wallet
+    transaction before the coins its transaction pays); and its moment isn't before its block time."""
+    place = event.place
+    if placed is not None and placed != (place is not None):
+        raise EngineError(
+            f"event {event.id!r}: every chain event carries its place in the chain, or none does"
+        )
+    if place is None:
+        return last, False
+    if not isinstance(place, ChainPlace):
+        raise EngineError(f"event {event.id!r}: its place in the chain is a ChainPlace")
+    for value, what in ((place.height, "height"), (place.position, "position")):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise EngineError(f"event {event.id!r}: its block {what} is a whole number, never negative")
+    _check_moment(place.block_time, f"event {event.id!r}: its block time")
+    rank = -1
+    if isinstance(event, Received):
+        if isinstance(event.rank, bool) or not isinstance(event.rank, int) or event.rank < 0:
+            raise EngineError(f"event {event.id!r}: its output's rank is a whole number, never negative")
+        rank = event.rank
+    key = (place.height, place.position, rank)
+    if last is not None and key <= last:
+        raise EngineError(f"event {event.id!r} is out of chain order")
+    if event.at < place.block_time:
+        raise EngineError(f"event {event.id!r}: its moment is before its block time")
+    return key, True
+
+
 def _checked_moment(event: Disposal | Transfer | WalletTx | Received, last: datetime | None) -> datetime:
-    """An event's moment, checked against its tax date and the last moment; it becomes the last."""
+    """An event's moment, checked against its tax date and the last moment; it becomes the last. A
+    leaving event's recorded time, where given, is a moment no later than its own."""
     _check_moment(event.at, f"event {event.id!r}: its moment")
+    leaving = (event.leaving, *event.also) if isinstance(event, WalletTx) else (event,)
+    for e in leaving:
+        if isinstance(e, Disposal | Transfer) and e.raw_at is not None:
+            _check_moment(e.raw_at, f"event {e.id!r}: its recorded time")
+            if e.raw_at > e.at:
+                raise EngineError(f"event {e.id!r}: its recorded time is after its moment")
     if abs((event.on - event.at.date()).days) > 1:
         raise EngineError(f"event {event.id!r}: its tax date is more than a day from its moment")
     if last is not None and event.at < last:
