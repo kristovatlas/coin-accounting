@@ -78,9 +78,20 @@ run (THREAT_MODEL T-501, T-507, T-508).
     transaction touches (`chain_order`), or fall on another date than its block time (`chain_date`),
     blocks naming that event, and its account is left out (`_ordered`).
 
-  Not yet passed: coins received from outside without a link (`Received`, the pool's draws, §4),
-  and wallet transactions no stored event names (a
-  consolidation, or an unrecorded spend); a spend of such a coin blocks as `uncovered`.
+  - **coins received from outside** (§4, `_receipts`): every output the chain sync saw paying a
+    traced wallet's script (`Receipt`) whose transaction spends none of the user's coins goes to the
+    engine as `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so
+    it draws from the wallet's pool if it arrived before the tracking start (judged by its block time,
+    §2) and blocks otherwise (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that
+    blocks. Left out: a wallet without a start (it blocks already), one below the confirmation
+    threshold (until it has them), a linked output (ADR 0046 §3's move isn't built: spending it blocks
+    unless its links cover it), and a zero-value output. A transaction the cache can't vouch for yet
+    (not cached in the sync's block, not positioned, or not paying what the sync recorded), two
+    identical outputs to the wallet, or a crossing or date change blocks (`UncheckedCoin`), and the
+    wallet is left out.
+
+  Not yet passed: wallet transactions no stored event names (a consolidation, or an unrecorded
+  spend); a spend of a coin one made blocks as `uncovered`.
 
 The engine refuses input it can't use (`EngineError`); the run then stops with a fixed message naming
 the event when the refusal names one (`refused`), which the API shows as a 422.
