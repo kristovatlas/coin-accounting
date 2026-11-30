@@ -24,7 +24,7 @@ import pytest
 from coinacct.domain.version import APP_VERSION
 from coinacct.services import reports as service
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, Unchecked, run_upto
+from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, run_upto
 from coinacct.services.reports import Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
@@ -157,6 +157,11 @@ def test_a_reorged_events_block_is_listed_with_the_engines(db: tuple[sqlite3.Con
     out = Reports(ledger).summary(2025)
     assert out.report == service.Blocked((service.Reorged(bought),))
     assert (out.stale, out.automatic) == ((), ())
+    # a queued txid no event names (a received coin's, or a link's) blocks too (ADR 0041 §5)
+    conn.execute("INSERT INTO review_queue (txid) VALUES (?)", ("ab" * 32,))  # no wallet's: no block
+    conn.execute("INSERT INTO review_queue (txid, wallet) VALUES (?, 1)", ("cd" * 32,))
+    again = Reports(ledger).summary(2025)
+    assert again.report == service.Blocked((service.Reorged(bought), service.ReorgedTx("cd" * 32)))
 
 
 # --- the report envelope (PLAN §8; T-503, T-507) ---------------------------------------------------------
@@ -230,7 +235,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "5406b7582280377d3b0a05969736ece6dc169eba582415dfea0f48a148c99fad"
+PINNED = "42f5c6b0711bf5552b2b96e27c2ec12cb22733b07d47d729088a71e12ffee3ac"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -297,6 +302,7 @@ def test_the_input_hash_is_stable_across_runs_t503() -> None:
         pytest.param({"txids": {1: "ac" * 32}}, id="txid"),
         pytest.param({"txids": {1: "ab" * 32, 2: "cd" * 32}}, id="txid-added"),
         pytest.param({"reorged": (1,)}, id="reorged"),
+        pytest.param({"reorged_txids": ("cd" * 32,)}, id="reorged-txid"),
         # what the ledger's own chain checks block: the same engine input, blocked or not (T-207)
         pytest.param({"unchecked": (Unchecked(2, "unconfirmed"),)}, id="unconfirmed"),
         pytest.param({"unchecked": (Unchecked(2, "bad_link"),)}, id="bad-link"),
@@ -308,6 +314,33 @@ def test_the_input_hash_is_stable_across_runs_t503() -> None:
 )
 def test_the_input_hash_changes_when_any_input_changes_t503(changed: dict[str, object]) -> None:
     assert service.input_hash(_run(**changed)) != service.input_hash(_run())
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        UncheckedCoin(3, "cd" * 32, "no_transaction"),
+        UncheckedCoin(2, "ce" * 32, "no_transaction"),
+        UncheckedCoin(2, "cd" * 32, "identical_outputs"),
+        UncheckedCoin(2, "cd" * 32, "chain_order", 5),
+        UncheckedCoin(2, "cd" * 32, "no_transaction", other_txid="ef" * 32),
+    ],
+    ids=["account", "txid", "reason", "other", "other-txid"],
+)
+def test_the_input_hash_covers_a_received_coins_block_adr0041(other: UncheckedCoin) -> None:
+    def hashed(u: UncheckedCoin) -> str:
+        return service.input_hash(_run(unchecked=(u,)))
+
+    assert hashed(other) != hashed(UncheckedCoin(2, "cd" * 32, "no_transaction"))
+
+
+def test_the_input_hash_sorts_blocks_that_differ_only_in_a_missing_other_event() -> None:
+    """None and a number are never compared, which would raise past the hash's fixed refusal (T-403)."""
+    blocks = (Unchecked(2, "chain_date", 3), Unchecked(2, "chain_date"))
+    coins = (UncheckedCoin(2, "cd" * 32, "chain_date", 3), UncheckedCoin(2, "cd" * 32, "chain_date"))
+    assert service.input_hash(_run(unchecked=blocks + coins)) == service.input_hash(
+        _run(unchecked=tuple(reversed(blocks + coins)))
+    )
 
 
 def test_the_input_hash_covers_the_other_event_a_chain_order_block_names_adr0046() -> None:
@@ -619,7 +652,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 4  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 5  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -655,7 +688,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            4,
+            5,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,

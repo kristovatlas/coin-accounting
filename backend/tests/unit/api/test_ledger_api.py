@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 
-from coinacct.api.app import _blocking, _usd, create_app
+from coinacct.api.app import _blocking, _stopped, _usd, create_app
 from coinacct.api.session import Sessions
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
-from coinacct.services.ledger import Ledger, Unchecked
+from coinacct.services.ledger import Ledger, Unchecked, UncheckedCoin, Untraced
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache, tracing
@@ -135,7 +135,7 @@ def test_automatic_mode_shows_the_lots_it_used_adr0021(world: World) -> None:
     )
     # the spend names no transaction the chain cache holds, so the wallet's figures are FIFO's,
     # provisionally, and block (ADR 0041)
-    assert out["blocking"] == [{"kind": "untraced", "event": spend, "reason": "no_transaction"}]
+    assert out["blocking"] == [{"kind": "untraced", "event": spend, "reason": "no_txid"}]
 
 
 def test_a_late_choice_comes_with_the_standing_methods_figures_adr0008(world: World) -> None:
@@ -170,8 +170,8 @@ def test_moves_gifts_and_what_blocks_a_report(world: World) -> None:
     assert (move["carried_fee"], move["carried_from"]) == (100, [])  # the fee's basis rides on (ADR 0043)
     assert out["blocking"] == [
         {"kind": "missing_lots", "event": short, "sats": 400, "proceeds": "20.00"},
-        {"kind": "untraced", "event": deposit, "reason": "no_transaction"},  # no chain data: provisional
-        {"kind": "untraced", "event": gift, "reason": "no_transaction"},
+        {"kind": "untraced", "event": deposit, "reason": "no_txid"},  # no txid: provisional
+        {"kind": "untraced", "event": gift, "reason": "no_txid"},
     ]
 
 
@@ -244,7 +244,7 @@ def test_a_self_transfer_blocks_as_untraced_naming_only_the_event_adr0041(world:
     assert reply.json()["blocking"] == [
         {"kind": "untraced", "account": cold, "reason": "no_tracking_start"},
         {"kind": "untraced", "event": move, "reason": "mixed_transfer"},
-        {"kind": "untraced", "event": move, "reason": "no_transaction"},
+        {"kind": "untraced", "event": move, "reason": "no_txid"},
     ]
     assert "coin-traced" not in reply.body.decode()  # nothing of the engine's detail text
 
@@ -365,7 +365,7 @@ def test_a_gifted_inheritance_stays_long_term_and_an_unrecorded_withdrawal_makes
     )
     assert out["blocking"] == [
         {"kind": "unknown_basis", "lot": made["lot"]},
-        {"kind": "untraced", "event": gift, "reason": "no_transaction"},  # no chain data: provisional
+        {"kind": "untraced", "event": gift, "reason": "no_txid"},  # no txid: provisional
     ]
 
 
@@ -482,3 +482,47 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world
 def test_a_chain_order_block_names_the_other_event_adr0046(item: Unchecked, shown: dict[str, object]) -> None:
     """The ledger's chain-order blocks name the stored event they'd cross (ADR 0046 §1); the others don't."""
     assert _blocking(item) == shown
+
+
+TXID = "ab" * 32
+
+
+@pytest.mark.parametrize(
+    ("item", "shown"),
+    [
+        (
+            UncheckedCoin(2, TXID, "no_transaction"),
+            {"kind": "untraced", "account": 2, "txid": TXID, "reason": "no_transaction"},
+        ),
+        (
+            UncheckedCoin(2, TXID, "chain_order", 9),
+            {"kind": "untraced", "account": 2, "txid": TXID, "reason": "chain_order", "other": 9},
+        ),
+        (
+            UncheckedCoin(2, TXID, "chain_date", other_txid="cd" * 32),
+            {"kind": "untraced", "account": 2, "txid": TXID, "reason": "chain_date", "other_txid": "cd" * 32},
+        ),
+        (
+            Unchecked(4, "chain_date", other_txid="cd" * 32),
+            {"kind": "untraced", "event": 4, "reason": "chain_date", "other_txid": "cd" * 32},
+        ),
+        (
+            Untraced(f"rx{TXID}:1", "unrecorded_receipt", "the engine's detail"),
+            {"kind": "untraced", "outpoint": f"{TXID}:1", "reason": "unrecorded_receipt"},
+        ),
+    ],
+)
+def test_a_received_coins_block_names_its_wallet_and_transaction_or_its_coin_adr0041(
+    item: object, shown: dict[str, object]
+) -> None:
+    """Never the engine's detail, free text the API doesn't promise (T-403)."""
+    assert _blocking(item) == shown
+
+
+@pytest.mark.parametrize(
+    ("stopped", "shown"), [(None, None), ("12", 12), (f"rx{TXID}:1", {"outpoint": f"{TXID}:1"})]
+)
+def test_the_replay_stop_names_a_stored_event_or_a_received_coin_adr0040(
+    stopped: str | None, shown: object
+) -> None:
+    assert _stopped(stopped) == shown

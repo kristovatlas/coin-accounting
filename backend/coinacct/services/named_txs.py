@@ -5,10 +5,13 @@ The ledger traces a wallet spend, and checks a link, against the transaction it 
 cache (`services.ledger`). The graph view caches the transactions the user opens; this step, the last
 of every chain sync (`services.chain_sync.sync`), caches the rest of what the ledger needs:
 
-- **What:** the txid of every stored leaving event of a self-custody account, and of every lot link
-  (`storage.tracing`), read in one snapshot. A txid is skipped once the cache holds a copy the
-  ledger can use (`Tx.whole`, as `services.ledger` reads it), or a coinbase, which never is whole and
-  which the ledger blocks as a link anyway (`bad_link`), and every copy's position in its block is
+- **What:** the txid of every stored leaving event of a self-custody account, of every lot link
+  (`storage.tracing`), and of every transaction the sync's scans recorded paying a self-custody
+  account's script (`storage.chain_cache.activity_for`: the coins it received, which the ledger passes
+  to the engine as `Received`, ADR 0041 §4), read in one snapshot. A txid is skipped once the cache
+  holds a copy the ledger can use (`Tx.whole`, as `services.ledger` reads it), or a coinbase, which
+  never is whole (the ledger takes one as received as it is, and blocks a link to it, `bad_link`),
+  and every copy's position in its block is
   known: asking again could add nothing.
 - **Positions (ADR 0046 §5):** the ledger orders chain events by height, then position in the block.
   Once a named transaction is cached, each copy whose position isn't known yet gets it from its
@@ -121,12 +124,15 @@ def _never() -> bool:
 def named_txids(conn: Connection) -> list[str]:
     """The txids the ledger looks up that the chain cache has no usable copy of (`_settled`), sorted,
     in one snapshot (a deferred transaction on the writer, under its lock, architecture §3): every
-    leaving event's of a self-custody account, and every lot link's."""
+    leaving event's of a self-custody account, every lot link's, and every transaction the chain sync
+    saw paying the script of a self-custody account with a tracking start, or whose method tracing
+    doesn't support (the coins it received, ADR 0041 §3-4; the ledger passes no others')."""
     with hold(conn):
         conn.execute("BEGIN")
         try:
             stored = events.events(conn)
-            self_custody = {a.id for a in accounts.tax_accounts(conn) if a.kind == "self_custody"}
+            tax_accounts = [a for a in accounts.tax_accounts(conn) if a.kind == "self_custody"]
+            self_custody = {a.id for a in tax_accounts}
             named = {
                 s.event.txid
                 for s in stored
@@ -135,6 +141,17 @@ def named_txids(conn: Connection) -> list[str]:
                 and s.event.txid is not None
             }
             named |= {h.link.txid for held in tracing.all_links(conn, stored).values() for h in held}
+            # the ledger passes no others': a traced wallet's, and one whose method tracing doesn't
+            # support, whose coins from outside block it (ADR 0041 §3), with or without a start
+            started = set(tracing.tracking_starts(conn)) & self_custody
+            started |= {a.id for a in tax_accounts if a.standing_method == "specific"}
+            named |= {  # each transaction paying a traced wallet's script: a coin received (ADR 0041 §4)
+                a.txid
+                for address in accounts.addresses(conn)
+                if address.tax_account_id in started
+                for a in chain_cache.activity_for(conn, address.script_hex)
+                if a.kind == "receive"
+            }
             return sorted(t for t in named if is_hash(t) and not _settled(conn, t))
         finally:
             if conn.in_transaction:  # SQLite may have rolled back already: keep the first error

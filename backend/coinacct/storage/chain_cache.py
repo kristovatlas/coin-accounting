@@ -459,12 +459,21 @@ def invalidate_above(conn: sqlite3.Connection, fork: Tip) -> Invalidated:
             raise DbError("a fork point must be the reference tip or below it (T-207)")
         f = fork.height
         txids: set[str] = set()
+        # those an activity row of a script one of the user's accounts owns named (m0019): the
+        # transaction itself, and for a spend, the coin's funding transaction; another entity's
+        # tagged address is scanned too, but the run doesn't depend on its transactions
+        wallet: set[str] = set()
         for (txid,) in conn.execute("SELECT txid FROM tx_cache WHERE height > ?", (f,)):
             txids.add(str(txid))
-        for txid, prevout_txid in conn.execute(
-            "SELECT txid, prevout_txid FROM activity WHERE height > ?", (f,)
+        for txid, prevout_txid, owned in conn.execute(
+            "SELECT a.txid, a.prevout_txid, d.tax_account_id IS NOT NULL FROM activity a"
+            " LEFT JOIN address d ON d.script_hex = a.script_hex WHERE a.height > ?",
+            (f,),
         ):
-            txids.update(str(t) for t in (txid, prevout_txid) if t is not None)
+            named = {str(t) for t in (txid, prevout_txid) if t is not None}
+            txids |= named
+            if owned:
+                wallet |= named
         for txid, spend_txid in conn.execute("SELECT txid, spend_txid FROM spender WHERE height > ?", (f,)):
             txids.update((str(txid), str(spend_txid)))
         unspent = frozenset(
@@ -476,7 +485,9 @@ def invalidate_above(conn: sqlite3.Connection, fork: Tip) -> Invalidated:
         )
         # Kept until reviewed: losing this list would hide events built on orphaned txs (T-506).
         conn.executemany(
-            "INSERT INTO review_queue (txid) VALUES (?) ON CONFLICT DO NOTHING", [(t,) for t in txids]
+            "INSERT INTO review_queue (txid, wallet) VALUES (?, ?)"
+            " ON CONFLICT (txid) DO UPDATE SET wallet = max(wallet, excluded.wallet)",
+            [(t, int(t in wallet)) for t in sorted(txids)],
         )
         for table in ("tx_cache", "activity", "spender"):
             conn.execute(f"DELETE FROM {table} WHERE height > ?", (f,))  # noqa: S608 (fixed names)
@@ -574,6 +585,12 @@ def _decode_out(o: object) -> TxOut:
 def pending_review(conn: sqlite3.Connection) -> frozenset[str]:
     """The txids a reorg removed whose events haven't been flagged for review yet (T-207, T-506)."""
     return frozenset(str(t) for (t,) in conn.execute("SELECT txid FROM review_queue"))
+
+
+def wallet_review(conn: sqlite3.Connection) -> frozenset[str]:
+    """The queued txids a removed activity row of the user's scripts named: a coin one received, or
+    spent (m0019; ADR 0041 §5, T-506)."""
+    return frozenset(str(t) for (t,) in conn.execute("SELECT txid FROM review_queue WHERE wallet = 1"))
 
 
 def queued_for_review(conn: sqlite3.Connection, txid: str) -> bool:
