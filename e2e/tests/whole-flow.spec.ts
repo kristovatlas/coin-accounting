@@ -38,10 +38,10 @@ async function post(page: Page, path: string, body: object): Promise<number> {
   );
 }
 
-test("a descriptor is imported, a transaction opened and tagged, and a timely sale's Form 8949 exported", async ({
+test("a descriptor is imported, a transaction opened and tagged, and a sale's Form 8949 exported, its lots by FIFO in automatic mode", async ({
   page,
 }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(240_000); // the two waits below take up to 150 s, on top of start-up and import
   const violations = await watchCsp(page);
   const app = await startApp();
   try {
@@ -151,7 +151,10 @@ test("a descriptor is imported, a transaction opened and tagged, and a timely sa
     // the earlier lot (FIFO): basis 20.00, acquired 2025-01-02, never the later lot's 32.00 and 2025-01-10
     expect(boxRows.split("\r\n")[1]).toContain(`"H","0.00040000 BTC","2025-01-02",2025-03-01,10.00,20.00,-10.00,"short","${sale}"`);
     expect(totals).toContain('"H",1,10.00,20.00,-10.00');
-    expect(late.split("\r\n")).toHaveLength(1); // the late choices' header alone: the identification was timely
+    // the late choices' header alone: automatic mode picked the lots by FIFO before the sale (no standing
+    // order can be recorded yet, #319), and nothing was chosen late
+    expect(late.startsWith('"late_event","identified_at"')).toBe(true);
+    expect(late.split("\r\n")).toHaveLength(1);
     expect(envelope).toContain(`"account ${account}","kind=custodial; standing_method=none; automatic=yes; issues_1099da=no"`);
     expect(envelope).toContain(`"input_hash","${hash}"`);
 
