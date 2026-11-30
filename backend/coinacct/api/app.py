@@ -1201,7 +1201,13 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
     }
     report = out.report
     if isinstance(report, report_service.Blocked):
-        return {"blocked": [_blocking(b) for b in report.blocking], **shown}
+        # the stated positions too (PLAN M7: every report prints ADR 0040's), but no late warnings or
+        # stopped replay: a blocked run has no figures to judge them by
+        return {
+            "blocked": [_blocking(b) for b in report.blocking],
+            "positions": list(report_service.POSITIONS),
+            **shown,
+        }
     return {
         **_report_body(report),
         "positions": list(report.positions),

@@ -248,6 +248,7 @@ def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
         envelope = {k: out.pop(k) for k in ENVELOPE}  # shown in full by the envelope's tests
         assert out == {
             "blocked": [{"kind": "unknown_basis", "lot": str(gift)}],
+            "positions": list(POSITIONS),  # ADR 0040's among them (PLAN M7)
             "stale": [],
             "automatic": [],
         }
@@ -675,6 +676,20 @@ def test_a_blocked_report_carries_the_envelope_t507(world: World) -> None:
         ) == (APP_VERSION, RULESET, _settings(world), 3, list(UNSUPPORTED)), route
         assert type(out["input_hash_format"]) is int, route
         _hash(out)
+
+
+def test_a_blocked_report_states_the_same_positions_as_a_built_one_adr0040(world: World) -> None:
+    """PLAN M7: every report prints ADR 0040's position, a blocked one too; it has no figures, so no
+    late warnings or stopped replay."""
+    world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    built = {route: world.get(route).json()["positions"] for route in ROUTES}
+    world.add("sell", world.exchange, "2025-04-01T12:00:00Z", 100, usd="1.00")  # no lots there
+    for route in ROUTES:
+        out = world.get(route).json()
+        assert out["blocked"][0]["kind"] == "missing_lots", route
+        assert out["positions"] == built[route] == list(POSITIONS), route
+        assert any(p.startswith("ADR 0040:") for p in out["positions"]), route
+        assert "late" not in out and "replay_stopped" not in out, route
 
 
 def test_the_input_hash_follows_the_input_t503(world: World) -> None:

@@ -372,6 +372,7 @@ def test_the_runtime_serves_imports_and_connects_them_to_the_chain_jobs(tmp_path
     }
     assert set(summary) == {
         "app_version",
+        "positions",
         "ruleset",
         "settings",
         "input_hash",
