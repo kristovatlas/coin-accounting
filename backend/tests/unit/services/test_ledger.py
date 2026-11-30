@@ -1399,16 +1399,22 @@ def _second_spend(
     return ev.add_event(chain.conn, ev.Event("spend", chain.wallet, at, 380, D("20.00"), txid=h(3)), at=AT)
 
 
+@pytest.mark.parametrize("second_stored_first", [False, True], ids=["in-chain-order", "stored-in-reverse"])
 def test_chain_events_run_in_chain_order_at_their_ordering_moments_adr0046(
-    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, second_stored_first: bool
 ) -> None:
     """The second spend's block is dated half an hour before the first's (block times needn't increase):
-    it runs second, at the first one's moment, its tax date and recorded time its own block time's."""
+    it runs second, at the first one's moment, its tax date and recorded time its own block time's,
+    whichever was stored first."""
     _conn, ledger = db
     chain.bought()
-    first = chain.spend()
     earlier = SPENT - timedelta(minutes=30)
-    second = _second_spend(chain, earlier)
+    if second_stored_first:
+        second = _second_spend(chain, earlier)
+        first = chain.spend()
+    else:
+        first = chain.spend()
+        second = _second_spend(chain, earlier)
     run = ledger.run()
     assert run.unchecked == ()
     by_event = {w.leaving.id if w.leaving else "": w for w in wallet_txs(run)}
@@ -1451,8 +1457,9 @@ def test_an_ordering_moment_on_another_date_than_its_block_time_blocks_adr0046(
     assert wallet_txs(run) == []  # the wallet is left out
 
 
+@pytest.mark.parametrize("before", [30, 10], ids=["at-the-block-time", "between"])
 def test_an_off_chain_event_the_ordering_moment_would_pass_blocks_adr0046(
-    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, before: int
 ) -> None:
     """A stored event of the wallet recorded after the second spend's block time but before its ordering
     moment would run before it though it came after: the spend blocks, naming it."""
@@ -1462,7 +1469,7 @@ def test_an_off_chain_event_the_ordering_moment_would_pass_blocks_adr0046(
     earlier = SPENT - timedelta(minutes=30)
     second = _second_spend(chain, earlier)
     between = ev.add_event(
-        conn, ev.Event("buy", chain.wallet, SPENT - timedelta(minutes=10), 50, D("1.00")), at=AT
+        conn, ev.Event("buy", chain.wallet, SPENT - timedelta(minutes=before), 50, D("1.00")), at=AT
     )
     run = ledger.run()
     assert Unchecked(second, "chain_order", between) in run.unchecked
