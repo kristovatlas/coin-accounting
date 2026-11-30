@@ -735,10 +735,10 @@ def test_a_malformed_block_list_is_refused_and_the_step_goes_on(
 def test_a_budget_without_room_for_the_block_call_leaves_the_position_for_the_next_sync_t205(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    chain = FakeChain(monkeypatch)
-    chain.known.pop(SPEND)
     """A fetch starts only with room for its tip read and its block's list, so a transaction is never
     cached in one step and left without its position for the next."""
+    chain = FakeChain(monkeypatch)
+    chain.known.pop(SPEND)
     first = cache_named(NO_RPC, conn, calls=3 + 1 + 3)  # the tip, then a fetch and a tip: no block call
     assert first == NamedTxs(left=2)
     assert chain.fetched() == [] and cc.cached_txs(conn, LINKED) == []

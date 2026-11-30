@@ -97,7 +97,8 @@ def test_the_schema_refuses_a_position_out_of_range(conn: sqlite3.Connection, ba
 
 def test_a_damaged_stored_position_is_refused_on_read_t408(conn: sqlite3.Connection) -> None:
     """A position `put_position` couldn't have written, set by an edit outside the app, is refused, so
-    the step never takes the row as settled (`services.named_txs._settled`) on a wrong value: it refuses that txid alone."""
+    the step never takes the row as settled (`services.named_txs._settled`) on a wrong value: it refuses
+    that txid alone."""
     conn.execute("UPDATE tx_cache SET position = 0")  # 0 for a transaction that isn't a coinbase
     with pytest.raises(DbError, match="damaged"):
         cc.position(conn, TXID, BLOCK)
