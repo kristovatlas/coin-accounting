@@ -1307,14 +1307,15 @@ def _read_wallets(
         }
         named = {s.event.txid for s in stored if s.event.account in self_custody and s.event.txid is not None}
         named |= {h.link.txid for held in links.values() for h in held}
-        receipts = [
-            Receipt(owner, a.txid, a.n, a.sats, a.blockhash)
+        activity = [
+            (owner, a)
             for script, owner in sorted(owners.items())
             if owner in self_custody
             for a in chain_cache.activity_for(reader, script)
-            if a.kind == "receive"
         ]
-        named |= {r.txid for r in receipts}
+        receipts = [Receipt(o, a.txid, a.n, a.sats, a.blockhash) for o, a in activity if a.kind == "receive"]
+        spendings = [Spending(o, a.txid, a.n, a.blockhash) for o, a in activity if a.kind == "spend"]
+        named |= {r.txid for r in receipts} | {s.txid for s in spendings}
         txs = {txid: tuple(chain_cache.cached_txs(reader, txid)) for txid in sorted(named)}
         places = {
             txid: found
@@ -1334,5 +1335,5 @@ def _read_wallets(
         stored,
         links,
         starts,
-        Chain(self_custody, txs, owners, other_method, confirmations, places, receipts, zone=zone),
+        Chain(self_custody, txs, owners, other_method, confirmations, places, receipts, spendings, zone=zone),
     )

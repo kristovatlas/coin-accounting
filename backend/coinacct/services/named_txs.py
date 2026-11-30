@@ -125,8 +125,9 @@ def named_txids(conn: Connection) -> list[str]:
     """The txids the ledger looks up that the chain cache has no usable copy of (`_settled`), sorted,
     in one snapshot (a deferred transaction on the writer, under its lock, architecture §3): every
     leaving event's of a self-custody account, every lot link's, and every transaction the chain sync
-    saw paying the script of a self-custody account with a tracking start (the coins it received,
-    ADR 0041 §4; the ledger passes no others')."""
+    saw paying or spending from the script of a self-custody account with a tracking start (the coins
+    it received, ADR 0041 §4, and the transactions that spent its coins, §2; the ledger passes no
+    others')."""
     with hold(conn):
         conn.execute("BEGIN")
         try:
@@ -141,12 +142,13 @@ def named_txids(conn: Connection) -> list[str]:
             }
             named |= {h.link.txid for held in tracing.all_links(conn, stored).values() for h in held}
             started = set(tracing.tracking_starts(conn)) & self_custody  # the ledger passes no others'
-            named |= {  # each transaction paying a traced wallet's script: a coin received (ADR 0041 §4)
+            # each transaction paying a traced wallet's script (a coin received, ADR 0041 §4), or spending
+            # one of its coins (a transaction no stored event may name, §2)
+            named |= {
                 a.txid
                 for address in accounts.addresses(conn)
                 if address.tax_account_id in started
                 for a in chain_cache.activity_for(conn, address.script_hex)
-                if a.kind == "receive"
             }
             return sorted(t for t in named if is_hash(t) and not _settled(conn, t))
         finally:
