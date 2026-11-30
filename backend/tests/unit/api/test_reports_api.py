@@ -738,3 +738,26 @@ def test_a_stale_audit_trail_entry_names_the_standing_order_its_warning_does_391
         "automatic": False,
         "issues_1099da": False,
     } in out["settings"]["accounts"]
+
+
+def test_the_audit_trail_shows_a_received_coins_pool_draws_adr0041(world: World) -> None:
+    """A coin from outside, before the wallet's tracking start, draws the pool's lot: the trail names it
+    by its outpoint (it is no stored event) and lists its draws (T-503)."""
+    tracing.set_tracking_start(world.db, world.wallet, datetime(2025, 6, 1, tzinfo=UTC), at=NOW)
+    pooled = world.add("buy", world.wallet, "2025-01-02T12:00:00Z", 700, usd="7.00")
+    source = TxIn(Outpoint(f"{998:064x}", 0), 0xFFFFFFFD, TxOut(5_000, STRANGER, KEYHASH))
+    tx = world._tx("2025-02-01T12:00:00+00:00", [source], [TxOut(700, WALLET_SCRIPT, KEYHASH)])
+    row = chain_cache.Activity("receive", WALLET_SCRIPT, tx.txid, 0, 700, tx.blockhash or "", 101)
+    chain_cache.put_activity(world.db, [row], TIP)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert "blocked" not in out, out
+    (coin,) = [m for m in out["movements"] if m["kind"] == "received"]
+    assert "event" not in coin
+    assert (coin["outpoint"], coin["account"], coin["on"], coin["sats"]) == (
+        f"{tx.txid}:0",
+        world.wallet,
+        "2025-02-01",
+        700,
+    )
+    assert coin["draws"] == [{"lot": str(pooled), "sats": 700, "outpoint": f"{tx.txid}:0"}]
+    assert out["pool"] == []

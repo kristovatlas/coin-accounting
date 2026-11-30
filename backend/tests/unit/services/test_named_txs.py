@@ -224,6 +224,17 @@ def test_a_transaction_paying_a_self_custody_script_is_named_adr0041(conn: sqlit
     assert named_txids(conn) == sorted([LINKED, SPEND, h(70)])
 
 
+def test_a_wallet_without_a_tracking_start_names_no_received_transaction_adr0041(
+    conn: sqlite3.Connection,
+) -> None:
+    """The ledger passes no coin received into it (it blocks as `no_tracking_start`), so the sync
+    caches none of them."""
+    wallet = next(a.id for a in ac.tax_accounts(conn) if a.kind == "self_custody")
+    tr.clear_tracking_start(conn, wallet, at=AT)
+    cc.put_activity(conn, [cc.Activity("receive", WALLET_SCRIPT, h(70), 0, 5_000, bh(300), 300)], TIP)
+    assert h(70) not in named_txids(conn)
+
+
 def test_a_transaction_already_cached_isnt_asked_for_again(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:

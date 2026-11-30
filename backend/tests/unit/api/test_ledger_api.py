@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from coinacct.api.app import _blocking, _usd, create_app
+from coinacct.api.app import _blocking, _stopped, _usd, create_app
 from coinacct.api.session import Sessions
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.events import Events
@@ -509,3 +509,12 @@ def test_a_received_coins_block_names_its_wallet_and_transaction_or_its_coin_adr
 ) -> None:
     """Never the engine's detail, free text the API doesn't promise (T-403)."""
     assert _blocking(item) == shown
+
+
+@pytest.mark.parametrize(
+    ("stopped", "shown"), [(None, None), ("12", 12), (f"rx{TXID}:1", {"outpoint": f"{TXID}:1"})]
+)
+def test_the_replay_stop_names_a_stored_event_or_a_received_coin_adr0040(
+    stopped: str | None, shown: object
+) -> None:
+    assert _stopped(stopped) == shown
