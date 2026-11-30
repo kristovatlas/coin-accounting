@@ -235,7 +235,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "b8d328c7f55d9b9e75f628cece8ce1d1bccbffea7e6bcd6366a6f25b52956267"
+PINNED = "4845fe107218dde2eac4c73b49f36340b2fa21773486e426d76093872a6bdb3d"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -373,6 +373,10 @@ def test_the_input_hash_covers_the_other_event_a_chain_order_block_names_adr0046
         ),
         pytest.param({"outputs": (Output(0, 990, bytes.fromhex("0014" + "33" * 20)),)}, id="output-event"),
         pytest.param({"place": engine.ChainPlace(100, 2, NOON.replace(month=8))}, id="place"),
+        pytest.param(
+            {"place": engine.ChainPlace(100, 1, NOON.replace(month=8), NOON.replace(month=8, hour=11))},
+            id="place-override",
+        ),
     ],
 )
 def test_the_input_hash_covers_a_wallet_transactions_chain_data_adr0041(changed: dict[str, object]) -> None:
@@ -664,7 +668,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 7  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 8  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -700,7 +704,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            7,
+            8,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,
@@ -760,3 +764,20 @@ def test_the_unsupported_list_is_plans_out_of_scope_list_t507() -> None:
     others = [s for s in service.UNSUPPORTED if s not in from_plan]
     assert others == ["tax years outside 2013 to 2026, which have no rule set (tax/rules)"]
     assert len(service.UNSUPPORTED) == len(set(service.UNSUPPORTED))
+
+
+def test_the_input_hash_covers_every_holding_overrides_record_adr0046() -> None:
+    """T-503: an override, applied or stale, is in the hash with its id, block, time and when it was
+    made, so withdrawing one and setting it again, or setting it against another block, changes it."""
+    from coinacct.storage.block_times import BlockTime  # noqa: PLC0415 - this test only
+
+    one = BlockTime(1, "ab" * 32, "cd" * 32, NOON, "2026-11-29T12:00:00+00:00", None)
+    base = service.input_hash(_run(overrides=(one,)))
+    assert base != service.input_hash(_run())
+    for changed in (
+        dataclasses.replace(one, id=2),
+        dataclasses.replace(one, blockhash="ef" * 32),
+        dataclasses.replace(one, at=NOON.replace(hour=11)),
+        dataclasses.replace(one, made_at="2026-11-30T12:00:00+00:00"),
+    ):
+        assert service.input_hash(_run(overrides=(changed,))) != base

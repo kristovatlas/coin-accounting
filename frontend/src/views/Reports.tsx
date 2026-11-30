@@ -77,14 +77,15 @@ const alternatives = (p: Part[]) => p.map(figures).join("; ");
 // A traced spend that can't run in chain order names the other event and the remedy (ADR 0046 §1).
 function untraced(event: number, reason: string, other?: number, otherTxid?: string): string {
   if (reason === "chain_order" && other !== undefined)
-    return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time, or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
+    return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time (or your override of it), or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
-    return `Event ${event}'s transaction would run after event ${other}'s, which is in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+    return `Event ${event}'s transaction would run after event ${other}'s, which is in a block dated later, so it would take another tax date than its own block's. There's no screen to set a block-time override yet; it comes with coin tracing's screens.`;
   if (reason === "chain_order") // the engine's own check, which names no other event
     return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time. Correct one of their timestamps, or unlink or correct the other event.`;
   if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
   if (reason === "no_transaction")
     return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again.`;
+  if (reason === "override_stale") return OVERRIDE_STALE(`Event ${event}'s transaction`);
   if (reason === "no_txid")
     return `Event ${event} spends from a coin-traced wallet but names no transaction. Enter its transaction ID.`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
@@ -93,7 +94,12 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
 // A chain event pushed onto another date by a transaction no stored event names (a received coin's, or an
 // unrecorded wallet transaction's), in a block dated later (ADR 0046 §1).
 const DATE_PUSHED = (what: string, by?: string) =>
-  `${what} would run after ${by !== undefined ? `transaction ${by}` : "a transaction no event records"}, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+  `${what} would run after ${by !== undefined ? `transaction ${by}` : "a transaction no event records"}, in a block dated later, so it would take another tax date than its own block's. There's no screen to set a block-time override yet; it comes with coin tracing's screens.`;
+
+// A block time override that no longer holds: a reorg moved its transaction to another block, or the
+// block's time moved more than two hours from it (ADR 0046 §6). It is neither applied nor dropped.
+const OVERRIDE_STALE = (tx: string): string =>
+  `${tx} has a block-time override set for a block it is no longer in, or more than two hours from its block's time. Withdraw the override, or set it again for the transaction's current block.`;
 
 // A cached transaction contradicting the sync's rows (T-408): the chain cache shares the data store with
 // the user DB, so the text never suggests deleting anything by hand.
@@ -104,6 +110,7 @@ const CACHE_DAMAGED = (tx: string): string =>
 function receivedTx(account: number, txid: string, reason: string, other?: number, otherTxid?: string): string {
   const tx = `Transaction ${txid}, paying wallet account ${account},`;
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
+  if (reason === "override_stale") return OVERRIDE_STALE(tx);
   if (reason === "cache_mismatch")
     return CACHE_DAMAGED(tx);
   if (reason === "unscanned_output")
@@ -117,7 +124,7 @@ function receivedTx(account: number, txid: string, reason: string, other?: numbe
   if (reason === "chain_order" && other !== undefined)
     return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time. Correct that event's timestamp.`;
   if (reason === "chain_date" && other !== undefined)
-    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. There's no screen to set a block-time override yet; it comes with coin tracing's screens.`;
   if (reason === "chain_date") return DATE_PUSHED(tx, otherTxid);
   return `${tx} can't be traced: ${reason}.`;
 }
@@ -131,6 +138,7 @@ function unnamedTx(account: number, txid: string, reason: string, other?: number
       ? `Transaction ${txid}, spending coins of wallet account ${account},`
       : `Transaction ${txid}, spending coins of wallet account ${account} with no event recording it,`;
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
+  if (reason === "override_stale") return OVERRIDE_STALE(tx);
   if (reason === "cache_mismatch")
     return CACHE_DAMAGED(tx);
   if (reason === "unconfirmed")
@@ -140,7 +148,7 @@ function unnamedTx(account: number, txid: string, reason: string, other?: number
   if (reason === "chain_order" && other !== undefined)
     return `${tx} can't run in chain order: event ${other}, of an account it touches, is recorded at or after its block time. Correct that event's timestamp.`;
   if (reason === "chain_date" && other !== undefined)
-    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. There's no screen to set a block-time override yet; it comes with coin tracing's screens.`;
   if (reason === "chain_date") return DATE_PUSHED(tx, otherTxid);
   return `${tx} can't be traced: ${reason}.`;
 }
@@ -541,6 +549,18 @@ function MovementEntry({ m }: { m: Movement }) {
           <dt>Transaction</dt>
           <dd className="txid">{m.txid ?? "none recorded"}</dd>
         </div>
+        {m.block_time !== null && (
+          <div>
+            <dt>Block time</dt>
+            <dd>{m.block_time}</dd>
+          </div>
+        )}
+        {m.block_time_override !== null && (
+          <div className="audit-override">
+            <dt>Your block-time override</dt>
+            <dd>{m.block_time_override} (sets this event's tax date in place of the block time)</dd>
+          </div>
+        )}
       </dl>
     </li>
   );

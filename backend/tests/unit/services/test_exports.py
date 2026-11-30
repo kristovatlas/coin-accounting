@@ -82,3 +82,19 @@ def test_a_replay_stopped_at_a_received_coin_names_its_outpoint_not_an_event_adr
     assert exports._stopped_at(f"rx{coin}") == f"received coin {coin}"
     assert exports._stopped_at("12") == "event 12"
     assert exports._stopped_at(f"cx{'ab' * 32}") == f"transaction {'ab' * 32}"
+
+
+def test_a_trail_row_shows_the_block_time_beside_the_users_override_adr0046() -> None:
+    """ADR 0046 §6: the CSV trail shows a chain event's block time and the override that set its tax
+    date; an off-chain event has neither."""
+    from coinacct.tax.reports import Movement  # noqa: PLC0415 - this test only
+
+    block, override = AT, AT.replace(hour=10)
+    coin = engine.Received(
+        "r", "1", date(2025, 3, 2), block, "ab" * 32 + ":0", 1_000, engine.ChainPlace(9, 1, block, override)
+    )
+    head = exports._head(Movement(coin, "received"))
+    assert (head["block_time"], head["block_time_override"]) == (block.isoformat(), override.isoformat())
+    buy = engine.Acquisition("b", "1", date(2025, 3, 2), "buy", 1_000, D("1.00"))
+    head = exports._head(Movement(buy, "buy"))
+    assert (head["block_time"], head["block_time_override"]) == (None, None)

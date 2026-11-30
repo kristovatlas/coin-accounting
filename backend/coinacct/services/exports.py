@@ -239,6 +239,9 @@ _PARTS: Final = [
     ),  # a wallet transaction's leaving event: sell, spend, gift_out, ...
     Column("on", DAY),
     Column("txid", T, optional=True),
+    # a chain event's block time, and the user's override of it that set its tax date (ADR 0046 §6)
+    Column("block_time", T, optional=True),
+    Column("block_time_override", T, optional=True),
     Column("method", T, optional=True),
     Column("stale_choice", T),
     Column("standing_order", T),  # FIFO was the account's standing order, not the fallback
@@ -338,6 +341,7 @@ def _head(m: Any) -> dict[str, object]:
     always = getattr(shown, "donor_always_long", None)
     outpoint = e.outpoint if isinstance(e, Received) else None  # its engine id isn't a stored event's
     unnamed = isinstance(e, WalletTx) and leaving is None  # no stored event records it: its txid names it
+    place = e.place if isinstance(e, WalletTx | Received) else None
     return {
         "event": None if outpoint is not None or unnamed else shown.id,
         "outpoint": outpoint,
@@ -346,6 +350,8 @@ def _head(m: Any) -> dict[str, object]:
         "leaving_kind": None if leaving is None else leaving.kind,
         "on": e.on,
         "txid": outpoint.rsplit(":", 1)[0] if outpoint is not None else e.txid if unnamed else m.txid,
+        "block_time": _at(None if place is None else place.block_time),
+        "block_time_override": _at(None if place is None else place.override),
         "method": m.method,
         "stale_choice": _yes(m.stale),
         "standing_order": _yes(m.standing_order),

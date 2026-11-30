@@ -103,6 +103,9 @@ Routes:
   owner can link one of their coins (`present`), withdrawing a holding one with the other answer;
   `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
   is logged).
+  `GET /api/block-times` lists the user's block time overrides that hold; `POST /api/block-times` sets
+  one for a cached confirmed transaction (ADR 0046 §6: within two hours of its block time, in whole
+  seconds), replacing a holding one; `POST /api/block-times/withdraw` withdraws one (T-408: each is logged).
   A refusal is a 422 with a fixed message, a busy DB 503.
 
 FastAPI's docs, OpenAPI schema and default validation errors are off: the docs page loads
@@ -851,6 +854,15 @@ class LinkBody(LinkRef):
     sats: int = Field(strict=True, ge=1, le=MAX_SATS)
 
 
+class BlockTimeBody(Strict):
+    txid: str = Field(pattern=HASH)
+    at: Annotated[AwareDatetime, BeforeValidator(_iso_moment)]
+
+
+class OverrideRef(Strict):
+    id: RowId
+
+
 def _tracing_routes(app: FastAPI, service: tracing_service.Tracing, authenticated: list[Any]) -> None:
     @app.get("/api/tracking-starts", dependencies=authenticated)
     def tracking_starts() -> dict[str, Any]:
@@ -896,6 +908,30 @@ def _tracing_routes(app: FastAPI, service: tracing_service.Tracing, authenticate
     @app.post("/api/events/links/remove", dependencies=authenticated)
     def remove_link(body: LinkRef) -> dict[str, int]:
         service.remove_link(body.id, body.txid, body.vout)
+        return {"id": body.id}
+
+    @app.get("/api/block-times", dependencies=authenticated)
+    def block_times() -> dict[str, Any]:
+        return {
+            "block_times": [
+                {
+                    "id": o.id,
+                    "txid": o.txid,
+                    "blockhash": o.blockhash,
+                    "at": o.at.isoformat(),
+                    "made_at": o.made_at,
+                }
+                for o in service.block_times()
+            ]
+        }
+
+    @app.post("/api/block-times", status_code=201, dependencies=authenticated)
+    def set_block_time(body: BlockTimeBody) -> dict[str, int]:
+        return {"id": service.set_block_time(body.txid, body.at)}
+
+    @app.post("/api/block-times/withdraw", dependencies=authenticated)
+    def withdraw_block_time(body: OverrideRef) -> dict[str, int]:
+        service.withdraw_block_time(body.id)
         return {"id": body.id}
 
 
@@ -1203,6 +1239,20 @@ def _movement(m: Any) -> dict[str, Any]:
         "ignored_by_automatic": m.ignored_by_automatic,  # automatic mode didn't use it (ADR 0021 §1)
         "standing_order": m.standing_order,  # FIFO was the account's standing order, not the fallback
         "txid": _movement_txid(m.event, m.txid),
+        **_block_time(m.event),
+    }
+
+
+def _block_time(e: Any) -> dict[str, str | None]:
+    """A chain event's block time, and the user's override of it, which set its tax date and where its
+    moment starts (ADR 0046 §6): shown together, so a date the user stated is never taken for the
+    chain's. None for an event with no place in the chain."""
+    place = e.place if isinstance(e, report_service.WalletTx | report_service.Received) else None
+    return {
+        "block_time": None if place is None else place.block_time.isoformat(),
+        "block_time_override": None
+        if place is None or place.override is None
+        else place.override.isoformat(),
     }
 
 

@@ -105,6 +105,9 @@ def test_every_chain_event_carries_its_place_or_none_does() -> None:
         (ChainPlace(100, 1, NOON.replace(tzinfo=None)), "block time"),
         (ChainPlace(100, 1, NOON.astimezone(timezone(timedelta(hours=1)))), "block time"),
         ((100, 1, NOON), "ChainPlace"),
+        (ChainPlace(100, 1, NOON, NOON.replace(tzinfo=None)), "block time override"),
+        (ChainPlace(100, 1, NOON, NOON - timedelta(hours=2, seconds=1)), "more than two hours off"),
+        (ChainPlace(100, 1, NOON, NOON + timedelta(hours=2, seconds=1)), "more than two hours off"),
     ],
 )
 def test_a_malformed_place_is_refused(place: Any, match: str) -> None:
@@ -301,3 +304,66 @@ def test_a_malformed_wallet_tx_is_refused_before_the_chain_checks(malformed: dic
     tx = replace(placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON)), **malformed)
     with pytest.raises(EngineError):
         run([*COIN, tx], wallets=WALLETS)
+
+
+def test_an_override_moves_where_the_moment_may_start_adr0046() -> None:
+    """ADR 0046 §6: an earlier override lets the moment be before the block time, never before itself."""
+    early = NOON - timedelta(hours=1)
+    ok = run([*COIN, placed(spend("s", early), early, ChainPlace(100, 3, NOON, early))], wallets=WALLETS)
+    assert ok.allocations
+    with pytest.raises(EngineError, match="before its block time"):
+        too_early = early - timedelta(seconds=1)
+        run(
+            [*COIN, placed(spend("s", too_early), too_early, ChainPlace(100, 3, NOON, early))],
+            wallets=WALLETS,
+        )
+
+
+@pytest.mark.parametrize(("override", "blocks"), [(None, False), (-30, True)], ids=["none", "earlier"])
+def test_the_engines_crossing_check_starts_from_the_override_adr0046(
+    override: int | None, blocks: bool
+) -> None:
+    """A withdrawal recorded ten minutes before the block time: no crossing, unless the user's override
+    puts the chain event's start before it (ADR 0046 §6), which the caller's check would have caught."""
+    withdrawal = Transfer("x", "ex", "w", DAY, NOON - timedelta(minutes=10), "withdrawal", 1_000)
+    start = None if override is None else NOON + timedelta(minutes=override)
+    moved = placed(
+        spend("s", NOON + timedelta(minutes=20)),
+        NOON + timedelta(minutes=20),
+        ChainPlace(100, 3, NOON, start),
+    )
+    result = run(
+        [Acquisition("e", "ex", date(2024, 1, 1), "buy", 1_000, D("1.00")), *COIN, withdrawal, moved],
+        wallets=WALLETS,
+    )
+    crossed = [b.event for b in result.blocking if isinstance(b, Untraced) and b.reason == "chain_order"]
+    assert crossed == (["txt1"] if blocks else [])
+
+
+def test_an_earlier_override_is_the_raw_time_for_the_opening_deadline_adr0046() -> None:
+    """§6: the deadline takes the earlier of the block time and the override."""
+    later = NOON + timedelta(hours=2)
+    allocation = opening(
+        OpeningLot(1_000, D("12.00"), date(2023, 1, 1)), account="x", recorded_at=NOON - timedelta(minutes=30)
+    )
+    early = NOON - timedelta(hours=1)
+    wallet_tx = placed(spend("s", later), later, ChainPlace(100, 3, NOON, early))
+    result = run([HELD[0], *COIN, HELD[1], allocation, wallet_tx], wallets=WALLETS)
+    assert result.opening_late == (LateOpening("open", NOON - timedelta(minutes=30), early, "s"),)
+
+
+def test_a_wallet_transactions_recorded_time_is_its_block_time_before_an_earlier_override_adr0046() -> None:
+    """§6: the factual checks keep the block time, though an earlier override starts the moment before it;
+    a recorded time past both is still refused."""
+    early = NOON - timedelta(hours=1)
+    ok = run(
+        [*COIN, placed(spend("s", early, raw_at=NOON), early, ChainPlace(100, 3, NOON, early))],
+        wallets=WALLETS,
+    )
+    assert ok.allocations
+    with pytest.raises(EngineError, match="recorded time is after its moment"):
+        late = NOON + timedelta(seconds=1)
+        run(
+            [*COIN, placed(spend("s", early, raw_at=late), early, ChainPlace(100, 3, NOON, early))],
+            wallets=WALLETS,
+        )
