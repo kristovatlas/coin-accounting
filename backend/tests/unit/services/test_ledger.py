@@ -1693,3 +1693,88 @@ def test_only_the_first_blocked_spend_blocks_and_one_it_pushed_is_judged_again_a
     (traced,) = wallet_txs(run)
     assert traced.leaving.id == str(second)  # type: ignore[union-attr]
     assert traced.at == earlier
+
+
+def test_a_date_block_names_the_spend_whose_block_time_set_the_moment_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A sets the moment; B, dated earlier the same day, runs at it; C, dated the day before, is pushed
+    onto A's moment, so it names A (overriding B's block time wouldn't clear it), not B."""
+    conn, ledger = db
+    chain.bought()
+    a_time = datetime(2025, 3, 2, 0, 10, tzinfo=UTC)
+    chain.tx(
+        h(2),
+        150,
+        a_time,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
+    )
+    a = ev.add_event(conn, ev.Event("spend", chain.wallet, a_time, 600, D("30.00"), txid=h(2)), at=AT)
+    b_time = datetime(2025, 3, 2, 0, 5, tzinfo=UTC)
+    chain.tx(
+        h(3),
+        160,
+        b_time,
+        ((Outpoint(h(2), 1), TxOut(390, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(100, STRANGER, KEYHASH), TxOut(280, WALLET_SCRIPT, KEYHASH)),
+    )
+    ev.add_event(conn, ev.Event("spend", chain.wallet, b_time, 100, D("5.00"), txid=h(3)), at=AT)
+    c_time = datetime(2025, 3, 1, 23, 55, tzinfo=UTC)
+    chain.tx(
+        h(4),
+        170,
+        c_time,
+        ((Outpoint(h(3), 1), TxOut(280, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(270, STRANGER, KEYHASH),),
+    )
+    c = ev.add_event(conn, ev.Event("spend", chain.wallet, c_time, 270, D("9.00"), txid=h(4)), at=AT)
+    assert ledger.run().unchecked == (Unchecked(c, "chain_date", a),)
+
+
+@pytest.mark.parametrize("damage", ["block-time", "height", "position", "two-blocks-one-height"])
+def test_cached_places_that_cant_all_be_true_refuse_the_run_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, damage: str
+) -> None:
+    """Each row decodes alone; together they put one block at two heights or times, two transactions at
+    one position, or two blocks at one height: the cache is damaged, so the run is refused (§5.3)."""
+    conn, ledger = db
+    chain.bought()
+    chain.spend()
+    when = SPENT + timedelta(hours=1) if damage == "block-time" else SPENT
+    chain.tx(
+        h(3),
+        160 if damage == "two-blocks-one-height" else 150,
+        when,
+        ((Outpoint(h(2), 1), TxOut(390, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(380, STRANGER, KEYHASH),),
+        position=1 if damage == "position" else None,
+    )
+    ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 380, D("20.00"), txid=h(3)), at=AT)
+    if damage == "height":
+        conn.execute("UPDATE tx_cache SET height = 151 WHERE txid = ?", (h(3),))
+    if damage == "two-blocks-one-height":
+        conn.execute("UPDATE tx_cache SET height = 150 WHERE txid = ?", (h(3),))
+    with pytest.raises(
+        ImportRefused, match="disagrees with itself about a block .T-408.: remove the user DB's cache"
+    ):
+        ledger.run()
+
+
+def test_spends_in_one_block_at_different_positions_run(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The consistency check's control: the same block, its height and time, two positions."""
+    conn, ledger = db
+    chain.bought()
+    chain.spend()
+    chain.tx(
+        h(3),
+        150,
+        SPENT,
+        ((Outpoint(h(2), 1), TxOut(390, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(380, STRANGER, KEYHASH),),
+    )
+    ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 380, D("20.00"), txid=h(3)), at=AT)
+    run = ledger.run()
+    assert run.unchecked == () and len(wallet_txs(run)) == 2

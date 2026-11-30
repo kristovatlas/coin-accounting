@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from coinacct.domain.chain import Outpoint, TxOut
+from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
@@ -283,3 +284,18 @@ def test_a_receipt_pushed_onto_another_date_blocks_adr0046(
     receive(chain, h(50), 120, datetime(2024, 6, 2, 0, 5, tzinfo=UTC))
     receive(chain, h(51), 130, datetime(2024, 6, 1, 23, 55, tzinfo=UTC))
     assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(51), "chain_date"),)
+
+
+def test_a_receipt_dated_otherwise_than_its_blocks_other_rows_refuses_the_run_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A receipt and a spend in one block with two block times: the cache is damaged (§5.3)."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    chain.bought()
+    chain.spend()
+    receive(chain, h(50), 150, ARRIVED)  # block 150's time is SPENT, not ARRIVED
+    with pytest.raises(
+        ImportRefused, match="disagrees with itself about a block .T-408.: remove the user DB's cache"
+    ):
+        ledger.run()

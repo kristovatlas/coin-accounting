@@ -104,6 +104,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
+from itertools import islice
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
@@ -622,18 +623,21 @@ def _ordered(
         taken = {k: r for k, r in receipts.items() if r.account not in blocks.left_out}
         places: dict[int | str, ChainPlace] = {i: _place(tx, chain) for i, tx in live.items()}
         places |= {k: _place(r.tx, chain) for k, r in taken.items()}
+        txs: dict[int | str, Tx] = dict(live.items())
+        _consistent(txs | {k: r.tx for k, r in taken.items()}, places)
         moments: dict[int | str, datetime] = {}
         found: tuple[Blocked, int] | None = None
+        # the last moment, and the chain event whose own block time set it (a `chain_date` block names it)
         last: tuple[datetime, int | str] | None = None
         for k in sorted(places, key=lambda k: (places[k].height, places[k].position, str(k))):
             start = places[k].block_time
-            at = start if last is None or last[0] <= start else last[0]
+            at, setter = (start, k) if last is None or last[0] <= start else last
             previous = None if last is None or isinstance(last[1], str) else last[1]
             found = _unordered(k, (start, at), previous, (live, taken), index, chain)
             if found is not None:  # the first only: the ones after it took their moments from it
                 break
             moments[k] = at
-            last = (at, k)
+            last = (at, setter)
         if found is None:
             return _Order(
                 live,
@@ -642,6 +646,28 @@ def _ordered(
                 {k: (places[k], moments[k]) for k in taken},
             )
         blocks.add(*found)
+
+
+# The chain cache's damage remedy, as `chain_cache` names it (T-408): syncing again can't mend rows
+# already cached, since a cached transaction never changes.
+_CACHE_DAMAGED: Final = "the chain cache {} (T-408): remove the user DB's cache"
+
+
+def _consistent(txs: Mapping[int | str, Tx], places: Mapping[int | str, ChainPlace]) -> None:
+    """Refuse cached places that can't all be true (ENGINEERING §5.3, T-207): one block at two heights
+    or with two block times, two blocks at one height, or two transactions at one position in a block.
+    Each row decodes alone, so only the rows together show the damage."""
+    blocks: dict[str, tuple[int, datetime]] = {}
+    heights: dict[int, str] = {}
+    slots: dict[tuple[str, int], str] = {}
+    for k, tx in txs.items():
+        place, block = places[k], tx.blockhash or ""
+        if (
+            blocks.setdefault(block, (place.height, place.block_time)) != (place.height, place.block_time)
+            or heights.setdefault(place.height, block) != block
+            or slots.setdefault((block, place.position), tx.txid) != tx.txid
+        ):
+            raise ImportRefused(_CACHE_DAMAGED.format("disagrees with itself about a block"))
 
 
 def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from `_ordered`'s loop
@@ -655,10 +681,11 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
     """Why chain event `k` (a spend's event id, or a received transaction's key) can't run at its
     ordering moment, the window's end, naming the other event, with the account it leaves out; or
     None: the moment falls on another date in the user's time zone than its block time (`chain_date`,
-    naming the previous chain event, if it is a spend); it reaches (equals or passes) an off-chain
-    stored event of an account its transaction touches (`_crossed`); or, for a spend, an event linked to
-    a coin it spends is recorded at or after it, so the coin would be spent before it arrived
-    (`_arrives_late`; ADR 0046 §3's move isn't built yet). The last two are `chain_order`."""
+    naming the chain event whose own block time set the moment, if it is a spend); it reaches (equals or
+    passes) an off-chain stored event of an account its transaction touches (`_crossed`); or, for a
+    spend, an event linked to a coin it spends is recorded at or after it, so the coin would be spent
+    before it arrived (`_arrives_late`; ADR 0046 §3's move isn't built yet). The last two are
+    `chain_order`."""
     live, taken = chained
     start, at = window
     date_moved = at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date()
@@ -688,7 +715,7 @@ def _place(tx: Tx, chain: Chain) -> ChainPlace:
     """A cached spend's place in the chain: its block's height, its position there, its block time."""
     height, position = chain.places[tx.txid]
     if tx.block_time is None:  # pragma: no cover - a confirmed, cached transaction has one
-        raise ImportRefused("the chain cache holds a transaction with no block time (T-207): sync again")
+        raise ImportRefused(_CACHE_DAMAGED.format("holds a transaction with no block time"))
     return ChainPlace(height, position, datetime.fromtimestamp(tx.block_time, UTC))
 
 
@@ -707,7 +734,7 @@ def _crossed(
     found: list[tuple[datetime, int]] = []
     for account in touched:
         rows = by_account.get(account, ())
-        for when, j in rows[bisect_left(rows, start, key=lambda r: r[0]) :]:
+        for when, j in islice(rows, bisect_left(rows, start, key=lambda r: r[0]), None):  # no copy
             if when > at:
                 break
             if j not in live:
