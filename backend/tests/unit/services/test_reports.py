@@ -6,15 +6,17 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import logging
 import re
 import sqlite3
 import tomllib
 import types
 import typing
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -22,7 +24,7 @@ import pytest
 from coinacct.domain.version import APP_VERSION
 from coinacct.services import reports as service
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import REFUSED, Ledger, Run, Unchecked, run_upto
+from coinacct.services.ledger import Ledger, Run, Unchecked, run_upto
 from coinacct.services.reports import Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
@@ -385,33 +387,122 @@ def test_storages_usd_amounts_hash_at_one_exponent_393(db: tuple[sqlite3.Connect
         )
         conn.execute("DELETE FROM event WHERE id = ?", (bought,))
     assert hashes[0] == hashes[1] == hashes[2]
-    assert service.input_hash(_run(inputs=_event(1, proceeds=D("0.00")))) != PINNED  # a zero is taken
+    assert '{"decimal":"0.00"}' in service._payload(_run(inputs=_event(1, proceeds=D("0.00"))))  # a zero
 
 
-@pytest.mark.parametrize("unhashable", [D("10"), 10.0])
-def test_an_input_the_hash_cant_take_is_the_fixed_refusal_t403(
-    db: tuple[sqlite3.Connection, Ledger], monkeypatch: pytest.MonkeyPatch, unhashable: object
-) -> None:
-    """#393: a `TypeError` from `input_hash` is the fixed refusal an engine error without an event
-    gets, on every report, never the type's or the value's text."""
-    conn, ledger = db
-    _sale(conn, ac.add_tax_account(conn, "Wallet", "self_custody"), 2025)
-    run = ledger.run()
-    # the builders don't read a txid as a number
-    bad = dataclasses.replace(run, txids={1: unhashable})  # type: ignore[dict-item]
-    monkeypatch.setattr(ledger, "run", lambda: bad)
-    reports = Reports(ledger)
-    for build in (
+def _exchange(conn: sqlite3.Connection) -> int:
+    return ac.add_tax_account(
+        conn, "Exchange", "custodial", entity_id=ac.add_entity(conn, "Exchange", "exchange")
+    )
+
+
+def _five(reports: Reports) -> list[Callable[[], service.Report[Any]]]:
+    return [
         lambda: reports.form_8949(2025),
         lambda: reports.income(2025),
         lambda: reports.summary(2025),
         lambda: reports.holdings(date(2025, 12, 31)),
         lambda: reports.audit_trail(2025),
-    ):
-        with pytest.raises(ImportRefused) as e:
+    ]
+
+
+@pytest.mark.parametrize(("unhashable", "kind"), [(D("10"), "Decimal"), (10.0, "float")])
+@pytest.mark.parametrize("where", ["time_zone", "chosen"])
+def test_an_input_the_hash_cant_take_is_the_fixed_refusal_t403(  # noqa: PLR0913, PLR0917 - the parametrized facts
+    db: tuple[sqlite3.Connection, Ledger],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    unhashable: object,
+    kind: str,
+    where: str,
+) -> None:
+    """#393, #395: an input only the hash reads, and can't take, is the hash's own fixed refusal on every
+    report, never the type's or the value's text, and is logged by the value's type name only."""
+    conn, ledger = db
+    _sale(conn, _exchange(conn), 2025)  # an exchange: a wallet's sale needs its transaction (ADR 0041)
+    run = ledger.run()
+    assert run.stale == ()  # so no builder reads `run.chosen` (the audit trail reads only stale ones)
+    # no builder reads the time zone, or a choice that isn't stale; the hash reads both
+    if where == "time_zone":
+        bad = dataclasses.replace(run, time_zone=unhashable)  # type: ignore[arg-type]
+    else:
+        bad = dataclasses.replace(run, chosen={99: ((ev.Choice("1", 1),), unhashable)})  # type: ignore[dict-item]
+    monkeypatch.setattr(ledger, "run", lambda: bad)
+    reports = Reports(ledger)
+    with monkeypatch.context() as m:  # the builders alone succeed on that run
+        m.setattr(service, "input_hash", lambda run: "0" * 64)
+        for build in _five(reports):
+            assert not isinstance(build().report, service.Blocked)
+    with pytest.raises(TypeError):
+        service.input_hash(bad)
+    for build in _five(reports):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=service.__name__), pytest.raises(ImportRefused) as e:
             build()
-        assert str(e.value) == REFUSED
+        assert str(e.value) == service.HASH_REFUSED
         assert e.value.__cause__ is None and e.value.__suppress_context__
+        assert [r.getMessage() for r in caplog.records] == [
+            f"a report was refused: its input hash can't take a {kind}"
+        ]
+    assert service.HASH_REFUSED == (
+        "this report's input can't be recorded in its input hash: please report this as a bug"
+    )
+
+
+def test_a_type_error_elsewhere_is_not_the_hashs_refusal_395(
+    db: tuple[sqlite3.Connection, Ledger], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#395: only the hash's own refusal is turned into a fixed message; any other `TypeError` is a bug
+    and propagates as itself."""
+    conn, ledger = db
+    _sale(conn, _exchange(conn), 2025)  # an exchange: a wallet's sale needs its transaction (ADR 0041)
+
+    def broken(run: Run) -> service.Settings:
+        raise TypeError("a bug")
+
+    monkeypatch.setattr(service, "settings", broken)  # read inside `input_hash` too
+    for build in _five(Reports(ledger)):
+        with pytest.raises(TypeError, match=r"^a bug$") as e:
+            build()
+        assert type(e.value) is TypeError
+
+
+@pytest.mark.parametrize(
+    ("builder", "build"),
+    [
+        ("form_8949", lambda r: r.form_8949(2025)),
+        ("income_summary", lambda r: r.income(2025)),
+        ("year_summary", lambda r: r.summary(2025)),
+        ("holdings", lambda r: r.holdings(date(2025, 12, 31))),
+        ("audit_trail", lambda r: r.audit_trail(2025)),
+    ],
+)
+def test_the_envelopes_rule_set_is_the_built_reports_395(
+    db: tuple[sqlite3.Connection, Ledger],
+    monkeypatch: pytest.MonkeyPatch,
+    builder: str,
+    build: Callable[[Reports], service.Report[Any]],
+) -> None:
+    """#395: an unblocked report's envelope names the rule set its builder figured it under, not a
+    constant beside it."""
+    conn, ledger = db
+    _sale(conn, _exchange(conn), 2025)  # an exchange: a wallet's sale needs its transaction (ADR 0041)
+    real = getattr(builders, builder)
+    monkeypatch.setattr(
+        builders, builder, lambda *a, **k: dataclasses.replace(real(*a, **k), ruleset="1999-01-01")
+    )
+    out = build(Reports(ledger))
+    assert not isinstance(out.report, service.Blocked)
+    assert out.ruleset == out.report.ruleset == "1999-01-01"
+
+
+def _tuple_samples(args: tuple[object, ...]) -> list[object]:
+    """`tuple[X, ...]`: empty, one of each sample of X, and two; a fixed-length tuple: each position's
+    every sample, with the other positions' first."""
+    if len(args) == 2 and args[1] is Ellipsis:
+        return [(), *((s,) for s in _samples(args[0])), tuple(_samples(args[0])[:1] * 2)]
+    firsts = [_samples(a)[0] for a in args]
+    return [(*firsts[:i], s, *firsts[i + 1 :]) for i, a in enumerate(args) for s in _samples(a)] or [()]
 
 
 def _samples(hint: object) -> list[object]:
@@ -425,7 +516,7 @@ def _samples(hint: object) -> list[object]:
     if origin is typing.Literal:
         return list(args)
     if origin is tuple:
-        return [(), *((s,) for s in _samples(args[0]))]
+        return _tuple_samples(args)
     samples: dict[object, list[object]] = {
         type(None): [None],
         bool: [True],
@@ -458,6 +549,13 @@ def _event_types() -> list[type]:
         else:
             pending.extend(typing.get_args(hint))
     return found
+
+
+def test_the_samples_take_each_shape_of_tuple_395() -> None:
+    """#395: a fixed-length tuple is sampled position by position, `tuple[X, ...]` at any length."""
+    assert _samples(tuple[int | None, str]) == [(1, "a"), (None, "a"), (1, "a")]
+    assert _samples(tuple[int | None, ...]) == [(), (1,), (None,), (1, 1)]
+    assert _samples(tuple[()]) == [()]
 
 
 def test_the_hash_takes_every_field_of_every_engine_event_393() -> None:
