@@ -81,6 +81,11 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await expect(page.locator("#links-panel")).toContainText(`Event ${buy}`);
     await expect(page.locator("#links-panel")).toContainText("No links.");
     await expect(page.locator("#tracing-error")).toHaveCount(0);
+    // T-105: the link fields exist only while a panel is open, so they are checked here.
+    for (const id of ["#link-txid", "#link-vout", "#link-btc"]) {
+      await expect(page.locator(id), id).toHaveAttribute("autocomplete", "off");
+      await expect(page.locator(id), id).toHaveAttribute("spellcheck", "false");
+    }
     await page.locator("#link-txid").fill("ab".repeat(31));
     await page.locator("#link-add-button").click();
     await expect(page.locator("#tracing-error")).toHaveText("A transaction id is 64 lowercase hex characters.");
@@ -165,17 +170,20 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     const blockTime = ((await opened.json()) as { block_time: number | null }).block_time;
     expect(typeof blockTime).toBe("number");
     await page.locator("#override-txid").fill(txid);
-    await page.locator("#override-at").fill(new Date(((blockTime ?? 0) + 60) * 1000).toISOString().slice(0, 16)); // minutes: `fill` takes no seconds
+    const minute = new Date(((blockTime ?? 0) + 60) * 1000).toISOString().slice(0, 16); // `fill` takes no seconds
+    await page.locator("#override-at").fill(minute);
     await page.locator("#override-set").click();
     const override = page.locator("#block-times tbody tr");
     await expect(override).toHaveCount(1);
     await expect(override.locator(".txid")).toHaveText(txid);
+    await expect(override.locator("td").nth(1)).toHaveText(new RegExp(`^${minute}:00(\\+00:00|Z)$`)); // stored as entered, in UTC
     await expect(page.locator("#tracing-error")).toHaveCount(0);
     await override.locator(".withdraw-override").click();
     await expect(page.locator("#block-times")).toHaveCount(0);
     await expect(page.locator("#tracing")).toContainText("No overrides.");
 
-    // T-105: every input in the view has autocomplete and spellcheck off, and no URL carried a txid.
+    // T-105: every input still in the view (the link fields were checked above, while open) has
+    // autocomplete and spellcheck off, and no URL carried a txid.
     const fields = await page
       .locator("#tracing input")
       .evaluateAll((inputs) =>
