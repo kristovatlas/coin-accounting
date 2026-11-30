@@ -1727,6 +1727,8 @@ def _coin_times(
             tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
             if tx is None or tx.block_time is None or not 0 <= r.vout < len(tx.outputs):
                 continue
+            if tx.confirmations < chain.confirmations:  # it blocks as `unconfirmed`, classified by no start
+                continue
             if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
                 continue  # change or a self-transfer: its coins trace from the user's own (§2)
             if (

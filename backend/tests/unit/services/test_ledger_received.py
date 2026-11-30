@@ -972,3 +972,22 @@ def test_a_coin_linked_whole_isnt_marked_by_a_tracking_start_moved_past_it_adr00
     tr.set_tracking_start(conn, chain.wallet, START, at=AT)
     run = ledger.run()
     assert [m for m in run.after_the_fact if m.kind == "tracking_start"] == []
+
+
+def test_a_coin_linked_in_part_is_marked_by_a_tracking_start_moved_past_it_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §4, #293: the part its link doesn't cover is the start's to classify, so moving the start
+    past the coin marks it (`_covered` leaves a coin linked in part out of `Traced.covered`)."""
+    conn, ledger = db
+    coin = receive(chain)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), 1_000, D("2.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(coin.split(":")[0], 0, 1_000), at=AT)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    last = run.tracing_log[-1]
+    assert [(m.kind, m.txid) for m in run.after_the_fact if m.log == last.id] == [
+        ("tracking_start", coin.split(":")[0])
+    ]

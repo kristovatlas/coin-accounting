@@ -303,7 +303,8 @@ def logged_starts(row: Logged) -> tuple[int, datetime | None, datetime | None]:
 
 
 def _digits(text: str) -> bool:
-    return text.isascii() and text.isdigit()
+    """A number as the app writes it: ASCII digits, no leading zero (a damaged `01` would match nothing)."""
+    return text.isascii() and text.isdigit() and (text == "0" or not text.startswith("0"))
 
 
 def _logged_start(text: str | None) -> datetime | None:

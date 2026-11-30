@@ -311,3 +311,41 @@ def test_a_tracking_start_row_nested_too_deep_is_refused_t408() -> None:
     )
     with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
         after_the_fact([row], chain(coin(), receipts=(receipt(),)))
+
+
+def test_a_coin_below_the_confirmation_threshold_isnt_classified_by_a_tracking_start_adr0041() -> None:
+    """It blocks as `unconfirmed` (T-207), classified by no start until it reaches the threshold."""
+    base = chain(coin(), receipts=(receipt(),))
+    assert coin().confirmations == 6
+    for threshold, marked in ((6, 1), (7, 0)):
+        c = Chain(
+            base.self_custody,
+            base.txs,
+            base.owners,
+            receipts=base.receipts,
+            zone=base.zone,
+            confirmations=threshold,
+        )
+        assert len(after_the_fact([moved_start()], c)) == marked
+
+
+@pytest.mark.parametrize(
+    ("kind", "subject"),
+    [("lot_link", f"3:{COIN}:00"), ("lot_link", f"03:{COIN}:0"), ("tracking_start", "07")],
+)
+def test_a_change_log_number_with_a_leading_zero_is_refused_t408(kind: str, subject: str) -> None:
+    """The app never writes one; `01` would silently match no output, so it is damage."""
+    row = tr.Logged(1, "2025-01-01T00:00:00+00:00", kind, subject, None, "null", "user")
+    with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
+        after_the_fact([row], chain(coin(), spend(), receipts=(receipt(),)))
+
+
+def test_the_audit_trail_doesnt_call_the_marks_it_lists_unrecorded_adr0041() -> None:
+    """The trail lists the after-the-fact records (`after_the_fact`); its not-recorded list names only
+    what it still can't show, which of its entries each record affects."""
+    from coinacct.tax.reports import NOT_RECORDED  # noqa: PLC0415 - this test only
+
+    mine = [n for n in NOT_RECORDED if "ADR 0041 §5" in n]
+    assert len(mine) == 1
+    assert "`after_the_fact`" in mine[0]
+    assert "which of the trail's entries" in mine[0]
