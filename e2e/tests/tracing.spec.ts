@@ -34,6 +34,9 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
   page,
 }) => {
   const violations = await watchCsp(page);
+  // T-105: no txid in any URL the app requests (a URL can land in the browser's history, off the volume).
+  const urls: string[] = [];
+  page.on("request", (request) => urls.push(request.url())); // the app's own API calls are checked below
   const app = await startApp();
   try {
     await page.goto(pathToFileURL(app.launchFile).href);
@@ -108,6 +111,15 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await page.locator("#links-show").click(); // still none once reopened
     await expect(page.locator("#links-panel")).toContainText("No links.");
 
+    // A malformed number clears the open panel too.
+    await page.locator("#links-event").fill("1e2");
+    await page.locator("#links-show").click();
+    await expect(page.locator("#tracing-error")).toHaveText("Enter the event's number, as the Events list shows it.");
+    await expect(page.locator("#links-panel")).toHaveCount(0);
+    await page.locator("#links-event").fill(String(buy));
+    await page.locator("#links-show").click();
+    await expect(page.locator("#links-panel")).toContainText("No links.");
+
     // Another event's number that doesn't exist: the old panel goes, so nothing can be linked to it.
     await page.locator("#links-event").fill(String(buy + 100));
     await page.locator("#links-show").click();
@@ -129,7 +141,7 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
 
     // A cached, confirmed transaction takes an override within two hours of its block's time, which
     // is listed and then withdrawn. The miner's address, imported and scanned, has one; opening it in
-    // the graph caches it. Regtest's blocks were mined moments ago, so now is within two hours.
+    // the graph caches it.
     await page.locator("#kind-addresses").check();
     await page.locator("#import-text").fill(MINED_TO);
     await page.locator("#preview-button").click();
@@ -144,10 +156,16 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     const [txid] = outpoint.split(":");
     expect(txid).toMatch(/^[0-9a-f]{64}$/);
     await page.locator("#graph-txid").fill(txid);
-    await page.locator("#graph-open").click();
+    const [opened] = await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith("/api/graph/tx") && r.request().method() === "POST"),
+      page.locator("#graph-open").click(),
+    ]);
     await expect(page.locator("#graph-panel-txid")).toHaveText(txid);
+    // The override's time comes from the cached block's own time (one minute later), never the wall clock.
+    const blockTime = ((await opened.json()) as { block_time: number | null }).block_time;
+    expect(typeof blockTime).toBe("number");
     await page.locator("#override-txid").fill(txid);
-    await page.locator("#override-at").fill(new Date().toISOString().slice(0, 19));
+    await page.locator("#override-at").fill(new Date(((blockTime ?? 0) + 60) * 1000).toISOString().slice(0, 19));
     await page.locator("#override-set").click();
     const override = page.locator("#block-times tbody tr");
     await expect(override).toHaveCount(1);
@@ -157,6 +175,14 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await expect(page.locator("#block-times")).toHaveCount(0);
     await expect(page.locator("#tracing")).toContainText("No overrides.");
 
+    // T-105: every input in the view has autocomplete and spellcheck off, and no URL carried a txid.
+    const fields = await page
+      .locator("#tracing input")
+      .evaluateAll((inputs) =>
+        inputs.map((i) => `${i.id || i.getAttribute("aria-label")}:${i.getAttribute("autocomplete")}:${i.getAttribute("spellcheck")}`),
+      );
+    for (const f of fields) expect(f, f).toMatch(/:off:false$/);
+    expect(urls.filter((u) => u.includes("/api/") && /[0-9a-f]{64}/i.test(u))).toEqual([]);
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);

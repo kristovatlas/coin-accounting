@@ -94,17 +94,22 @@ export function Tracing({ session }: { session: string }) {
     setPanel({ event: reply.id, links: reply.links });
   }
 
-  /** Open another event's links: the old panel and the add inputs go first, so a failed open never
-   * leaves the previous event's panel under the new number. */
-  async function openEvent(event: number) {
+  /** Open another event's links: the old panel and the add inputs go first (`closePanel`), so a failed
+   * open never leaves the previous event's panel under the new number. */
+  function closePanel() {
     setPanel(null);
     setLinkTxid("");
     setLinkVout("");
     setLinkBtc("");
+  }
+
+  async function openEvent(event: number) {
+    closePanel();
     await openLinks(event);
   }
 
   async function onShowLinks() {
+    closePanel(); // before validating: a refused number never leaves another event's panel open
     const id = Number(eventId);
     if (!DIGITS.test(eventId) || id < 1) {
       setError("Enter the event's number, as the Events list shows it.");
@@ -183,11 +188,13 @@ export function Tracing({ session }: { session: string }) {
               const s = startOf(w.id);
               return (
                 <tr key={w.id}>
-                  <td>{w.name}</td>
+                  <td>
+                    {w.name} (account {w.id})
+                  </td>
                   <td>{s ? s.start : "none"}</td>
                   <td>
                     <input
-                      autoComplete="off"
+                      autoComplete="off" spellCheck={false}
                       type="datetime-local"
                       step={1}
                       aria-label={`Tracking start for ${w.name} (UTC)`}
@@ -198,7 +205,11 @@ export function Tracing({ session }: { session: string }) {
                       type="button"
                       className="set-start"
                       disabled={busy || !startAt[w.id]}
-                      onClick={() => void run(() => setTrackingStart(session, w.id, utc(startAt[w.id] ?? "")))}
+                      onClick={async () => {
+                        if (await run(() => setTrackingStart(session, w.id, utc(startAt[w.id] ?? "")))) {
+                          setStartAt(({ [w.id]: _, ...rest }) => rest);
+                        }
+                      }}
                     >
                       Set
                     </button>
@@ -269,8 +280,8 @@ export function Tracing({ session }: { session: string }) {
           <fieldset id="link-add" disabled={busy}>
             <legend>Add a link</legend>
             <input autoComplete="off" id="link-txid" spellCheck={false} aria-label="Transaction id" value={linkTxid} onChange={(e) => setLinkTxid(e.target.value.trim().toLowerCase())} />
-            <input autoComplete="off" id="link-vout" inputMode="numeric" aria-label="Output number" value={linkVout} onChange={(e) => setLinkVout(e.target.value)} />
-            <input autoComplete="off" id="link-btc" inputMode="decimal" aria-label="BTC" value={linkBtc} onChange={(e) => setLinkBtc(e.target.value)} />
+            <input autoComplete="off" id="link-vout" spellCheck={false} inputMode="numeric" aria-label="Output number" value={linkVout} onChange={(e) => setLinkVout(e.target.value)} />
+            <input autoComplete="off" id="link-btc" spellCheck={false} inputMode="decimal" aria-label="BTC" value={linkBtc} onChange={(e) => setLinkBtc(e.target.value)} />
             <button id="link-add-button" type="button" onClick={() => void onAddLink()}>
               Link
             </button>
@@ -315,7 +326,7 @@ export function Tracing({ session }: { session: string }) {
       <fieldset id="override-add" disabled={busy}>
         <legend>Override a block time</legend>
         <input autoComplete="off" id="override-txid" spellCheck={false} aria-label="Transaction id" value={overrideTxid} onChange={(e) => setOverrideTxid(e.target.value.trim().toLowerCase())} />
-        <input autoComplete="off" id="override-at" type="datetime-local" step={1} aria-label="Time to use (UTC)" value={overrideAt} onChange={(e) => setOverrideAt(e.target.value)} />
+        <input autoComplete="off" spellCheck={false} id="override-at" type="datetime-local" step={1} aria-label="Time to use (UTC)" value={overrideAt} onChange={(e) => setOverrideAt(e.target.value)} />
         <button id="override-set" type="button" onClick={() => void onSetOverride()}>
           Override
         </button>
