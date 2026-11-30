@@ -465,4 +465,8 @@ def test_the_list_of_rejections_is_paged_by_id_t205(
     ],
 )
 def test_a_malformed_rejection_request_is_a_422(tag_world: TagWorld, path: str, body: dict[str, Any]) -> None:
-    assert tag_world.post(path, body).status == 422
+    reply = tag_world.post(path, body)
+    assert (reply.status, reply.json()) == (
+        422,
+        {"error": "invalid request"},
+    )  # the input never echoed (T-403)

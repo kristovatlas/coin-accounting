@@ -4,6 +4,8 @@ is or looks like a mix, or is unconfirmed. Synthetic data only."""
 
 from __future__ import annotations
 
+from collections import Counter
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -169,7 +171,7 @@ def test_suggestions_follow_the_rules_for_any_transaction_t504(
         else "queued_for_review"
         if queued
         else "looks_like_coinjoin"
-        if mixing is None and looks_like_coinjoin(outs)
+        if mixing is None and max(Counter(o for o in outs if o).values(), default=0) >= COINJOIN_EQUAL_OUTPUTS
         else None
     )
     assert found.withheld == expected
@@ -242,3 +244,16 @@ def test_past_the_limit_nothing_is_listed_only_the_reason_t205() -> None:
     at_limit = inputs[: COSPEND_LIMIT // 2]  # 1 candidate, 999 suggestions, 999 rejections: 1,999
     found = suggest_cospend(at_limit, PLAIN, None, confirmed=True, rejected=rejected)
     assert found.withheld is None and len(found.suggestions) == COSPEND_LIMIT // 2 - 1
+
+
+def test_exactly_at_the_limit_everything_is_listed_t205() -> None:
+    """Audit (M4 close): the limit itself is allowed, on both counts; mutations C4 and C5 (`>=` for `>`)
+    survived without this."""
+    stored = {f"{i:04x}": {ME: i} for i in range(COSPEND_LIMIT)}  # exactly the limit's rejections stored
+    assert suggest_cospend([MINE, STRANGER], PLAIN, None, confirmed=True, rejected=stored).withheld is None
+    # 1 candidate, 1,000 suggestions and 999 rejections shown: exactly 2,000
+    inputs = [MINE] + [CoSpendInput(f"0014{i:040x}", None, None, None) for i in range(COSPEND_LIMIT // 2)]
+    rejected = {i.script_hex or "": {ME: n} for n, i in enumerate(inputs[1 : COSPEND_LIMIT // 2], 1)}
+    found = suggest_cospend(inputs, PLAIN, None, confirmed=True, rejected=rejected)
+    assert found.withheld is None and len(found.suggestions) == COSPEND_LIMIT // 2
+    assert sum(len(s.rejected) for s in found.suggestions) == COSPEND_LIMIT // 2 - 1
