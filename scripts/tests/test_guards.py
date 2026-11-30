@@ -197,20 +197,29 @@ class MakefileOverrideTests(unittest.TestCase):
         # PR #502 review: the guard sees only the make command line, so an exported MUTANTS
         # reaches the recipe unchecked; the recipe checks each pattern itself.
         out = self.dry_run("mutation")
-        check = next(line for line in out.splitlines() if line.startswith("for w in "))
+        lines = out.splitlines()
+        check = next(line for line in lines if line.startswith("set -f; for w in "))
         codes = {}
-        for value in ("coinacct.tax.engine.*", "coinacct.tax.* coinacct.doxx.cospend.*", "",
-                      "--max-children 4096", "a b/c", "a;id", "a=b"):
+        # Run from the repository root, where `*` and `Makefil[e]` would match files if globbed:
+        # the check must see the raw words, as mutmut does.
+        for value in ("coinacct.tax.engine.*", "coinacct.tax.* coinacct.doxx.cospend.*", "", "*",
+                      "--max-children 4096", "a b/c", "a;id", "a=b", "Makefil[e]"):
             env = {"PATH": "/usr/bin:/bin", "MUTANTS": value}
-            codes[value] = subprocess.run(["/bin/bash", "-c", check], env=env, capture_output=True).returncode
-        self.assertEqual(codes["coinacct.tax.engine.*"], 0)
-        self.assertEqual(codes["coinacct.tax.* coinacct.doxx.cospend.*"], 0)
-        self.assertEqual(codes[""], 0)  # no patterns: the full run
-        for bad in ("--max-children 4096", "a b/c", "a;id", "a=b"):
+            codes[value] = subprocess.run(["/bin/bash", "-c", check], env=env, cwd=HERE.parent,
+                                          capture_output=True).returncode
+        for good in ("coinacct.tax.engine.*", "coinacct.tax.* coinacct.doxx.cospend.*", "", "*"):
+            with self.subTest(good=good):
+                self.assertEqual(codes[good], 0)  # "": no patterns, the full run
+        for bad in ("--max-children 4096", "a b/c", "a;id", "a=b", "Makefil[e]"):
             with self.subTest(bad=bad):
                 self.assertNotEqual(codes[bad], 0)
-        # and it runs before mutmut does
-        self.assertLess(out.index("for w in "), out.index("/.venv/bin/mutmut\" run"))
+        # The order: check, clear the old results, then run mutmut with globbing off.
+        run = next(i for i, line in enumerate(lines) if "/.venv/bin/mutmut\" run" in line)
+        clear = next(i for i, line in enumerate(lines) if line.startswith("rm -rf ") and line.endswith("/mutants\""))
+        self.assertLess(lines.index(check), clear)
+        self.assertLess(clear, run)
+        self.assertTrue(lines[run].startswith("set -f; "))
+        self.assertIn("toolchain.py verify bitcoind", out)
 
     def test_install_targets_are_wired_to_the_approval_gate_and_the_verifier(self):
         # Round 5: removing either prerequisite must fail a test (ENGINEERING §3.5).

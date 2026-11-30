@@ -62,11 +62,9 @@ pythonpath = ["backend", "e2e"]
 # target. The import root is backend/, so mutants are named like
 # `coinacct.tax.engine.x_figure__mutmut_1`, and only tax/ and doxx/ are mutated. tax/rules/ is
 # listed too, in case the pattern match stops at a `/` (those are §3.4's box-selection rules).
-# The tests are the unit tests: §3.4 allows unit and integration tests, and the integration tests
-# need a regtest bitcoind for every mutant.
-source_paths = ["backend/"]
-only_mutate = ["backend/coinacct/tax/*", "backend/coinacct/tax/rules/*", "backend/coinacct/doxx/*"]
-pytest_add_cli_args_test_selection = ["backend/tests/unit"]
+# The tests are the unit and integration tests (§3.4); the integration tests need the regtest
+# bitcoind, which the target checks for. mutmut runs only the tests that reach each mutant.
+pytest_add_cli_args_test_selection = ["backend/tests/unit", "backend/tests/integration"]
 # Plugin autoloading is off (Makefile: PYTEST_DISABLE_PLUGIN_AUTOLOAD), so name the one we use.
 pytest_add_cli_args = ["-p", "hypothesis.extra.pytestplugin"]
 

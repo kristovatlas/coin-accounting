@@ -225,15 +225,18 @@ test: require-toolchain ## Run the backend tests with coverage (socket guard on;
 
 .PHONY: mutation
 mutation: require-toolchain ## Mutation-test tax/ and doxx/ with mutmut (ENGINEERING §3.4; config in pyproject.toml). Limit a run: MUTANTS='coinacct.tax.engine.* coinacct.doxx.cospend.*'
-	@[ -x "$(ROOT)/.venv/bin/mutmut" ] || { echo "mutmut isn't installed: run 'make bootstrap' (the dev group; not on Intel Macs, ADR 0049)." >&2; exit 1; }
+	@[ -x "$(ROOT)/.venv/bin/mutmut" ] || { echo "mutmut isn't installed: run 'make bootstrap' (the dev group)." >&2; exit 1; }
+	@# The integration tests run too (§3.4: unit and integration tests); they need the regtest bitcoind.
+	@"$(SYS_PYTHON)" scripts/toolchain.py verify bitcoind >/dev/null || { echo "Run 'make test-tools' first: the integration tests need the pinned regtest bitcoind." >&2; exit 1; }
 	@# MUTANTS is a space-separated list of mutmut name patterns: module-name characters and `*`
 	@# only, so no word can be a mutmut option. Checked here as well as by the agent guard, which
 	@# sees only the make command line (an exported MUTANTS would bypass it).
-	@for w in $$MUTANTS; do case "$$w" in *[!A-Za-z0-9._*]*|"") echo "MUTANTS: each pattern may hold only letters, digits, '.', '_' and '*'" >&2; exit 1;; esac; done
+	@set -f; for w in $$MUTANTS; do case "$$w" in *[!A-Za-z0-9._*]*|"") echo "MUTANTS: each pattern may hold only letters, digits, '.', '_' and '*'" >&2; exit 1;; esac; done
 	@# mutmut re-tests a mutant only when its function changes, not when the tests do, so a kept
 	@# mutants/ could report stale kills or survivors: every run starts fresh (gitignored).
 	rm -rf "$(ROOT)/mutants"
-	@# `set -f`: the patterns are mutant names, not file names, so the shell mustn't glob them.
+	@# `set -f` (here and in the check): the patterns are mutant names, not file names, so the shell
+	@# mustn't glob them; the check sees exactly the words mutmut gets.
 	set -f; "$(ROOT)/.venv/bin/mutmut" run $$MUTANTS
 	"$(ROOT)/.venv/bin/mutmut" results
 
