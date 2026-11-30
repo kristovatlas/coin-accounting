@@ -139,6 +139,39 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(page.locator("#planner-suppressed")).toHaveCount(0);
     await expect(row.locator(".planner-link", { hasText: "received from them" })).toHaveClass(/planner-certain/);
     await expect(row.locator(".planner-removed")).toHaveCount(0);
+
+    // The other override (ADR 0010): "someone else can link this" adds a certain link, set by the user,
+    // which spreads by reuse to the address's other coins (T-511). The owner list is read when the view
+    // opens, so the page is reloaded (the session stays in this tab) after the employer is added.
+    const employer = await page.evaluate(async () => {
+      const response = await fetch("/api/entities", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name: "An employer", kind: "employer" }),
+      });
+      return response.status;
+    });
+    expect(employer).toBe(201);
+    await page.reload();
+    await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
+    await expect(row).toHaveCount(1);
+    await row.getByLabel("Who can link this coin").selectOption({ label: "An employer" });
+    await row.locator(".planner-add-link button").click();
+    await expect(page.locator("#planner-overrides li")).toContainText(`${outpoint}: An employer can link it`);
+    const added = row.locator(".planner-link", { hasText: "set by you" });
+    await expect(added).toHaveCount(1);
+    await expect(added).toContainText("An employer");
+    await expect(added).toHaveClass(/planner-certain/);
+    await expect(added.locator(".planner-remove-link")).toHaveCount(0); // undone from the overrides list only
+    const spread = page.locator("#sell-planner .planner-link", { hasText: "at an address that holds a coin they can link" });
+    await expect(spread.filter({ hasText: "An employer" }).first()).toHaveClass(/planner-certain/);
+    await expect(page.locator("#planner-edit-error")).toHaveCount(0);
+    await page.locator("#planner-overrides .planner-undo-override").click();
+    await expect(page.locator("#planner-overrides")).toHaveCount(0);
+    await expect(page.locator("#sell-planner .planner-link", { hasText: "An employer" })).toHaveCount(0);
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);
