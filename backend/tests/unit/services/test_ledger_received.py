@@ -775,3 +775,69 @@ def test_a_moved_arrival_covers_its_part_before_the_rest_draws_293(
     run = ledger.run()
     assert run.unchecked == () and run.blocking == ()
     assert [(d.received, d.lot, d.sats) for d in run.result.draws] == [(f"rx{coin}", str(pooled), 1_000)]
+
+
+def _bought(conn: sqlite3.Connection, chain: Chain, sats: int, link_sats: int, vout: int = 0) -> int:
+    """A buy recorded a minute before its coin's block, linked to output `vout` for `link_sats`."""
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), sats, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(h(50), vout, link_sats), at=AT)
+    return buy
+
+
+def test_a_pool_short_of_a_coins_uncovered_part_leaves_a_placeholder_of_that_part_t509(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The pool holds 400 of the 1,000 uncovered sats: the placeholder is the other 600, never the coin's
+    whole value."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain, 400)
+    coin = receive(chain, sats=3_000)
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert sum(d.sats for d in run.result.draws) == 400
+    assert UnknownBasis(f"rx{coin}@@placeholder") in run.blocking
+    assert [p.sats for p in run.result.placeholders] == [600]
+
+
+def test_a_partly_linked_coin_below_the_confirmation_threshold_blocks_its_wallet_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """As a receipt now, its transaction's checks apply to it (ADR 0041 §5, T-207)."""
+    conn, ledger = db
+    receive(chain, height=Chain.TIP_HEIGHT, sats=3_000)
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert UncheckedCoin(chain.wallet, h(50), "unconfirmed") in run.unchecked
+    assert received(run) == []
+
+
+def test_a_partly_linked_output_the_scan_didnt_record_blocks_as_unscanned_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Judged by its cached value: the scan recorded output 0 but not output 1 (a script added after it
+    passed that block), which a link covers only in part. It blocks rather than hold no lot."""
+    conn, ledger = db
+    second = "0014" + "55" * 20
+    ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)))
+    _bought(conn, chain, 1_000, 1_000, vout=1)
+    run = ledger.run()
+    assert UncheckedCoin(chain.wallet, h(50), "unscanned_output") in run.unchecked
+
+
+def test_links_over_a_coins_value_leave_it_to_its_arrivals_which_block_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Links of 2,000 + 2,000 on a 3,000-sat coin: covered (over), so no receipt; the links block."""
+    conn, ledger = db
+    receive(chain, sats=3_000)
+    _bought(conn, chain, 2_000, 2_000)
+    second = _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert received(run) == []
+    assert [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)] == [
+        (str(second), "bad_link")
+    ]

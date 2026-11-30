@@ -80,21 +80,24 @@ run (THREAT_MODEL T-501, T-507, T-508).
 
   - **coins received from outside** (§4, `_receipts`): every output the chain sync saw paying a traced
     wallet's script (`Receipt`) whose transaction spends none of the user's coins goes to the engine as
-    `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so it draws from the
-    wallet's pool if it arrived before the tracking start (judged by its block time, §2) and blocks otherwise
-    (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that blocks. Left out: a wallet
-    without a start (it blocks already), a linked output (its arrival brings its lots, moved to just before
-    its transaction where it is recorded after it, ADR 0046 §3, `_moves`; spending a part its links don't
-    cover blocks, `uncovered`), and a zero-value output. A transaction the cache can't vouch for yet (not
-    cached in the sync's block, not positioned, or not paying what the sync recorded), one below the
-    confirmation threshold (ADR 0041 §5), a wallet with a method tracing doesn't support (§3), two identical
-    outputs to the wallet, or a crossing (of its own wallet's events only) or date change blocks
-    (`UncheckedCoin`), and the wallet is left out. A provably unspendable output is burned, never a coin. Not
-    yet checked: that the chain sync's scan reaches the reference tip for every script of the wallet; a coin
-    in a range not scanned yet isn't seen until it is (#465).
+    `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so it draws from
+    the wallet's pool if it arrived before the tracking start (judged by its block time, §2) and blocks
+    otherwise (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that blocks. Left out: a
+    wallet without a start (it blocks already), an output its links cover whole (its arrival brings its
+    lots, moved to just before its transaction where it is recorded after it, ADR 0046 §3, `_moves`), and a
+    zero-value output. An output its links cover only in part goes to the engine whole: the engine takes the
+    linked sats from the arrivals' lots, and the rest draws or blocks as an unlinked coin's (#293). Not
+    passed: such a coin from a transaction spending the user's own coins (from a wallet left out of the run,
+    whose spend blocks already); spending its part blocks as `uncovered`. A transaction the cache can't
+    vouch for yet (not cached in the sync's block, not positioned, or not paying what the sync recorded),
+    one below the confirmation threshold (ADR 0041 §5), a wallet with a method tracing doesn't support (§3),
+    two identical outputs to the wallet, or a crossing (of its own wallet's events only) or date change
+    blocks (`UncheckedCoin`), and the wallet is left out. A provably unspendable output is burned, never a
+    coin. Not yet checked: that the chain sync's scan reaches the reference tip for every script of the
+    wallet; a coin in a range not scanned yet isn't seen until it is (#465).
 
-  Not yet passed: wallet transactions no stored event names (a consolidation, or an unrecorded
-  spend); a spend of a coin one made blocks as `uncovered`.
+  - **wallet transactions no stored event names** (§2, `_unnamed`): a consolidation, or an unrecorded
+    spend, goes to the engine as a wallet transaction with no leaving event.
 
 The engine refuses input it can't use (`EngineError`); the run then stops with a fixed message naming
 the event when the refusal names one (`refused`), which the API shows as a 422.
@@ -600,14 +603,20 @@ class _Receipt:
 
 def _covered(chain: Chain, links: Mapping[int, Sequence[Linked]]) -> set[str]:
     """The linked outputs their links cover whole (links over a coin's value block as bad links): their
-    arrivals account for them. One the sync recorded that its links cover only in part is left out, to
-    be checked and passed as a receipt (§4, #293)."""
+    arrivals account for them. One its links cover only in part is left out, to be checked and passed as
+    a receipt (§4, #293), judged by its cached copy's value, else by the sync's row: so a partly linked
+    output the scan hasn't recorded blocks its transaction as `unscanned_output`."""
     cover: dict[str, int] = {}
     for held in links.values():
         for h in held:
             cover[h.link.outpoint] = cover.get(h.link.outpoint, 0) + h.link.sats
-    part = {f"{r.txid}:{r.vout}" for r in chain.receipts if 0 < cover.get(f"{r.txid}:{r.vout}", 0) < r.sats}
-    return set(cover) - part
+    value = {f"{r.txid}:{r.vout}": r.sats for r in chain.receipts}
+    for outpoint in cover:
+        txid, _, vout = outpoint.partition(":")
+        copies = chain.txs.get(txid, ())
+        if len(copies) == 1 and vout.isdigit() and int(vout) < len(copies[0].outputs):
+            value[outpoint] = copies[0].outputs[int(vout)].sats
+    return {o for o, n in cover.items() if o not in value or n >= value[o]}
 
 
 def _receipts(
