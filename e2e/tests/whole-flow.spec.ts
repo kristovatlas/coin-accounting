@@ -95,7 +95,7 @@ test("a descriptor is imported, a transaction opened and tagged, and a timely sa
     await expect(starts).toHaveCount(2);
     for (const name of ["Cold wallet", "Miner"]) {
       const wallet = starts.filter({ hasText: name });
-      await wallet.getByLabel(`Tracking start for ${name} (UTC)`).fill("2024-01-01T00:00:00");
+      await wallet.getByLabel(`Tracking start for ${name} (UTC)`).fill("2024-01-01T00:00");
       await wallet.locator(".set-start").click();
       await expect(wallet.locator("td").nth(1)).toHaveText(/^2024-01-01T00:00:00/);
     }
