@@ -85,6 +85,8 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
   if (reason === "no_transaction")
     return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again.`;
+  if (reason === "no_txid")
+    return `Event ${event} spends from a coin-traced wallet but names no transaction. Enter its transaction ID.`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
 }
 
@@ -96,12 +98,14 @@ const DATE_PUSHED = (what: string, by?: string) =>
 function receivedTx(account: number, txid: string, reason: string, other?: number, otherTxid?: string): string {
   const tx = `Transaction ${txid}, paying wallet account ${account},`;
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
+  if (reason === "cache_mismatch")
+    return `${tx} is cached in a form that contradicts what the chain sync recorded, which syncing again can't mend. Remove the chain cache from your data, then sync again.`;
   if (reason === "unconfirmed")
     return `${tx} has fewer confirmations than your threshold. Wait for more blocks, then sync again.`;
   if (reason === "other_method")
-    return `${tx} pays a wallet whose standing method isn't oldest-first or whole-wallet FIFO, which coin tracing doesn't support yet.`;
+    return `${tx} pays a wallet whose standing method isn't oldest-first or whole-wallet FIFO, which coin tracing doesn't support yet. Record and link each coin it received, or change the wallet's standing method.`;
   if (reason === "identical_outputs")
-    return `${tx} pays it two outputs of the same value and script, so which one takes which lots can't be told apart.`;
+    return `${tx} pays it two outputs of the same value and script, so which one takes which lots can't be told apart. Record each of these coins (where it came from) and link it.`;
   if (reason === "chain_order" && other !== undefined)
     return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time. Correct that event's timestamp.`;
   if (reason === "chain_date" && other !== undefined)

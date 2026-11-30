@@ -761,4 +761,5 @@ def test_the_audit_trail_shows_a_received_coins_pool_draws_adr0041(world: World)
         700,
     )
     assert coin["draws"] == [{"lot": str(pooled), "sats": 700, "outpoint": f"{tx.txid}:0"}]
+    assert coin["txid"] == tx.txid  # its outpoint's transaction, not "none recorded"
     assert out["pool"] == []

@@ -1196,7 +1196,10 @@ def _movement(m: Any) -> dict[str, Any]:
         "dropped_at": None if m.dropped_at is None else m.dropped_at.isoformat(),
         "ignored_by_automatic": m.ignored_by_automatic,  # automatic mode didn't use it (ADR 0021 §1)
         "standing_order": m.standing_order,  # FIFO was the account's standing order, not the fallback
-        "txid": m.txid,
+        # a received coin's is its outpoint's: it names no stored event, so the run lists none for it
+        "txid": m.event.outpoint.rsplit(":", 1)[0]
+        if isinstance(m.event, report_service.Received)
+        else m.txid,
     }
 
 

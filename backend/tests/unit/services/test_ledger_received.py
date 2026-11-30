@@ -201,6 +201,22 @@ def test_a_receipt_below_the_confirmation_threshold_blocks_its_wallet_adr0041(
     assert run.unchecked == (UncheckedCoin(chain.wallet, h(50), "unconfirmed"),)
 
 
+@pytest.mark.parametrize("output", ["zero", "unspendable"])
+def test_an_unconfirmed_transaction_paying_the_wallet_no_coin_doesnt_block(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, output: str
+) -> None:
+    """A zero-value or provably unspendable output on its script is no coin (§3): with nothing to trace,
+    its confirmations don't matter."""
+    conn, ledger = db
+    script = WALLET_SCRIPT
+    if output == "unspendable":  # the wallet's script is an OP_RETURN one: its outputs are burned
+        script = "6a" + "00" * 20
+        conn.execute("UPDATE address SET script_hex = ? WHERE script_hex = ?", (script, WALLET_SCRIPT))
+    paid = TxOut(0 if output == "zero" else 500, script, KEYHASH if output == "zero" else "nulldata")
+    receive(chain, height=Chain.TIP_HEIGHT, script=script, outputs=(paid, TxOut(8_000, STRANGER, KEYHASH)))
+    assert not [u for u in ledger.run().unchecked if isinstance(u, UncheckedCoin)]
+
+
 def test_a_receipt_at_the_confirmation_threshold_runs(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
@@ -226,7 +242,7 @@ def test_two_activity_rows_for_one_output_block_its_wallet_t207(
         conn.execute("UPDATE activity SET n = 1 WHERE txid = ? AND n = 0", (h(50),))
         row = cc.Activity("receive", WALLET_SCRIPT, h(50), 0, 2_000, h(10_120), 120)
     cc.put_activity(conn, [row], chain.tip)
-    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "no_transaction"),)
+    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "cache_mismatch"),)
 
 
 def test_two_identical_outputs_to_the_wallet_block_adr0041(
@@ -290,19 +306,25 @@ def test_a_wallet_without_a_tracking_start_passes_no_receipts(
     assert not [u for u in run.unchecked if not isinstance(u, Unchecked)]
 
 
-@pytest.mark.parametrize("damage", ["block", "sats", "script"])
+@pytest.mark.parametrize("damage", ["block", "height", "sats", "script"])
 def test_a_receipt_the_cached_copy_doesnt_bear_out_blocks_its_wallet_t207(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, damage: str
 ) -> None:
     """The sync recorded the coin in another block than the cached copy's (a reorg the cache hasn't
-    caught up with), or the copy doesn't pay the account what the sync recorded: no_transaction."""
+    caught up with), or the copy doesn't pay the account what the sync recorded: a cached copy never
+    changes, so no sync mends it (`cache_mismatch`, T-408)."""
     conn, ledger = db
     receive(chain)
-    column = {"block": "blockhash = ?", "sats": "sats = ?", "script": "script_hex = ?"}[damage]
-    value: object = {"block": h(77), "sats": 1_999, "script": OTHER_SCRIPT}[damage]
+    column = {
+        "block": "blockhash = ?",
+        "height": "height = ?",
+        "sats": "sats = ?",
+        "script": "script_hex = ?",
+    }[damage]
+    value: object = {"block": h(77), "height": 121, "sats": 1_999, "script": OTHER_SCRIPT}[damage]
     conn.execute(f"UPDATE activity SET {column} WHERE txid = ?", (value, h(50)))  # noqa: S608 - a fixed column
     blocked = chain.other if damage == "script" else chain.wallet  # the row now names the other wallet's
-    assert ledger.run().unchecked == (UncheckedCoin(blocked, h(50), "no_transaction"),)
+    assert ledger.run().unchecked == (UncheckedCoin(blocked, h(50), "cache_mismatch"),)
 
 
 def test_a_receipt_pushed_onto_another_date_blocks_adr0046(
@@ -437,6 +459,35 @@ def test_a_receipt_into_a_wallet_with_an_unsupported_method_blocks_it_adr0041(
     conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.wallet,))
     receive(chain)
     assert UncheckedCoin(chain.wallet, h(50), "other_method") in ledger.run().unchecked
+
+
+def test_a_receipt_into_a_wallet_with_an_unsupported_method_blocks_it_without_a_tracking_start_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The method, not the tracking start, decides it (§3)."""
+    conn, ledger = db
+    conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.wallet,))
+    tr.clear_tracking_start(conn, chain.wallet, at=AT)
+    receive(chain)
+    assert UncheckedCoin(chain.wallet, h(50), "other_method") in ledger.run().unchecked
+
+
+@pytest.mark.parametrize("how", ["self-transfer", "linked"])
+def test_a_receipt_into_a_wallet_with_an_unsupported_method_that_isnt_from_outside_doesnt_block_on_it(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, how: str
+) -> None:
+    """A self-transfer's output (its leaving event's checks cover it), or a coin linked to an arrival
+    (the arrival blocks as `other_method` already): no `UncheckedCoin` for it."""
+    conn, ledger = db
+    conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.wallet,))
+    if how == "self-transfer":
+        receive(chain, spends=TxOut(9_000, OTHER_SCRIPT, KEYHASH))
+    else:
+        coin = receive(chain)
+        buy = ev.add_event(conn, ev.Event("buy", chain.wallet, ARRIVED, 2_000, D("5.00")), at=AT)
+        tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+        assert coin == f"{h(50)}:0"
+    assert not [u for u in ledger.run().unchecked if isinstance(u, UncheckedCoin)]
 
 
 def test_a_provably_unspendable_output_isnt_a_received_coin_adr0041(
