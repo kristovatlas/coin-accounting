@@ -156,6 +156,8 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       return response.status;
     });
     expect(employer).toBe(201);
+    // the reload starts a new document, with a new `__csp`: check the first one's events before it
+    expect(await violations()).toEqual([]);
     await page.reload();
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
     await expect(row).toHaveCount(1);

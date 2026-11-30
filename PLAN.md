@@ -152,7 +152,7 @@ Amounts are integer sats. Fiat is `Decimal`, stored as a string with a currency 
   - Each import is assigned to an entity (default "me"), a tax account, and wallet client(s).
 - **Discovery:** scan each imported script or descriptor with `scanblocks` (batched into as few scans as possible) to get all funding and spending txs. Those are cached, and owned UTXOs (current and historical) are derived.
 - **Third-party tags** work the same way (e.g. an employer's address). Suggestion engine:
-  - **Common-input heuristic:** addresses co-spent with a tagged address are suggested as the same entity. This is suppressed for txs the user flags `mixing` (CoinJoin/PayJoin-like). A tx with many equal-value outputs and someone else's input is detected as a likely mix: no co-spend suggestion is made through it, and the user is asked to flag it.
+  - **Common-input heuristic:** addresses co-spent with a tagged address are suggested as the same entity. This is suppressed for txs the user flags `mixing` (CoinJoin/PayJoin-like). A tx nobody flagged with three or more outputs of one non-zero value gets no co-spend suggestion; one that also spends someone else's coin is offered to the user as a likely mix to flag.
   - A tx that pays the user from a tagged cluster produces a suggested event (e.g. `income` from Employer).
   - Suggestions are never auto-applied. The user accepts or rejects each one, rejections are remembered, and the tag records its provenance.
 
@@ -416,7 +416,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
    - **Suggested events:** receipt suggestions are a read-only list in the sell planner; none becomes an event, or can be accepted or rejected, and there is no suggestions inbox (#493). Whether v1 needs them awaits the owner's decision; closing M4 with this gap needs the owner's approval.
    - **Stored doxx tags:** doxx sets are computed on every plan, not stored as PLAN §2's `doxx_tag`; only the user's overrides are stored (`doxx_override`, m0017).
 
-   **Test audit** (ENGINEERING §3.5; first pass by AI, recorded on PR #492 for the human's approval): weak tests strengthened or deleted, and a manual mutation sample of `doxx/` (22 mutants: 16 killed, 2 equivalent, 4 survivors now killed by new tests). ENGINEERING §3.4's full `mutmut` run before a milestone closes can't run: `mutmut` isn't set up (#499), so closing M4 on the manual sample needs the owner's exception.
+   **Test audit** (ENGINEERING §3.5; first pass by AI, recorded on PR #492 for the human's approval): weak tests strengthened or deleted, and a manual mutation sample of `doxx/` (22 mutants: 16 killed, 2 equivalent, listed with their reasons in `backend/tests/mutation-exclusions.md`, 4 survivors now killed by new tests). ENGINEERING §3.4's full `mutmut` run before a milestone closes can't run: `mutmut` isn't set up (#499), so closing M4 on the manual sample needs the owner's exception.
 
    **E2E exceptions, for the human's approval:** these user-visible M4 paths have no E2E yet, because the regtest harness mines to one script only and makes no wallet spends (#411): accepting, rejecting and undoing a co-spend suggestion; auto-detected mixing; inferred, heuristic, paid-to and change links in the planner; and its receipt suggestions. Their logic is covered by unit and API tests.
 
