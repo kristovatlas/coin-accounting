@@ -624,6 +624,50 @@ def test_a_linked_output_isnt_checked_as_a_receipt_adr0041(
     assert not [u for u in ledger.run().unchecked if isinstance(u, UncheckedCoin)]
 
 
+def test_a_receipt_queued_before_m0019_still_blocks_t506(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Queued unmarked (before m0019), then mined again and recorded again: the run draws on it, so it
+    blocks."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(chain)
+    conn.execute("INSERT INTO review_queue (txid) VALUES (?)", (h(50),))
+    assert ledger.run().reorged_txids == (h(50),)
+
+
+def test_a_self_spends_output_the_scan_hasnt_recorded_isnt_a_receipt_gap_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """It spends another of the user's wallets' coins: no receipt from outside, and the spend's outputs
+    come from the transaction, so an output the scan hasn't recorded misses no coin."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    second = "0014" + "55" * 20
+    ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    receive(
+        chain,
+        spends=TxOut(9_000, OTHER_SCRIPT, KEYHASH),
+        outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)),
+    )
+    assert not [u for u in ledger.run().unchecked if isinstance(u, UncheckedCoin) and u.txid == h(50)]
+
+
+def test_a_burned_output_the_scan_hasnt_recorded_isnt_a_receipt_gap_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A provably unspendable output on one of the wallet's scripts is never a coin (§3): no row needs
+    to record it."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    burn = "6a" + "55" * 20
+    ac.add_addresses(conn, [(burn, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    pool(chain)
+    receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, burn, "nulldata")))
+    assert not [u for u in ledger.run().unchecked if isinstance(u, UncheckedCoin)]
+
+
 def cc_tip(height: int) -> Tip:
     """The block at `height` on the cached chain, as a fork point."""
     return Tip(h(10_000 + height), height)
