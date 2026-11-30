@@ -26,6 +26,7 @@ from coinacct.storage.migrations import (
     m0015_confirmations,
     m0016_suggestion_rejections,
     m0017_doxx_overrides,
+    m0018_block_position,
 )
 
 STEPS: Final[tuple[tuple[int, str], ...]] = (
@@ -46,4 +47,5 @@ STEPS: Final[tuple[tuple[int, str], ...]] = (
     (15, m0015_confirmations.SQL),
     (16, m0016_suggestion_rejections.SQL),
     (17, m0017_doxx_overrides.SQL),
+    (18, m0018_block_position.SQL),
 )

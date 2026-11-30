@@ -45,6 +45,13 @@ def h(n: int) -> str:
 
 
 LINKED, SPEND, SALE, UNLINKED_BUY = h(1), h(2), h(5), h(6)
+COINBASE = f"{9_999:064x}"  # each fake block's first transaction
+
+
+def listed(blockhash: str, known: dict[str, Any]) -> list[str]:
+    """A fake block's txids, as `getblock <hash> 1` lists them: its coinbase first, then the known
+    transactions confirmed in it, by txid."""
+    return [COINBASE, *sorted(t for t, x in known.items() if isinstance(x, Tx) and x.blockhash == blockhash)]
 
 
 def tx(txid: str, *, height: int | None = 400, spent: bool = True) -> Tx:
@@ -101,6 +108,9 @@ class TxNode(Node):
         self.known = known
 
     def call(self, method: str, params: Any = ()) -> Any:
+        if method == "getblock":
+            self.calls.append((method, params))
+            return {"hash": params[0], "confirmations": 1, "tx": listed(params[0], self.known)}
         if method != "getrawtransaction":
             return super().call(method, params)
         self.calls.append((method, params))
@@ -144,6 +154,7 @@ class FakeChain:
         monkeypatch.setattr(reorg, "node_tip", self.node_tip)
         monkeypatch.setattr(txs, "fetch_tx", self.fetch_tx)
         monkeypatch.setattr(txs, "fill_prevouts", self.fill_prevouts)
+        monkeypatch.setattr(txs, "block_txids", self.block_txids)
 
     def node_tip(self, rpc: Any) -> Tip:
         self.calls.append("node_tip")
@@ -156,6 +167,10 @@ class FakeChain:
         if isinstance(found, Exception):
             raise found
         return found
+
+    def block_txids(self, rpc: Any, blockhash: str) -> tuple[str, ...]:
+        self.calls.append(f"block {blockhash}")
+        return tuple(listed(blockhash, {**self.known, **self.filled}))
 
     def fill_prevouts(self, rpc: Any, t: Tx) -> Tx:
         self.calls.append(f"fill {t.txid}")
@@ -194,10 +209,14 @@ def test_the_named_txids_are_a_self_custody_accounts_leaving_events_and_every_li
 def test_a_transaction_already_cached_isnt_asked_for_again(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """It isn't fetched again; only its position in its block, which the cache doesn't hold yet, is
+    asked for (ADR 0046 §5)."""
     chain = FakeChain(monkeypatch)
     cc.put_tx(conn, tx(LINKED), 400, TIP)
-    assert cache_named(NO_RPC, conn) == NamedTxs(cached=1)
+    assert cache_named(NO_RPC, conn) == NamedTxs(cached=1, positioned=1)
     assert chain.fetched() == [SPEND]
+    assert (cc.position(conn, LINKED, bh(400)), cc.position(conn, SPEND, bh(450))) == (1, 1)
+    assert cache_named(NO_RPC, conn) == NamedTxs()  # nothing left to ask
 
 
 def test_a_copy_cached_without_spent_outputs_is_asked_for_again_and_completed_t508(
@@ -206,11 +225,11 @@ def test_a_copy_cached_without_spent_outputs_is_asked_for_again_and_completed_t5
     """A copy the graph view cached as Core sent it, missing a spent output, is one the ledger can't
     use (`Tx.whole`): the sync asks for it again and completes the row in place (`put_tx`)."""
     cc.put_tx(conn, tx(LINKED, spent=False), 400, TIP)
-    cc.put_tx(conn, tx(SPEND, height=450), 450, TIP)  # whole: not asked for
-    assert named_txids(conn) == [LINKED]
+    cc.put_tx(conn, tx(SPEND, height=450), 450, TIP)  # whole: not fetched, only placed in its block
+    assert named_txids(conn) == [LINKED, SPEND]
     node = TxNode(TIP_HEIGHT, {LINKED: tx(LINKED), SPEND: tx(SPEND, height=450)})
     result = chain_sync.sync(node, conn, [])
-    assert result.named == NamedTxs(cached=1)
+    assert result.named == NamedTxs(cached=1, positioned=1)
     assert [p[0] for m, p in node.calls if m == "getrawtransaction"] == [LINKED]
     assert whole(conn, LINKED) and cc.cached_txs(conn, LINKED) == [tx(LINKED)]
     assert named_txids(conn) == []
@@ -223,6 +242,8 @@ def test_a_cached_coinbase_isnt_asked_for_again(conn: sqlite3.Connection) -> Non
     coinbase = Tx(t.txid, t.blockhash, t.confirmations, t.block_time, (TxIn(None, 0xFFFFFFFF),), t.outputs)
     assert coinbase.coinbase and not coinbase.whole
     cc.put_tx(conn, coinbase, 400, TIP)
+    assert named_txids(conn) == [LINKED, SPEND]  # its position isn't known yet
+    cc.put_position(conn, LINKED, bh(400), 0, TIP)
     assert named_txids(conn) == [SPEND]
 
 
@@ -455,12 +476,14 @@ def node_with_parents(n: int) -> TxNode:
 
 def test_the_node_calls_counted_are_the_ones_chain_makes_t205(conn: sqlite3.Connection) -> None:
     """Through the real `chain/` code: the initial tip read (three calls), and for each transaction one
-    fetch, one per distinct parent filled in, and a three-call tip read. The budget counts exactly
-    these, so a step never makes more than `MAX_CALLS`."""
+    fetch, one per distinct parent filled in, a three-call tip read, and one `getblock` for its block's
+    position list (ADR 0046 §5). The budget counts exactly these, so a step never makes more than
+    `MAX_CALLS`."""
     assert MAX_CALLS == 1_000
     node = node_with_parents(10)
-    assert cache_named(node, conn, calls=3 + 4 + 14) == NamedTxs(cached=2)
-    assert len(node.calls) == 3 + 4 + 14
+    assert cache_named(node, conn, calls=3 + 5 + 15) == NamedTxs(cached=2)
+    assert len(node.calls) == 3 + 5 + 15
+    assert [m for m, _ in node.calls].count("getblock") == 2  # blocks 400 and 450
     assert whole(conn, SPEND)
 
 
@@ -470,9 +493,9 @@ def test_spent_output_fetches_that_dont_fit_end_the_step_for_the_next_sync_t205(
     """A transaction whose parents don't fit in what's left of the budget isn't filled in: the step
     ends there, within the budget, and asks for another sync; with a whole budget it is cached."""
     node = node_with_parents(10)
-    first = cache_named(node, conn, calls=20)  # 3 + 4 for LINKED, then 1 + 10 + 3 > 13 left
+    first = cache_named(node, conn, calls=20)  # 3 + 5 for LINKED, then 1 + 10 + 3 > 12 left
     assert first == NamedTxs(cached=1, left=1) and first.more
-    assert len(node.calls) == 3 + 4 + 1 <= 20
+    assert len(node.calls) == 3 + 5 + 1 <= 20
     assert [p[0] for m, p in node.calls if m == "getrawtransaction"] == [LINKED, SPEND]  # no parent
     assert cc.cached_txs(conn, SPEND) == []
     second = cache_named(node, conn, calls=20)
@@ -608,3 +631,78 @@ def test_a_raw_sqlite_error_caching_a_transaction_doesnt_fail_the_sync_t201(
     with caplog.at_level(logging.WARNING):
         assert cache_named(NO_RPC, conn) == NamedTxs(left=2, stopped=True)
     assert "SQLITE_FULL" in caplog.text and LINKED not in caplog.text and "disk" not in caplog.text
+
+
+# --- Positions in the block (ADR 0046 §5) -------------------------------------------------------------
+
+
+def test_each_cached_transaction_gets_its_position_and_one_block_is_asked_once(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain = FakeChain(monkeypatch)
+    chain.known[SPEND] = tx(SPEND)  # in block 400 too
+    assert cache_named(NO_RPC, conn) == NamedTxs(cached=2)
+    assert [c for c in chain.calls if c.startswith("block ")] == [f"block {bh(400)}"]  # once for both
+    assert (cc.position(conn, LINKED, bh(400)), cc.position(conn, SPEND, bh(400))) == (1, 2)
+    assert named_txids(conn) == []
+
+
+def test_a_block_that_left_the_active_chain_gives_no_position_t207(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain = FakeChain(monkeypatch)
+
+    def stale(rpc: Any, blockhash: str) -> tuple[str, ...]:
+        raise txs.StaleBlockError("that block is no longer in the active chain")
+
+    monkeypatch.setattr(txs, "block_txids", stale)
+    assert cache_named(NO_RPC, conn) == NamedTxs(not_found=2)
+    assert len(cc.cached_txs(conn, LINKED)) == 1 and cc.position(conn, LINKED, bh(400)) is None
+    assert named_txids(conn) == sorted([LINKED, SPEND])  # asked for again next sync
+    assert chain.fetched() == [LINKED, SPEND]
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        pytest.param(lambda rpc, b: (COINBASE,), id="not-listed"),
+        pytest.param(lambda rpc, b: (h(1), COINBASE), id="a-non-coinbase-at-0"),
+    ],
+)
+def test_a_list_without_the_transaction_or_a_position_the_cache_refuses_is_refused(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, listing: Any
+) -> None:
+    FakeChain(monkeypatch).known.pop(SPEND)
+    monkeypatch.setattr(txs, "block_txids", listing)
+    result = cache_named(NO_RPC, conn)
+    assert (result.refused, result.cached) == (1, 0)
+    assert cc.position(conn, LINKED, bh(400)) is None
+
+
+def test_a_malformed_block_list_is_refused_and_the_step_goes_on(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeChain(monkeypatch)
+    calls: list[str] = []
+
+    def garbled(rpc: Any, blockhash: str) -> tuple[str, ...]:
+        calls.append(blockhash)
+        raise txs.MalformedTxError("a block lists distinct txids")
+
+    monkeypatch.setattr(txs, "block_txids", garbled)
+    assert cache_named(NO_RPC, conn) == NamedTxs(refused=2)
+    assert calls == [bh(400), bh(450)]
+
+
+def test_a_budget_without_room_for_the_block_call_leaves_the_position_for_the_next_sync_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chain = FakeChain(monkeypatch)
+    chain.known.pop(SPEND)
+    """A fetch starts only with room for its tip read and its block's list, so a transaction is never
+    cached in one step and left without its position for the next."""
+    first = cache_named(NO_RPC, conn, calls=3 + 1 + 3)  # the tip, then a fetch and a tip: no block call
+    assert first == NamedTxs(left=2)
+    assert chain.fetched() == [] and cc.cached_txs(conn, LINKED) == []
+    assert cache_named(NO_RPC, conn, calls=3 + 1 + 3 + 1) == NamedTxs(cached=1, left=1)
+    assert cc.position(conn, LINKED, bh(400)) == 1

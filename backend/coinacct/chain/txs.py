@@ -15,6 +15,9 @@ parser here (T-205). The reply is checked field by field, and anything of the wr
 - **Amounts (T-502):** every amount is exact satoshis; an output total or a spent-output total above
   21M BTC, and a fee below zero once the spent outputs are known, are malformed.
 - **Not found:** the genesis coinbase, and any txid the node doesn't know, are `TxNotFoundError`.
+- **Positions (ADR 0046 §5):** `block_txids` calls `getblock <blockhash> 1`, the block's txids in
+  order, so a transaction's position is its index. A block outside the active chain, or one the node
+  doesn't know, is a `StaleBlockError`; a list that isn't distinct txids is malformed.
 """
 
 from __future__ import annotations
@@ -90,6 +93,37 @@ def fetch_tx(rpc: ChainRpc, txid: str, blockhash: str | None = None) -> Tx:
         if tx.confirmations < 1 or tx.block_time is None:
             raise MalformedTxError("a transaction in an active block needs confirmations and a block time")
     return tx
+
+
+# Transactions a block can list (T-205): a 4 MWU block holds well under this many.
+MAX_BLOCK_TXS: Final = 100_000
+
+
+def block_txids(rpc: ChainRpc, blockhash: str) -> tuple[str, ...]:
+    """The txids of active block `blockhash`, in the block's order: a transaction's position is its
+    index (ADR 0046 §5). The answer depends only on the block, so it holds for as long as the block is
+    active; a reorg removes the cached rows it was used for (T-207)."""
+    if not is_hash(blockhash):
+        raise ValueError("a block hash is 64 lowercase hex digits")
+    try:
+        block = rpc.call("getblock", [blockhash, 1])
+    except RpcCallError as e:
+        if e.code != RPC_NOT_FOUND:
+            raise
+        raise StaleBlockError("the node doesn't have that block") from None
+    if not isinstance(block, dict) or block.get("hash") != blockhash:
+        raise MalformedTxError("getblock returned another block, or no block")
+    confirmations = block.get("confirmations")
+    if not _is_int(confirmations) or (confirmations != -1 and confirmations < 1):
+        raise MalformedTxError("getblock didn't report a valid confirmation count")
+    if confirmations == -1:
+        raise StaleBlockError("that block is no longer in the active chain")
+    listed = block.get("tx")
+    if not isinstance(listed, list) or not 1 <= len(listed) <= MAX_BLOCK_TXS:
+        raise MalformedTxError("getblock didn't list the block's transactions")
+    if not all(is_hash(t) for t in listed) or len(set(listed)) != len(listed):
+        raise MalformedTxError("a block lists distinct txids")
+    return tuple(listed)
 
 
 def _block_active(rpc: ChainRpc, blockhash: str) -> bool:
