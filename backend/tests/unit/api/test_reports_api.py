@@ -263,7 +263,9 @@ def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World
     event = world.add("buy", world.wallet, "2024-02-02T12:00:00Z", 1_000, usd="10.00", txid=txid)
     assert "blocked" not in world.get(ROUTES[0]).json()
     world.db.execute("INSERT INTO review_queue (txid) VALUES (?)", (txid,))  # as a reorg leaves it
-    world.db.execute("INSERT INTO review_queue (txid) VALUES (?)", ("cd" * 32,))  # no event's
+    world.db.execute("INSERT INTO review_queue (txid) VALUES (?)", ("ef" * 32,))  # a graph-only one's
+    # no event's, but a wallet's activity named it (m0019)
+    world.db.execute("INSERT INTO review_queue (txid, wallet) VALUES (?, 1)", ("cd" * 32,))
     for route in ROUTES:
         assert world.get(route).json()["blocked"] == [
             {"kind": "reorged", "event": event},

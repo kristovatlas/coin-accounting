@@ -100,6 +100,8 @@ function receivedTx(account: number, txid: string, reason: string, other?: numbe
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
   if (reason === "cache_mismatch")
     return `${tx} is cached in a form that contradicts what the chain sync recorded, which syncing again can't mend. There is no in-app fix for a damaged chain cache yet (issue #467); don't delete your data to clear it.`;
+  if (reason === "unscanned_output")
+    return `${tx} also pays the wallet an output the chain scan hasn't recorded: an address added since, or one whose start height is after this block. Sync again, or set that address's start height before this block.`;
   if (reason === "unconfirmed")
     return `${tx} has fewer confirmations than your threshold. Wait for more blocks, then sync again.`;
   if (reason === "other_method")
@@ -145,7 +147,7 @@ function blocking(b: Blocking): string {
       return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "reorged":
       return "txid" in b
-        ? `Transaction ${b.txid}, which paid or spent coins of your wallets, was reorganized out of the chain. Review the coins it received and the links to it.`
+        ? `Transaction ${b.txid}, which paid or spent coins of your wallets or is linked to a purchase or transfer, was reorganized out of the chain. A review of what was built on it isn't available yet (issue #359).`
         : `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
