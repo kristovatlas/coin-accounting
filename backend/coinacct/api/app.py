@@ -1042,7 +1042,7 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
         "late": [_late(late) for late in r.late],
         "blocking": [_blocking(b) for b in run.blocking],
         # the stored event the replay stopped at (a wallet transaction's is its leaving event's, ADR 0040)
-        "replay_stopped": None if run.replay_stopped is None else int(run.replay_stopped),
+        "replay_stopped": _stopped(run.replay_stopped),
     }
 
 
@@ -1136,8 +1136,8 @@ def _report_body(report: Any) -> dict[str, Any]:
             ],
         }
     if isinstance(report, report_service.AuditTrail):
-        # the ledger passes no opening allocations and no received coins yet (#293), so the engine
-        # makes no replaced lots, draws, or late or differing openings: fail closed if it does
+        # the ledger passes no opening allocations yet (#293), so the engine makes no replaced lots or
+        # late or differing openings: fail closed if it does
         if report.opening_late or report.opening_differs:
             raise TypeError("an audit trail the API can't show yet")  # pragma: no cover
         return {
@@ -1151,9 +1151,21 @@ def _report_body(report: Any) -> dict[str, Any]:
     raise TypeError("an unknown kind of report")  # pragma: no cover - the service builds no other
 
 
+def _stopped(stopped: str | None) -> int | dict[str, str] | None:
+    """The event the late-choice replay stopped at: a stored event's id, or a received coin's outpoint
+    (`rx<outpoint>`, which names no stored event; ADR 0041 §4)."""
+    if stopped is None:
+        return None
+    return (
+        {"outpoint": stopped.removeprefix(ledger_service.RECEIVED)}
+        if stopped.startswith(ledger_service.RECEIVED)
+        else int(stopped)
+    )
+
+
 def _movement(m: Any) -> dict[str, Any]:
     """An audit trail's event with its lot movements (PLAN §8, T-503)."""
-    if m.draws or m.replaced:
+    if m.replaced:
         raise TypeError("an audit trail the API can't show yet")  # pragma: no cover - as above
     return {
         "kind": m.kind,
@@ -1162,6 +1174,8 @@ def _movement(m: Any) -> dict[str, Any]:
         "gifts": [_part(g) for g in m.gifts],
         "moves": [_part(p) for p in m.moves],
         "created": [_lot(lot) for lot in m.created],  # a lot made for a withdrawal's unrecorded sats
+        # a received coin's draws from its wallet's pool, onto that coin (ADR 0041 §4)
+        "draws": [{"lot": d.lot, "sats": d.sats, "outpoint": d.outpoint} for d in m.draws],
         "method": m.method,
         "late": None if m.late is None else _late(m.late),
         "stale": m.stale,  # the user's choice went stale and FIFO was taken (ADR 0044)
@@ -1187,6 +1201,8 @@ def _event(e: Any) -> dict[str, Any]:
         if e.leaving is None or e.also:  # pragma: no cover - the ledger passes no consolidation yet (#293)
             raise TypeError("a wallet transaction the ledger doesn't pass")
         return _event(e.leaving) | {"txid": e.txid, "leaving_kind": e.leaving.kind}
+    if isinstance(e, report_service.Received):  # a coin, not a stored event: its outpoint names it
+        return {"outpoint": e.outpoint, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}
     out: dict[str, Any] = {
         "event": int(e.id),
         "account": int(e.account),
@@ -1265,7 +1281,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         **_report_body(report),
         "positions": list(report.positions),
         "late": [_late(late) for late in report.late],
-        "replay_stopped": None if report.replay_stopped is None else int(report.replay_stopped),
+        "replay_stopped": _stopped(report.replay_stopped),
         **shown,
     }
 

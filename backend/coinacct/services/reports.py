@@ -71,7 +71,16 @@ from coinacct.storage.accounts import Method as StandingOrder
 from coinacct.storage.events import Choice
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
-from coinacct.tax.engine import Acquisition, Disposal, Event, LateIdentification, Pick, Transfer, WalletTx
+from coinacct.tax.engine import (
+    Acquisition,
+    Disposal,
+    Event,
+    LateIdentification,
+    Pick,
+    Received,
+    Transfer,
+    WalletTx,
+)
 from coinacct.tax.reports import (
     POSITIONS,
     AuditTrail,
@@ -106,6 +115,7 @@ __all__ = [
     "IncomeSummary",
     "LateIdentification",
     "Movement",
+    "Received",
     "Reorged",
     "Report",
     "Reports",
