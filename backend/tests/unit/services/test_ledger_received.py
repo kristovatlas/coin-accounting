@@ -257,3 +257,29 @@ def test_a_wallet_without_a_tracking_start_passes_no_receipts(
         (str(chain.wallet), "no_tracking_start")
     ]
     assert not [u for u in run.unchecked if not isinstance(u, Unchecked)]
+
+
+@pytest.mark.parametrize("damage", ["block", "sats", "script"])
+def test_a_receipt_the_cached_copy_doesnt_bear_out_blocks_its_wallet_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, damage: str
+) -> None:
+    """The sync recorded the coin in another block than the cached copy's (a reorg the cache hasn't
+    caught up with), or the copy doesn't pay the account what the sync recorded: no_transaction."""
+    conn, ledger = db
+    receive(chain)
+    column = {"block": "blockhash = ?", "sats": "sats = ?", "script": "script_hex = ?"}[damage]
+    value: object = {"block": h(77), "sats": 1_999, "script": OTHER_SCRIPT}[damage]
+    conn.execute(f"UPDATE activity SET {column} WHERE txid = ?", (value, h(50)))  # noqa: S608 - a fixed column
+    blocked = chain.other if damage == "script" else chain.wallet  # the row now names the other wallet's
+    assert ledger.run().unchecked == (UncheckedCoin(blocked, h(50), "no_transaction"),)
+
+
+def test_a_receipt_pushed_onto_another_date_blocks_adr0046(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(chain, h(50), 120, datetime(2024, 6, 2, 0, 5, tzinfo=UTC))
+    receive(chain, h(51), 130, datetime(2024, 6, 1, 23, 55, tzinfo=UTC))
+    assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(51), "chain_date"),)

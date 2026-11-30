@@ -348,7 +348,7 @@ def traced_wallets(
     unchecked: list[Blocked] = []
     spends, left_out = _spends(stored, chain, unchecked)
     blocks = _Blocks(unchecked, left_out)
-    receipts = _receipts(chain, spends, links, frozenset(starts), blocks)
+    receipts = _receipts(chain, links, frozenset(starts), blocks)
     order = _ordered(_index(stored, links), spends, receipts, chain, blocks)
     spends, places, moments = order.spends, order.places, order.moments
     by_id = {s.id: s.event for s in stored}
@@ -432,27 +432,25 @@ class _Receipt:
 
 def _receipts(
     chain: Chain,
-    spends: Mapping[int, Tx],
     links: Mapping[int, Sequence[Linked]],
     started: frozenset[int],
     blocks: _Blocks,
 ) -> dict[str, _Receipt]:
     """The coins received from outside the user's wallets into each traced wallet with a tracking
     start, by `txid/account` (ADR 0041 §4). Left out: a wallet already left out, or without a start
-    (it blocks already); a traced spend's transaction (its outputs hold its lots, §2.6); one with fewer
-    confirmations than the threshold, until it has them; one that spends any of the user's coins (from
-    the user's own wallets, not outside: a coin it made blocks when spent, `uncovered`); a linked
+    (it blocks already); one with fewer confirmations than the threshold, until it has them; one that
+    spends any of the user's coins (from the user's own wallets, not outside: a traced spend's outputs
+    hold its lots, §2.6, and a coin an untraced one made blocks when spent, `uncovered`); a linked
     output (the move that runs its arrival first, ADR 0046 §3, isn't built yet: spending it blocks
     unless its links cover it); and a zero-value output. One the cache can't vouch for blocks, and its
     wallet is left out (`UncheckedCoin`)."""
-    spent_txs = {tx.txid for tx in spends.values()}
     linked = {h.link.outpoint for held in links.values() for h in held}
     groups: dict[tuple[str, int], list[Receipt]] = {}
     for r in chain.receipts:
         groups.setdefault((r.txid, r.account), []).append(r)
     out: dict[str, _Receipt] = {}
     for (txid, account), rs in sorted(groups.items()):
-        if account in blocks.left_out or account not in started or txid in spent_txs:
+        if account in blocks.left_out or account not in started:
             continue
         copies = chain.txs.get(txid, ())
         tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
