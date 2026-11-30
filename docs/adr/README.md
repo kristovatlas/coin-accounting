@@ -51,5 +51,8 @@ MADR-format records of significant decisions (see [ADR 0001](0001-record-decisio
 | [0042](0042-price-source-terms-are-the-users.md) | The price sources' terms are the user's to accept |
 | [0043](0043-network-fees-are-not-taxable-events.md) | Network fees are never a taxable event |
 | [0044](0044-a-stale-choice-takes-the-standing-method.md) | A stored choice of lots the engine can't apply takes FIFO or the standing order, with a warning |
+| [0045](0045-reports-run-in-a-request.md) | The ledger view, the JSON reports and report exports run in a request |
+| [0046](0046-chain-order-and-the-two-hour-allowance.md) | Chain order and the two-hour allowance in the lot engine |
+| [0047](0047-remembered-suggestion-rejections.md) | A rejected suggestion is remembered per address and owner |
 
 Template: [0000-template.md](0000-template.md).

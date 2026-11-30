@@ -6,7 +6,8 @@
   its next check.
 - **The tip poller** calls `getbestblockhash` every `POLL_SECONDS` and queues one tip-change job
   (`chain_sync.sync`) when the tip moves, unless one is already queued. It uses no ZMQ, which would
-  be a new flow (§5).
+  be a new flow (§5). A sync that left transactions events name uncached after making progress
+  (`services.named_txs`'s bound) asks for another at the next poll.
 - **At shutdown** (§3 step 2): the poller stops, every job is cancelled (a running sync starts no
   further range), and if the app's in-flight scan marker is set, `scanblocks abort` is sent on a
   client with a short timeout, so the node isn't left scanning for a client that's gone. Then the
@@ -250,6 +251,8 @@ class TipPoller:
             self._last = result.target.blockhash
         if result.target is not None and self._discover is not None and not cancelled.is_set():
             self._grow_windows(self._discover, result, cancelled)
+        if result.named is not None and result.named.more:
+            self.request_sync()  # more transactions events name than one sync caches (#372)
         return result
 
     def _grow_windows(
