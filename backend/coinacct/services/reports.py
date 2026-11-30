@@ -24,6 +24,9 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
 - **Holdings** as of a date are the lots the engine's run up to that date left (`ledger.run_upto`),
   blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
 - **Income** rows name no source yet.
+- **The audit trail** (`audit_trail`) is the tax year's events with the lot movements the engine
+  recorded for each, and the events whose choice went stale marked as taking FIFO (ADR 0044). It is
+  blocked as every report is.
 
 An engine refusal, of the run or of a builder, is the fixed message `ledger.refused` gives (T-403).
 """
@@ -39,12 +42,14 @@ from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, named, refused, run_upto, standing_methods
 from coinacct.tax import engine
 from coinacct.tax import reports as builders
-from coinacct.tax.engine import Disposal, Event, LateIdentification, WalletTx
+from coinacct.tax.engine import Acquisition, Disposal, Event, LateIdentification, Transfer, WalletTx
 from coinacct.tax.reports import (
+    AuditTrail,
     Blocked,
     Form8949,
     Holdings,
     IncomeSummary,
+    Movement,
     Row,
     Sale,
     Term,
@@ -58,11 +63,15 @@ __all__ = [
     "FIRST_YEAR",
     "LAST_YEAR",
     "YEAR_REFUSED",
+    "Acquisition",
+    "AuditTrail",
     "Blocked",
+    "Disposal",
     "Form8949",
     "Holdings",
     "IncomeSummary",
     "LateIdentification",
+    "Movement",
     "Reorged",
     "Report",
     "Reports",
@@ -71,6 +80,8 @@ __all__ = [
     "Stale",
     "Term",
     "Total",
+    "Transfer",
+    "WalletTx",
     "YearSummary",
     "sales",
 ]
@@ -180,6 +191,14 @@ class Reports:
         return self._report(
             lambda run, blocking: builders.year_summary(
                 run.inputs, named(run.result), year, blocking=blocking
+            )
+        )
+
+    def audit_trail(self, tax_year: int) -> Report[AuditTrail]:
+        year = _checked_year(tax_year)
+        return self._report(
+            lambda run, blocking: builders.audit_trail(
+                run.inputs, named(run.result), year, blocking=blocking, stale=[str(i) for i in run.stale]
             )
         )
 

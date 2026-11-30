@@ -42,9 +42,12 @@ Routes:
 - Reports (bearer; PLAN §8, M7, ADR 0011, ADR 0040, ADR 0044, T-507 to T-510), through
   `services.reports.Reports`, each from one ledger run: `GET /api/reports/8949?year=YYYY` (Form 8949's
   rows and box totals), `/api/reports/income?year=YYYY`, `/api/reports/summary?year=YYYY` (realized
-  short- and long-term totals) and `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
-  date, without a price). Each carries the rule set, the stated positions, every late warning, a
-  stopped late-choice replay, and each stale choice's warning with the method used instead (#323). A
+  short- and long-term totals), `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
+  date, without a price) and `/api/reports/audit-trail?year=YYYY` (the year's events in the engine's
+  order, each with its lot movements: allocations and fee carries, gifts, moved parts, a created lot,
+  how its lots were chosen, whether late or stale; and what the engine doesn't record yet). Each
+  carries the rule set, the stated positions, every late warning, a stopped late-choice replay, and
+  each stale choice's warning with the method used instead (#323). A
   blocked report is a 200 with `blocked` (as the ledger's `blocking`, plus `reorged` events) and the
   stale warnings. A year outside the rule sets, or a malformed date, is a 422 with a fixed message;
   the CSV export is still to come (T-702).
@@ -1052,7 +1055,73 @@ def _report_body(report: Any) -> dict[str, Any]:
                 for h in report.rows
             ],
         }
+    if isinstance(report, report_service.AuditTrail):
+        # the ledger passes no opening allocations and no received coins yet (#293), so the engine
+        # makes no replaced lots, draws, or late or differing openings: fail closed if it does
+        if report.opening_late or report.opening_differs:
+            raise TypeError("an audit trail the API can't show yet")  # pragma: no cover
+        return {
+            "tax_year": report.tax_year,
+            "movements": [_movement(m) for m in report.movements],
+            # a coin-traced wallet's lots on no coin at the end: probably a duplicate buy or an
+            # unrecorded sale (ADR 0041 §4)
+            "pool": [{"account": int(p.account), "lot": p.lot, "sats": p.sats} for p in report.pool],
+            "not_recorded": list(report.not_recorded),
+        }
     raise TypeError("an unknown kind of report")  # pragma: no cover - the service builds no other
+
+
+def _movement(m: Any) -> dict[str, Any]:
+    """An audit trail's event with its lot movements (PLAN §8, T-503)."""
+    if m.draws or m.replaced:
+        raise TypeError("an audit trail the API can't show yet")  # pragma: no cover - as above
+    return {
+        "kind": m.kind,
+        **_event(m.event),
+        "allocations": [_part(a) for a in m.allocations],
+        "gifts": [_part(g) for g in m.gifts],
+        "moves": [_part(p) for p in m.moves],
+        "created": [_lot(lot) for lot in m.created],  # a lot made for a withdrawal's unrecorded sats
+        "method": m.method,
+        "late": None if m.late is None else _late(m.late),
+        "stale": m.stale,  # the user's choice went stale and FIFO was taken (ADR 0044)
+    }
+
+
+def _event(e: Any) -> dict[str, Any]:
+    """An event as the engine took it: the ledger passes acquisitions, disposals and transfers, and a
+    coin-traced wallet's spend as the transaction its txid names, shown as its leaving event with that
+    txid and its kind (`leaving_kind`: a sale, spend, gift, deposit or self-transfer; ADR 0041 §2):
+    the coins it spends chose its lots."""
+    if isinstance(e, report_service.WalletTx):
+        if e.leaving is None or e.also:  # pragma: no cover - the ledger passes no consolidation yet (#293)
+            raise TypeError("a wallet transaction the ledger doesn't pass")
+        return _event(e.leaving) | {"txid": e.txid, "leaving_kind": e.leaving.kind}
+    out: dict[str, Any] = {
+        "event": int(e.id),
+        "account": int(e.account),
+        "on": e.on.isoformat(),
+        "sats": e.sats,
+    }
+    if isinstance(e, report_service.Acquisition):
+        donor = None if e.donor_acquired is None else e.donor_acquired.isoformat()
+        return out | {"basis": _maybe_usd(e.basis), "fmv": _maybe_usd(e.fmv), "donor_acquired": donor}
+    if not isinstance(e, report_service.Disposal | report_service.Transfer):
+        raise TypeError("an event the ledger doesn't pass")  # pragma: no cover
+    out |= {
+        "at": e.at.isoformat(),
+        "picks": None if e.picks is None else [{"lot": p.lot, "sats": p.sats} for p in e.picks],
+        "identified_at": None if e.identified_at is None else e.identified_at.isoformat(),
+    }
+    if isinstance(e, report_service.Disposal):
+        return out | {"proceeds": _usd(e.proceeds)}
+    missing = None if e.missing_acquired is None else e.missing_acquired.isoformat()
+    return out | {
+        "to": int(e.to),
+        "fee_sats": e.fee_sats,
+        "missing_basis": _maybe_usd(e.missing_basis),
+        "missing_acquired": missing,
+    }
 
 
 def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
@@ -1089,6 +1158,10 @@ def _report_routes(app: FastAPI, reports: report_service.Reports, authenticated:
     @app.get("/api/reports/summary", dependencies=authenticated)
     def summary(year: Annotated[str, Query(max_length=8)]) -> dict[str, Any]:
         return _report_json(reports.summary(_year(year)))
+
+    @app.get("/api/reports/audit-trail", dependencies=authenticated)
+    def audit_trail(year: Annotated[str, Query(max_length=8)]) -> dict[str, Any]:
+        return _report_json(reports.audit_trail(_year(year)))
 
     @app.get("/api/reports/holdings", dependencies=authenticated)
     def holdings(as_of: Annotated[str, Query(max_length=16)]) -> dict[str, Any]:

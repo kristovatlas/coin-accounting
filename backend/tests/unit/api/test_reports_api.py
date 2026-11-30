@@ -1,5 +1,6 @@
-"""The report routes (PLAN §8, M7; ADR 0011, ADR 0040, ADR 0044): Form 8949, income, the year summary
-and holdings, each from one ledger run, through `services.reports.Reports`. Synthetic data only."""
+"""The report routes (PLAN §8, M7; ADR 0011, ADR 0040, ADR 0044): Form 8949, income, the year summary,
+holdings and the audit trail, each from one ledger run, through `services.reports.Reports`. Synthetic
+data only."""
 
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ from coinacct.storage import chain_cache, tracing
 from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
-from coinacct.tax.reports import POSITIONS
+from coinacct.tax.reports import NOT_RECORDED, POSITIONS
 from coinacct.tax.rules import RULESET
 
 from .asgi import PORT, Reply, call
@@ -34,6 +35,7 @@ ROUTES = (
     "/api/reports/income?year=2025",
     "/api/reports/summary?year=2025",
     "/api/reports/holdings?as_of=2025-12-31",
+    "/api/reports/audit-trail?year=2025",
 )
 # synthetic scripts: the wallet's own, someone else's, and an exchange's deposit address
 WALLET_SCRIPT, STRANGER, EXCHANGE_SCRIPT = ("0014" + byte * 20 for byte in ("11", "33", "44"))
@@ -107,10 +109,10 @@ class World:
         event = self.add("buy", self.wallet, at, sats, usd=usd)
         return event, self.coin(event, at, sats)
 
-    def spend_tx(self, at: str, coins: list[TxIn], paid: int, to: str = STRANGER) -> str:
-        """A wallet transaction spending `coins`, paying `paid` sats to `to`, the rest back as change,
-        with no fee: its txid."""
-        change = sum(c.spent.sats for c in coins if c.spent is not None) - paid
+    def spend_tx(self, at: str, coins: list[TxIn], paid: int, to: str = STRANGER, fee: int = 0) -> str:
+        """A wallet transaction spending `coins`, paying `paid` sats to `to` and `fee` to the miner, the
+        rest back as change: its txid."""
+        change = sum(c.spent.sats for c in coins if c.spent is not None) - paid - fee
         outs = [TxOut(paid, to, KEYHASH)] + ([TxOut(change, WALLET_SCRIPT, KEYHASH)] if change else [])
         return self._tx(at, coins, outs).txid
 
@@ -267,6 +269,22 @@ def test_a_wallet_spend_below_the_confirmation_threshold_blocks_every_report_t20
         assert {"kind": "untraced", "event": ids["spend"], "reason": "unconfirmed"} in blocked, route
 
 
+def test_a_wallet_transactions_block_names_its_stored_event_on_every_report_adr0041(world: World) -> None:
+    """A wallet spend of a coin no arrival links: the engine blocks its wallet transaction (`uncovered`,
+    ADR 0041 §3), and every report names the stored spend, never the engine's id for the transaction."""
+    source = TxIn(Outpoint(f"{998:064x}", 0), 0xFFFFFFFD, TxOut(1_000, STRANGER, KEYHASH))
+    funding = world._tx("2025-01-02T12:00:00+00:00", [source], [TxOut(1_000, WALLET_SCRIPT, KEYHASH)])
+    coin = TxIn(Outpoint(funding.txid, 0), 0xFFFFFFFD, TxOut(1_000, WALLET_SCRIPT, KEYHASH))
+    world.add("buy", world.wallet, "2025-01-02T12:00:00Z", 1_000, usd="10.00")  # linked to no coin
+    sent = world.spend_tx("2025-03-01T12:00:00+00:00", [coin], 1_000)
+    spend = world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 1_000, usd="20.00", txid=sent)
+    for route in ROUTES:
+        reply = world.get(route)
+        assert reply.status == 200, route
+        blocked = reply.json()["blocked"]
+        assert {"kind": "untraced", "event": spend, "reason": "uncovered"} in blocked, (route, blocked)
+
+
 def _stale(w: World) -> int:
     """A deposit with no choice moves FIFO's oldest lot; the exchange sale chose the lot it would
     otherwise have moved, so its choice is stale and takes FIFO (as in the ledger's tests)."""
@@ -324,7 +342,7 @@ FULLWIDTH_2025 = "%EF%BC%92%EF%BC%90%EF%BC%92%EF%BC%95"  # digits, but not ASCII
 
 @pytest.mark.parametrize("year", ["2012", "2027", "0000", "abcd", "+202", FULLWIDTH_2025, "20255", ""])
 def test_a_year_without_a_rule_set_is_a_422(world: World, year: str) -> None:
-    for kind in ("8949", "income", "summary"):
+    for kind in ("8949", "income", "summary", "audit-trail"):
         reply = world.get(f"/api/reports/{kind}?year={year}")
         assert (reply.status, reply.json()) == (
             422,
@@ -341,3 +359,128 @@ def test_a_malformed_date_is_a_422(world: World, as_of: str) -> None:
 def test_a_missing_or_overlong_parameter_is_a_422(world: World) -> None:
     for path in ("/api/reports/8949", "/api/reports/holdings", "/api/reports/summary?year=" + "2" * 9):
         assert (world.get(path).status, world.get(path).json()) == (422, {"error": "invalid request"})
+
+
+def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> None:
+    """PLAN §8: each event with its lots, a fee carry (ADR 0043), the choice and its lateness (ADR 0008
+    §4). A wallet's deposit spends a's coin of 1,000 sats and b's of one sat, pays the exchange 1,000
+    and a 1-sat fee: the coins choose the lots (ADR 0041 §2), b's part is all fee, so its $1 joins a's
+    moved part, $11. The sale chose c late; FIFO would have sold half of a's moved part."""
+    exchange = ac.add_entity(world.db, "Another exchange", "exchange")
+    x = ac.add_tax_account(world.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
+    a, coin_a = world.buy("2024-01-02T12:00:00+00:00", 1_000, "10.00")
+    b, coin_b = world.buy("2024-02-02T12:00:00+00:00", 1, "1.00")
+    c = world.add("buy", x, "2025-01-05T12:00:00Z", 500, usd="40.00")
+    sent = world.spend_tx("2025-02-01T12:00:00+00:00", [coin_a, coin_b], 1_000, to=EXCHANGE_SCRIPT, fee=1)
+    deposit = world.add("deposit", world.wallet, "2025-02-01T12:00:00Z", 1_001, to=x, fee_sats=1, txid=sent)
+    sale = world.add("sell", x, "2025-03-01T12:00:00Z", 500, usd="30.00")
+    world.identify(sale, (c, 500))
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert (out["tax_year"], out["ruleset"], out["positions"], out["not_recorded"]) == (
+        2025,
+        RULESET,
+        list(POSITIONS),
+        list(NOT_RECORDED),
+    )
+    assert [(m["event"], m["kind"], m["method"]) for m in out["movements"]] == [
+        (c, "buy", None),
+        (deposit, "wallet_tx", "coins"),  # shown as its leaving event, with the transaction's txid
+        (sale, "sell", "specific_identification"),
+    ]
+    buy, moved, sold = out["movements"]
+    assert buy == {
+        "kind": "buy",
+        "event": c,
+        "account": x,
+        "on": "2025-01-05",
+        "sats": 500,
+        "basis": "40.00",
+        "fmv": None,
+        "donor_acquired": None,
+        "allocations": [],
+        "gifts": [],
+        "moves": [],
+        "created": [],
+        "method": None,
+        "late": None,
+        "stale": False,
+    }
+    assert (
+        moved["to"],
+        moved["fee_sats"],
+        moved["picks"],
+        moved["missing_basis"],
+        moved["txid"],
+        moved["leaving_kind"],
+    ) == (x, 1, None, None, sent, "deposit")
+    assert [
+        (p["lot"], p["into"], p["sats"], p["basis"], p["carried_fee"], p["carried_from"])
+        for p in moved["moves"]
+    ] == [(str(a), f"{a}@{deposit}", 1_000, "11.00", 1, [str(b)])]
+    assert (sold["picks"], sold["identified_at"], sold["proceeds"], sold["stale"]) == (
+        [{"lot": str(c), "sats": 500}],
+        NOW,
+        "30.00",
+        False,
+    )
+    assert [(p["lot"], p["sats"], p["basis"], p["proceeds"]) for p in sold["allocations"]] == [
+        (str(c), 500, "40.00", "30.00")
+    ]
+    assert sold["late"]["event"] == sale and sold["late"]["replayed"] is True
+    assert [(p["lot"], p["basis"]) for p in sold["late"]["standing"]] == [(f"{a}@{deposit}", "5.50")]
+    assert out["late"] == [sold["late"]]
+    assert (out["replay_stopped"], out["stale"]) == (None, [])
+    assert [m["event"] for m in world.get("/api/reports/audit-trail?year=2024").json()["movements"]] == [a, b]
+
+
+@pytest.mark.parametrize(("kind", "usd"), [("sell", "9.00"), ("spend", "9.00"), ("gift_out", "0.00")])
+def test_the_audit_trail_names_a_wallet_transactions_leaving_kind_adr0041(
+    world: World, kind: str, usd: str
+) -> None:
+    """A sale, a spend and a gift sent from a wallet are each a wallet transaction: its leaving
+    event's kind tells them apart (T-503)."""
+    _, coin = world.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")
+    sent = world.spend_tx("2025-02-01T12:00:00+00:00", [coin], 1_000)
+    leaving = world.add(kind, world.wallet, "2025-02-01T12:00:00Z", 1_000, usd=usd, txid=sent)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert "blocked" not in out, out
+    (moved,) = [m for m in out["movements"] if m["event"] == leaving]
+    assert (moved["kind"], moved["leaving_kind"], moved["txid"]) == ("wallet_tx", kind, sent)
+
+
+def test_the_audit_trail_lists_a_wallets_lots_on_no_coin_adr0041(world: World) -> None:
+    """A wallet buy linked to no coin stays in the wallet's pool: the audit trail lists it, probably a
+    duplicate buy or an unrecorded sale (ADR 0041 §4)."""
+    unlinked = world.add("buy", world.wallet, "2025-01-02T12:00:00Z", 700, usd="7.00")
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert out["pool"] == [{"account": world.wallet, "lot": str(unlinked), "sats": 700}]
+    assert [m["event"] for m in out["movements"]] == [unlinked]
+
+
+def test_the_audit_trail_marks_a_stale_choice_as_taking_fifo_adr0044(world: World) -> None:
+    sale = _stale(world)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    (sold,) = out["movements"]
+    assert (sold["event"], sold["method"], sold["stale"], sold["picks"]) == (sale, "fifo", True, None)
+    assert [s["event"] for s in out["stale"]] == [sale]
+
+
+def test_the_audit_trail_shows_a_withdrawals_created_lot_adr0009(world: World) -> None:
+    withdrawal = world.add(
+        "withdrawal",
+        world.no_form,
+        "2025-02-01T12:00:00Z",
+        300,
+        to=world.wallet,
+        missing_basis="3.00",
+        missing_acquired="2023-01-01",
+    )
+    (moved,) = world.get("/api/reports/audit-trail?year=2025").json()["movements"]
+    lot = f"{withdrawal}@@unrecorded"
+    assert (moved["missing_basis"], moved["missing_acquired"]) == ("3.00", "2023-01-01")
+    assert [
+        (c["lot"], c["account"], c["sats"], c["basis"], c["unknown_basis"]) for c in moved["created"]
+    ] == [(lot, world.no_form, 300, "3.00", False)]
+    assert [(p["lot"], p["into"], p["to"]) for p in moved["moves"]] == [
+        (lot, f"{lot}@{withdrawal}", world.wallet)
+    ]
