@@ -977,6 +977,12 @@ def _untraced(item: Any) -> dict[str, Any]:
     # the engine's: the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), a
     # received coin's outpoint, or a wallet's without a tracking start, and the fixed reason only, never
     # the engine's detail, free text the API doesn't promise (T-403)
+    if item.event.startswith(ledger_service.UNNAMED):  # a wallet transaction no stored event names
+        return {
+            "kind": "untraced",
+            "txid": item.event.removeprefix(ledger_service.UNNAMED),
+            "reason": item.reason,
+        }
     if item.event.startswith(ledger_service.RECEIVED):
         return {
             "kind": "untraced",
@@ -1156,10 +1162,12 @@ def _report_body(report: Any) -> dict[str, Any]:
 
 
 def _stopped(stopped: str | None) -> int | dict[str, str] | None:
-    """The event the late-choice replay stopped at: a stored event's id, or a received coin's outpoint
-    (`rx<outpoint>`, which names no stored event; ADR 0041 §4)."""
+    """The event the late-choice replay stopped at: a stored event's id, a received coin's outpoint
+    (`rx<outpoint>`, which names no stored event; ADR 0041 §4), or an unnamed wallet transaction's txid."""
     if stopped is None:
         return None
+    if stopped.startswith(ledger_service.UNNAMED):
+        return {"txid": stopped.removeprefix(ledger_service.UNNAMED)}
     return (
         {"outpoint": stopped.removeprefix(ledger_service.RECEIVED)}
         if stopped.startswith(ledger_service.RECEIVED)
@@ -1202,8 +1210,10 @@ def _event(e: Any) -> dict[str, Any]:
     txid and its kind (`leaving_kind`: a sale, spend, gift, deposit or self-transfer; ADR 0041 §2):
     the coins it spends chose its lots."""
     if isinstance(e, report_service.WalletTx):
-        if e.leaving is None or e.also:  # pragma: no cover - the ledger passes no consolidation yet (#293)
+        if e.also:  # pragma: no cover - the ledger passes no transaction with several leaving events
             raise TypeError("a wallet transaction the ledger doesn't pass")
+        if e.leaving is None:  # one no stored event names (a consolidation): its txid names it
+            return {"txid": e.txid, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}
         return _event(e.leaving) | {"txid": e.txid, "leaving_kind": e.leaving.kind}
     if isinstance(e, report_service.Received):  # a coin, not a stored event: its outpoint names it
         return {"outpoint": e.outpoint, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}
