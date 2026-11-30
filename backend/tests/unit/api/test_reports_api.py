@@ -405,13 +405,14 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
         "late": None,
         "stale": False,
     }
-    assert (moved["to"], moved["fee_sats"], moved["picks"], moved["missing_basis"], moved["txid"]) == (
-        x,
-        1,
-        None,
-        None,
-        sent,
-    )
+    assert (
+        moved["to"],
+        moved["fee_sats"],
+        moved["picks"],
+        moved["missing_basis"],
+        moved["txid"],
+        moved["leaving_kind"],
+    ) == (x, 1, None, None, sent, "deposit")
     assert [
         (p["lot"], p["into"], p["sats"], p["basis"], p["carried_fee"], p["carried_from"])
         for p in moved["moves"]
@@ -430,6 +431,21 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
     assert out["late"] == [sold["late"]]
     assert (out["replay_stopped"], out["stale"]) == (None, [])
     assert [m["event"] for m in world.get("/api/reports/audit-trail?year=2024").json()["movements"]] == [a, b]
+
+
+@pytest.mark.parametrize(("kind", "usd"), [("sell", "9.00"), ("spend", "9.00"), ("gift_out", "0.00")])
+def test_the_audit_trail_names_a_wallet_transactions_leaving_kind_adr0041(
+    world: World, kind: str, usd: str
+) -> None:
+    """A sale, a spend and a gift sent from a wallet are each a wallet transaction: its leaving
+    event's kind tells them apart (T-503)."""
+    _, coin = world.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")
+    sent = world.spend_tx("2025-02-01T12:00:00+00:00", [coin], 1_000)
+    leaving = world.add(kind, world.wallet, "2025-02-01T12:00:00Z", 1_000, usd=usd, txid=sent)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert "blocked" not in out, out
+    (moved,) = [m for m in out["movements"] if m["event"] == leaving]
+    assert (moved["kind"], moved["leaving_kind"], moved["txid"]) == ("wallet_tx", kind, sent)
 
 
 def test_the_audit_trail_lists_a_wallets_lots_on_no_coin_adr0041(world: World) -> None:
