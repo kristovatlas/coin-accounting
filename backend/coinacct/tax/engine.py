@@ -2191,6 +2191,11 @@ def _checked_moment(event: Disposal | Transfer | WalletTx | Received, last: date
         if isinstance(event, WalletTx) and isinstance(event.place, ChainPlace)
         else None
     )
+    # a linked arrival moved to its coin (ADR 0046 §3) is recorded at the earlier of its own time and
+    # its coin's block time, which an earlier override of that block time (§6, at most two hours off)
+    # can put after the moment (#485)
+    if isinstance(event, Transfer) and event.coins and event.raw_at is not None:
+        latest = event.at + OVERRIDE_RANGE
     for e in leaving:
         if isinstance(e, Disposal | Transfer) and e.raw_at is not None:
             _check_moment(e.raw_at, f"event {e.id!r}: its recorded time")
