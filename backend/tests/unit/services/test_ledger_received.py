@@ -841,3 +841,23 @@ def test_links_over_a_coins_value_leave_it_to_its_arrivals_which_block_293(
     assert [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)] == [
         (str(second), "bad_link")
     ]
+
+
+def test_a_row_understating_a_partly_linked_output_blocks_as_a_cache_mismatch_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The cached output holds 3,000 sats, a damaged row says 2,000, and links cover 2,000: judged by the
+    row, the coin would look covered and its other 1,000 sats would vanish. Judged by the cached value,
+    it's a receipt, whose row the cache contradicts (T-408)."""
+    conn, ledger = db
+    chain.tx(
+        h(50),
+        120,
+        ARRIVED,
+        ((Outpoint(h(98), 0), TxOut(9_000, STRANGER, KEYHASH)),),
+        (TxOut(3_000, WALLET_SCRIPT, KEYHASH), TxOut(5_990, STRANGER, KEYHASH)),
+    )
+    cc.put_activity(conn, [cc.Activity("receive", WALLET_SCRIPT, h(50), 0, 2_000, h(10_120), 120)], chain.tip)
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert UncheckedCoin(chain.wallet, h(50), "cache_mismatch") in run.unchecked
