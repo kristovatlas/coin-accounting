@@ -93,6 +93,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
+from itertools import islice
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
@@ -435,21 +436,40 @@ def _ordered(
     while True:
         live = {i: tx for i, tx in spends.items() if index.by_id[i].account not in left_out}
         places = {i: _place(tx, chain) for i, tx in live.items()}
+        _consistent(live, places)
         moments: dict[int, datetime] = {}
         found: Unchecked | None = None
+        # the last moment, and the spend whose own block time set it (a `chain_date` block names it)
         last: tuple[datetime, int] | None = None
         for i in sorted(live, key=lambda i: (places[i].height, places[i].position, i)):
             start = places[i].block_time
-            at = start if last is None or last[0] <= start else last[0]
+            at, setter = (start, i) if last is None or last[0] <= start else last
             found = _unordered(i, (start, at), None if last is None else last[1], live, index, chain)
             if found is not None:  # the first only: the spends after it took their moments from it
                 break
             moments[i] = at
-            last = (at, i)
+            last = (at, setter)
         if found is None:
             return live, places, moments
         unchecked.append(found)
         left_out.add(index.by_id[found.event].account)
+
+
+def _consistent(live: Mapping[int, Tx], places: Mapping[int, ChainPlace]) -> None:
+    """Refuse cached places that can't all be true (ENGINEERING §5.3, T-207): one block at two heights
+    or with two block times, two blocks at one height, or two transactions at one position in a block.
+    Each row decodes alone, so only the rows together show the damage."""
+    blocks: dict[str, tuple[int, datetime]] = {}
+    heights: dict[int, str] = {}
+    slots: dict[tuple[str, int], str] = {}
+    for i, tx in live.items():
+        place, block = places[i], tx.blockhash or ""
+        if (
+            blocks.setdefault(block, (place.height, place.block_time)) != (place.height, place.block_time)
+            or heights.setdefault(place.height, block) != block
+            or slots.setdefault((block, place.position), tx.txid) != tx.txid
+        ):
+            raise ImportRefused("the chain cache disagrees with itself about a block (T-207): sync again")
 
 
 def _unordered(  # noqa: PLR0913, PLR0917 - one spend's checks, apart from `_ordered`'s loop
@@ -462,10 +482,10 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one spend's checks, apart from `_ord
 ) -> Unchecked | None:
     """Why spend `i` can't run at its ordering moment, the window's end, naming the other event, or None:
     the moment falls on another date in the user's time zone than its block time (`chain_date`, naming
-    the previous chain event); it reaches (equals or passes) an off-chain stored event of an account its
-    transaction touches (`_crossed`); or an event linked to a coin it spends is recorded at or after it,
-    so the coin would be spent before it arrived (`_arrives_late`; ADR 0046 §3's move isn't built yet).
-    The last two are `chain_order`."""
+    the chain event whose own block time set the moment); it reaches (equals or passes) an off-chain
+    stored event of an account its transaction touches (`_crossed`); or an event linked to a coin it
+    spends is recorded at or after it, so the coin would be spent before it arrived (`_arrives_late`;
+    ADR 0046 §3's move isn't built yet). The last two are `chain_order`."""
     start, at = window
     if at.astimezone(chain.zone).date() != start.astimezone(chain.zone).date():
         return Unchecked(i, "chain_date", previous)
@@ -498,7 +518,7 @@ def _crossed(
     found: list[tuple[datetime, int]] = []
     for account in touched:
         rows = by_account.get(account, ())
-        for when, j in rows[bisect_left(rows, start, key=lambda r: r[0]) :]:
+        for when, j in islice(rows, bisect_left(rows, start, key=lambda r: r[0]), None):  # no copy
             if when > at:
                 break
             if j not in live:

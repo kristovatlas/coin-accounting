@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -511,3 +512,4 @@ def test_the_last_32_bit_block_time_is_read_back(conn: sqlite3.Connection) -> No
     )
     (tx,) = cc.cached_txs(conn, "ab" * 32)
     assert tx.block_time == 4_294_967_295
+    assert datetime.fromtimestamp(tx.block_time, UTC) == datetime(2106, 2, 7, 6, 28, 15, tzinfo=UTC)
