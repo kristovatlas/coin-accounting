@@ -15,6 +15,7 @@ import pytest
 
 from coinacct.domain.chain import Outpoint, TxOut
 from coinacct.services.ledger import UNNAMED, Ledger, Run, UncheckedCoin
+from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
 from coinacct.storage import events as ev
 from coinacct.storage import tracing as tr
@@ -250,3 +251,46 @@ def test_a_wallet_that_never_spent_unrecorded_is_unchanged(
     chain.spend()
     run = ledger.run()
     assert passed(run) == [] and run.unchecked == ()
+
+
+def test_one_recorded_at_another_height_blocks_as_cache_damage_t408(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Same block, but the sync's row says another height than the copy's place."""
+    conn, ledger = db
+    chain.bought()
+    unnamed(chain, (TxOut(990, WALLET_SCRIPT, KEYHASH),))
+    conn.execute("UPDATE activity SET height = 151 WHERE kind = 'spend' AND txid = ?", (h(60),))
+    assert UncheckedCoin(chain.wallet, h(60), "cache_mismatch", spends=True) in ledger.run().unchecked
+
+
+def test_a_burned_output_on_the_wallets_script_is_no_coin_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A provably unspendable output is never a coin (§3), even on one of the user's scripts."""
+    _conn, ledger = db
+    burn = "6a" + "55" * 20
+    ac.add_addresses(chain.conn, [(burn, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    chain.bought()
+    unnamed(chain, (TxOut(980, WALLET_SCRIPT, KEYHASH), TxOut(10, burn, "nulldata")))
+    (tx,) = passed(ledger.run())
+    assert [o.account for o in tx.outputs] == [str(chain.wallet), None]
+
+
+def test_its_wallet_is_the_one_whose_coin_its_first_input_spends_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Inputs of two wallets, recorded out of vin order: the first input's wallet names it."""
+    conn, ledger = db
+    chain.bought()
+    tr.set_tracking_start(conn, chain.other, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
+    block = h(10_000 + 150)
+    cc.put_activity(
+        conn,
+        [
+            cc.Activity("spend", WALLET_SCRIPT, h(60), 1, 1_000, block, 150, COIN),
+            cc.Activity("spend", OTHER_SCRIPT, h(60), 0, 700, block, 150, Outpoint(h(5), 0)),
+        ],
+        chain.tip,
+    )
+    assert UncheckedCoin(chain.other, h(60), "no_transaction", spends=True) in ledger.run().unchecked
