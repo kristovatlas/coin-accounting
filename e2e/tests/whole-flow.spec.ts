@@ -1,8 +1,12 @@
-// The whole flow (PLAN §7 "End-to-end", M7): import a descriptor, open a transaction in the graph, tag an
-// address as an exchange's, record a sale whose lots the exchange account's standing order identifies
-// before the sale (ADR 0008, ADR 0021 §1), and export its Form 8949. Each wallet gets its tracking start
-// in the Coin tracing view first, so coin tracing doesn't block the reports (ADR 0041). The production
-// build under the real CSP. Synthetic regtest data only: the harness mines to a public test address.
+// The whole flow (PLAN Verification, "End-to-end", M7): import a descriptor, open a transaction in the
+// graph, tag an address as an exchange's, record two purchases and a sale in the exchange's account through
+// the Events form, and export the year's Form 8949. The account is in automatic mode with no standing order
+// (ADR 0021 §1), so the statutory FIFO picks the sale's lots before the sale (ADR 0008): the 8949 row must
+// show the earlier lot's basis and date, and no late choice. Each wallet gets its tracking start in the
+// Coin tracing view first, so coin tracing doesn't block the reports (ADR 0041). The production build under
+// the real CSP. Synthetic regtest data only: the harness mines to a public test address.
+// Not covered yet, for want of harness support (#494): expanding a graph edge (the harness's coinbases are
+// never spent), a deposit to the exchange-tagged address feeding the sale, and the socket-guard log.
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
@@ -100,17 +104,30 @@ test("a descriptor is imported, a transaction opened and tagged, and a timely sa
       await expect(wallet.locator("td").nth(1)).toHaveText(/^2024-01-01T00:00:00/);
     }
 
-    // 5. The exchange's account, whose standing order (FIFO, set when the account was made) identifies a
-    // sale's lots before the sale; a purchase and a sale in it.
-    const account = await post(page, "/api/tax-accounts", { name: "Broker", kind: "custodial", entity_id: exchange });
-    await post(page, "/api/events", { kind: "buy", account, at: "2025-01-02T10:00:00Z", sats: 100_000, usd: "50.00" });
-    const sale = await post(page, "/api/events", {
-      kind: "sell",
-      account,
-      at: "2025-03-01T10:00:00Z",
-      sats: 40_000,
-      usd: "10.00",
+    // 5. The exchange's account: custodial, automatic mode, no standing order. The UI has no form for
+    // custodial accounts yet (#319), so it is made through the API; its events go through the Events form.
+    const account = await post(page, "/api/tax-accounts", {
+      name: "Broker",
+      kind: "custodial",
+      entity_id: exchange,
+      automatic: true,
     });
+    await page.locator("#events-refresh").click();
+    const rows = page.locator("#events-list tbody tr");
+    const record = async (kind: string, at: string, btc: string, usd: string, count: number) => {
+      await page.locator("#event-kind").selectOption(kind);
+      await page.locator("#event-account").selectOption({ label: "Broker" });
+      await page.locator("#event-at").fill(at);
+      await page.locator("#event-btc").fill(btc);
+      await page.locator("#event-usd").fill(usd);
+      await page.locator("#event-add").click();
+      await expect(rows).toHaveCount(count);
+    };
+    await record("buy", "2025-01-02T10:00", "0.001", "50.00", 1); // $20.00 for 0.0004
+    await record("buy", "2025-01-10T10:00", "0.001", "80.00", 2); // $32.00 for 0.0004: FIFO must not pick it
+    await record("sell", "2025-03-01T10:00", "0.0004", "10.00", 3);
+    const sale = (await rows.filter({ hasText: "Sell" }).locator(".id").innerText()).trim();
+    expect(sale).toMatch(/^[0-9]+$/);
 
     // 6. The year's Form 8949 shows the sale, with no late choice, and downloads after the warning.
     // The sync may still be scanning the wallets' scripts after the re-tag (ADR 0048): retry until it
@@ -130,9 +147,12 @@ test("a descriptor is imported, a transaction opened and tagged, and a timely sa
       report.locator(".export-confirm-download").click(),
     ]);
     const text = await readFile(await download.path(), "utf-8");
-    const [rows, , late, envelope] = text.split("\r\n\r\n");
-    expect(rows.split("\r\n")[1]).toContain(`"0.00040000 BTC","2025-01-02",2025-03-01,10.00,20.00,-10.00,"short","${sale}"`);
+    const [boxRows, totals, late, envelope] = text.split("\r\n\r\n");
+    // the earlier lot (FIFO): basis 20.00, acquired 2025-01-02, never the later lot's 32.00 and 2025-01-10
+    expect(boxRows.split("\r\n")[1]).toContain(`"H","0.00040000 BTC","2025-01-02",2025-03-01,10.00,20.00,-10.00,"short","${sale}"`);
+    expect(totals).toContain('"H",1,10.00,20.00,-10.00');
     expect(late.split("\r\n")).toHaveLength(1); // the late choices' header alone: the identification was timely
+    expect(envelope).toContain(`"account ${account}","kind=custodial; standing_method=none; automatic=yes; issues_1099da=no"`);
     expect(envelope).toContain(`"input_hash","${hash}"`);
 
     expect(await violations()).toEqual([]);
