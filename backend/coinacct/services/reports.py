@@ -181,7 +181,8 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 3  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks
+_HASH_FORMAT: Final = 4  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+# 4: chain places, recorded times and the chain-order blocks (ADR 0046)
 
 
 @dataclass(frozen=True, slots=True)
