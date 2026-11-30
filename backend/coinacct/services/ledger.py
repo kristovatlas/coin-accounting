@@ -426,29 +426,28 @@ def _ordered(
     index: _Index, spends: Mapping[int, Tx], chain: Chain, unchecked: list[Unchecked], left_out: set[int]
 ) -> tuple[dict[int, Tx], dict[int, ChainPlace], dict[int, datetime]]:
     """The traced spends in chain order, each with its place and its ordering moment (ADR 0046 §1,
-    1b-block): the later of its block time and the previous one's moment. A spend that can't run at its
-    moment blocks (`_unordered`), naming the other event, and its account is left out; the rest are
-    ordered again without it, as its spends now run at their recorded times. Each pass leaves out an
-    account, so it ends."""
+    1b-block): the later of its block time and the previous one's moment. The first spend in chain order
+    that can't run at its moment blocks (`_unordered`), naming the other event, and its account is left
+    out; the rest are ordered again without it, as its spends now run at their recorded times, so a
+    spend it pushed is judged afresh. Each pass leaves out an account, so it ends."""
     while True:
         live = {i: tx for i, tx in spends.items() if index.by_id[i].account not in left_out}
         places = {i: _place(tx, chain) for i, tx in live.items()}
         moments: dict[int, datetime] = {}
-        blocked: list[Unchecked] = []
+        found: Unchecked | None = None
         last: tuple[datetime, int] | None = None
         for i in sorted(live, key=lambda i: (places[i].height, places[i].position, i)):
             start = places[i].block_time
             at = start if last is None or last[0] <= start else last[0]
             found = _unordered(i, (start, at), None if last is None else last[1], live, index, chain)
-            if found is not None:
-                blocked.append(found)
+            if found is not None:  # the first only: the spends after it took their moments from it
+                break
             moments[i] = at
             last = (at, i)
-        if not blocked:
+        if found is None:
             return live, places, moments
-        for u in blocked:
-            unchecked.append(u)
-            left_out.add(index.by_id[u.event].account)
+        unchecked.append(found)
+        left_out.add(index.by_id[found.event].account)
 
 
 def _unordered(  # noqa: PLR0913, PLR0917 - one spend's checks, apart from `_ordered`'s loop
