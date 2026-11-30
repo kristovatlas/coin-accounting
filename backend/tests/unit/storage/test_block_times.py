@@ -19,6 +19,7 @@ from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db
 from coinacct.storage.migrations import STEPS
+from coinacct.storage.tracing import TracingError
 from tests.unit.services.test_ledger import STRANGER, Chain, h
 
 AT = "2026-11-29T12:00:00+00:00"
@@ -217,3 +218,27 @@ def test_a_transaction_cached_in_two_blocks_is_refused(conn: sqlite3.Connection)
     with pytest.raises(bt.BlockTimeConflict, match="sync first"):
         bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
     assert _rows(conn) == []
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("at", "2026-02-30T25:61:00+00:00"), ("made_at", "2026-99-29T12:00:00+00:00")],
+)
+def test_a_damaged_override_is_refused_with_the_remedy_t408(
+    conn: sqlite3.Connection, column: str, value: str
+) -> None:
+    """A row the schema's shape checks pass, but no real moment: every read refuses it, naming the
+    remedy, rather than fail with no explanation."""
+    cache(conn)
+    bt.set_block_time(conn, TXID, BLOCK_TIME, made_at=AT)
+    triggers = [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'block_time_override'"
+        )
+    ]
+    for t in triggers:
+        conn.execute(f"DROP TRIGGER {t}")
+    conn.execute(f"UPDATE block_time_override SET {column} = ?", (value,))  # noqa: S608 - a test's column
+    with pytest.raises(TracingError, match="restore the user DB from a backup"):
+        bt.holding(conn)

@@ -20,7 +20,7 @@ from coinacct.services.ledger import Ledger
 from coinacct.services.reports import UNSUPPORTED, Reports
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
-from coinacct.storage import chain_cache, tracing
+from coinacct.storage import block_times, chain_cache, tracing
 from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
@@ -431,7 +431,10 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
         "ignored_by_automatic": False,
         "standing_order": False,
         "txid": None,
+        "block_time": None,  # an off-chain event has no block
+        "block_time_override": None,
     }
+    assert (moved["block_time"], moved["block_time_override"]) == ("2025-02-01T12:00:00+00:00", None)
     assert (
         moved["to"],
         moved["fee_sats"],
@@ -458,6 +461,23 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
     assert out["late"] == [sold["late"]]
     assert (out["replay_stopped"], out["stale"]) == (None, [])
     assert [m["event"] for m in world.get("/api/reports/audit-trail?year=2024").json()["movements"]] == [a, b]
+
+
+def test_the_audit_trail_shows_an_override_beside_its_block_time_adr0046(world: World) -> None:
+    """ADR 0046 §6: the user's override sets the tax date, and the trail shows the block time beside it,
+    so a stated date is never taken for the chain's (the CSV: `unit/services/test_exports.py`)."""
+    _, coin = world.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")
+    sent = world.spend_tx("2025-02-01T12:00:00+00:00", [coin], 1_000)
+    world.add("spend", world.wallet, "2025-02-01T12:00:00Z", 1_000, usd="9.00", txid=sent)
+    override = datetime(2025, 2, 1, 10, 30, tzinfo=UTC)
+    block_times.set_block_time(world.db, sent, override, made_at=NOW)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    [moved] = [m for m in out["movements"] if m["kind"] == "wallet_tx"]
+    assert (moved["on"], moved["block_time"], moved["block_time_override"]) == (
+        "2025-02-01",
+        "2025-02-01T12:00:00+00:00",
+        "2025-02-01T10:30:00+00:00",
+    )
 
 
 @pytest.mark.parametrize(("kind", "usd"), [("sell", "9.00"), ("spend", "9.00"), ("gift_out", "0.00")])

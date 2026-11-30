@@ -565,6 +565,9 @@ export type Movement = {
   event?: number; // a stored event's id; a coin received from outside has its outpoint instead
   outpoint?: string;
   transaction?: string; // a wallet transaction no stored event records: its txid (ADR 0041 §2)
+  // a chain event's block time, and the user's override of it that set its tax date (ADR 0046 §6)
+  block_time: string | null;
+  block_time_override: string | null;
   account: number;
   on: string;
   sats: number;

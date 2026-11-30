@@ -350,3 +350,20 @@ def test_an_earlier_override_is_the_raw_time_for_the_opening_deadline_adr0046() 
     wallet_tx = placed(spend("s", later), later, ChainPlace(100, 3, NOON, early))
     result = run([HELD[0], *COIN, HELD[1], allocation, wallet_tx], wallets=WALLETS)
     assert result.opening_late == (LateOpening("open", NOON - timedelta(minutes=30), early, "s"),)
+
+
+def test_a_wallet_transactions_recorded_time_is_its_block_time_before_an_earlier_override_adr0046() -> None:
+    """§6: the factual checks keep the block time, though an earlier override starts the moment before it;
+    a recorded time past both is still refused."""
+    early = NOON - timedelta(hours=1)
+    ok = run(
+        [*COIN, placed(spend("s", early, raw_at=NOON), early, ChainPlace(100, 3, NOON, early))],
+        wallets=WALLETS,
+    )
+    assert ok.allocations
+    with pytest.raises(EngineError, match="recorded time is after its moment"):
+        late = NOON + timedelta(seconds=1)
+        run(
+            [*COIN, placed(spend("s", early, raw_at=late), early, ChainPlace(100, 3, NOON, early))],
+            wallets=WALLETS,
+        )

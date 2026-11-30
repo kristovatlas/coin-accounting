@@ -99,7 +99,7 @@ def test_an_override_moves_the_tax_date_of_a_spend_with_no_crossing_adr0046(
     assert run.unchecked == ()
     [w] = wallet_txs(run)
     assert (w.leaving.id, w.at, w.place) == (str(spend), override, engine.ChainPlace(150, 1, block, override))  # type: ignore[union-attr]
-    assert (w.on, w.leaving.raw_at) == (override.date(), override)  # type: ignore[union-attr]  # the earlier
+    assert (w.on, w.leaving.raw_at) == (override.date(), block)  # type: ignore[union-attr]  # §6: the block's
 
 
 def test_an_override_set_against_another_block_blocks_rather_than_go_adr0046(

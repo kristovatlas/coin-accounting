@@ -392,6 +392,8 @@ class Traced:
     receipt_txids: frozenset[str] = frozenset()  # every transaction the sync saw pay a traced wallet
     # the wallet transactions no stored event names, with no leaving event (ADR 0041 §2, `_unnamed`)
     unnamed: tuple[WalletTx, ...] = ()
+    # every block time override that holds, applied or stale, by id: the change-logged records (ADR 0046 §6)
+    overrides: tuple[block_times.BlockTime, ...] = ()
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
@@ -503,8 +505,20 @@ def traced_wallets(
         for key, u in sorted(unnamed.items())
         if key in order.received
     )
+    overrides = tuple(sorted(chain.overrides.values(), key=lambda o: o.id))
     return Traced(
-        wallets, coins, spends, chain.owners, blocked, places, moments, received, linked, paying, unnamed_txs
+        wallets,
+        coins,
+        spends,
+        chain.owners,
+        blocked,
+        places,
+        moments,
+        received,
+        linked,
+        paying,
+        unnamed_txs,
+        overrides,
     )
 
 
@@ -1252,9 +1266,9 @@ def engine_events(
         # the ordering moment (§1)
         moment = e.at if place is None else moments[s.id]
         on = (e.at if place is None else place.start).astimezone(zone).date()
-        # the recorded time a choice is judged against: the block time, or an earlier override, so an
-        # override never makes a late choice look on time (ADR 0046 §2, §6) nor follows the moment
-        raw_at = None if place is None else min(place.block_time, place.start)
+        # the recorded time a choice is judged against: the block time, whatever the override, so an
+        # override never makes a late choice look on time, nor an on-time one late (ADR 0046 §2, §6)
+        raw_at = None if place is None else place.block_time
         ident, account = str(s.id), str(e.account)
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
@@ -1356,6 +1370,8 @@ class Run:
     # on: a coin a wallet received or spent (m0019), or a link's; what was built on them can't be told
     # any more, so they block (T-506, ADR 0041 §5). Others queued (a graph-only one) don't.
     reorged_txids: tuple[str, ...] = ()
+    # every block time override that holds, applied or stale, as stored (ADR 0046 §6; T-503: in the hash)
+    overrides: tuple[block_times.BlockTime, ...] = ()
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1467,6 +1483,7 @@ class Ledger:
                 zone.key,
                 confirmations,
                 unnamed,
+                traced.overrides,
             )
 
 

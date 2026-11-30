@@ -119,7 +119,8 @@ date (time zones run from UTC-12 to UTC+14), and disposals come in the order of 
   monotonic, and an allowed link can come up to two hours after its coin's block time, so the caller
   orders chain events by their place in the chain (`ChainPlace`: height, then position in the block,
   then a received coin's rank among those one transaction pays) and gives each one an ordering moment
-  no earlier than the last (ADR 0046 §1), with its block time as its recorded time (`raw_at`, §2).
+  no earlier than the last (ADR 0046 §1), with its block time as its recorded time (`raw_at`, §2), even
+  where the user's override of it (§6) starts the moment earlier.
   The engine checks that order, that each moment is at or after its block time, and that every chain
   event carries its place or none does; it blocks a chain event run after an off-chain event of an
   account it touches recorded after its block time (`chain_order`), and judges a late choice and the
@@ -2183,10 +2184,17 @@ def _checked_moment(event: Disposal | Transfer | WalletTx | Received, last: date
     leaving event's recorded time, where given, is a moment no later than its own."""
     _check_moment(event.at, f"event {event.id!r}: its moment")
     leaving = (event.leaving, *event.also) if isinstance(event, WalletTx) else (event,)
+    # a wallet transaction's leaving events are recorded at its block time, which an earlier override
+    # can put after the moment (ADR 0046 §6: the factual checks keep the block time)
+    latest = (
+        event.place.block_time
+        if isinstance(event, WalletTx) and isinstance(event.place, ChainPlace)
+        else None
+    )
     for e in leaving:
         if isinstance(e, Disposal | Transfer) and e.raw_at is not None:
             _check_moment(e.raw_at, f"event {e.id!r}: its recorded time")
-            if e.raw_at > e.at:
+            if e.raw_at > e.at and (latest is None or e.raw_at > max(latest, e.at)):
                 raise EngineError(f"event {e.id!r}: its recorded time is after its moment")
     if abs((event.on - event.at.date()).days) > 1:
         raise EngineError(f"event {event.id!r}: its tax date is more than a day from its moment")

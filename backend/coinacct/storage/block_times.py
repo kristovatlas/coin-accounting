@@ -26,6 +26,7 @@ from coinacct.storage.accounts import AccountsError
 from coinacct.storage.chain_cache import cached_txs
 from coinacct.storage.change_log import append
 from coinacct.storage.db import transaction
+from coinacct.storage.tracing import TracingError
 
 RANGE: Final = timedelta(hours=2)  # either side of the block time (ADR 0046 §6, ADR 0041 §1's drift)
 NOT_CACHED: Final = "that transaction isn't in the chain cache, confirmed in one block: sync first"
@@ -55,8 +56,22 @@ def _text(at: datetime) -> str:
     return at.astimezone(UTC).isoformat(timespec="seconds")
 
 
+DAMAGED: Final = "a stored block time override is damaged (T-408): restore the user DB from a backup"
+
+
 def _row(row: Sequence[Any]) -> BlockTime:
-    return BlockTime(int(row[0]), row[1], row[2], datetime.fromisoformat(row[3]), row[4], row[5])
+    """A stored override, checked as a write would take it (T-408): every time a real, timezone-aware
+    moment, in whole seconds for its own; anything else is refused with the remedy."""
+    try:
+        at = datetime.fromisoformat(row[3])
+        for t in (row[4], row[5]):
+            if t is not None and datetime.fromisoformat(t).tzinfo is None:
+                raise ValueError
+    except (TypeError, ValueError):
+        raise TracingError(DAMAGED) from None
+    if at.tzinfo is None or at.microsecond or not is_hash(row[1]) or not is_hash(row[2]):
+        raise TracingError(DAMAGED)
+    return BlockTime(int(row[0]), row[1], row[2], at, row[4], row[5])
 
 
 def _logged(o: BlockTime) -> dict[str, Any]:
