@@ -476,6 +476,10 @@ export type Blocking =
   | { kind: "untraced"; account: number; reason: "no_tracking_start" }
   // a chain-order or date block also names the other event (ADR 0046 §1)
   | { kind: "untraced"; event: number; reason: string; other?: number }
+  // a transaction from outside paying a traced wallet coins the run can't pass (ADR 0041 §4)
+  | { kind: "untraced"; account: number; txid: string; reason: string; other?: number }
+  // a received coin no link covers, after its wallet's tracking start (ADR 0041 §3)
+  | { kind: "untraced"; outpoint: string; reason: string }
   | { kind: "reorged"; event: number };
 /** A lot part as the ledger shows it: an allocation, a gift given or a moved part. */
 export type Part = {

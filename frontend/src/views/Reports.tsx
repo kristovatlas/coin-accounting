@@ -85,16 +85,40 @@ function untraced(event: number, reason: string, other?: number): string {
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
 }
 
+// A transaction from outside paying a traced wallet that the run can't pass yet (ADR 0041 §4).
+function receivedTx(account: number, txid: string, reason: string, other?: number): string {
+  const tx = `Transaction ${txid}, paying wallet account ${account},`;
+  if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
+  if (reason === "identical_outputs")
+    return `${tx} pays it two outputs of the same value and script, so which one takes which lots can't be told apart.`;
+  if (reason === "chain_order" && other !== undefined)
+    return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time. Correct that event's timestamp.`;
+  if (reason === "chain_date" && other !== undefined)
+    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+  return `${tx} can't be traced: ${reason}.`;
+}
+
+// A received coin's placeholder lot: the wallet's pool fell short of it (ADR 0041 §4).
+function placeholder(lot: string): string | null {
+  const m = /^rx(.+)@@placeholder$/.exec(lot);
+  return m
+    ? `Coin ${m[1]}, received before its wallet's tracking start, holds more than the wallet's unlinked lots cover. Link a purchase to it, or enter one.`
+    : null;
+}
+
 function blocking(b: Blocking): string {
   switch (b.kind) {
     case "missing_lots":
       return `Event ${b.event}: ${btc(b.sats)} BTC (proceeds ${b.proceeds}) has no lots to come from. Enter the purchase or transfer it came from.`;
-    case "unknown_basis":
-      return `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "untraced":
+      if ("txid" in b) return receivedTx(b.account, b.txid, b.reason, b.other);
+      if ("outpoint" in b)
+        return `Coin ${b.outpoint} was received from outside after its wallet's tracking start, and no recorded purchase or transfer is linked to it. Record where it came from and link it, or move the tracking start.`;
       return "account" in b
         ? `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`
         : untraced(b.event, b.reason, b.other);
+    case "unknown_basis":
+      return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "reorged":
       return `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
