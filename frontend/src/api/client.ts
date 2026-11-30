@@ -474,7 +474,8 @@ export type Blocking =
   | { kind: "unknown_basis"; lot: string }
   // a wallet with no tracking start names its account; every other untraced block, its event (ADR 0041)
   | { kind: "untraced"; account: number; reason: "no_tracking_start" }
-  | { kind: "untraced"; event: number; reason: string }
+  // a chain-order or date block also names the other event (ADR 0046 §1)
+  | { kind: "untraced"; event: number; reason: string; other?: number }
   | { kind: "reorged"; event: number };
 /** A lot part as the ledger shows it: an allocation, a gift given or a moved part. */
 export type Part = {

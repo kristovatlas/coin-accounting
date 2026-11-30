@@ -74,6 +74,15 @@ const parts = (p: Part[]) => p.map((x) => `${x.lot}: ${figures(x)}`).join("; ");
 // ones (ADR 0040, "Lot ids").
 const alternatives = (p: Part[]) => p.map(figures).join("; ");
 
+// A traced spend that can't run in chain order names the other event and the remedy (ADR 0046 §1).
+function untraced(event: number, reason: string, other?: number): string {
+  if (reason === "chain_order" && other !== undefined)
+    return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time, or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
+  if (reason === "chain_date" && other !== undefined)
+    return `Event ${event}'s transaction would run after event ${other}'s, which is in a block dated later, so it would take another tax date than its own block's. A block-time override isn't available yet.`;
+  return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
+}
+
 function blocking(b: Blocking): string {
   switch (b.kind) {
     case "missing_lots":
@@ -83,7 +92,7 @@ function blocking(b: Blocking): string {
     case "untraced":
       return "account" in b
         ? `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`
-        : `Event ${b.event} can't be traced: ${b.reason}`;
+        : untraced(b.event, b.reason, b.other);
     case "reorged":
       return `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)

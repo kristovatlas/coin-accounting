@@ -1643,3 +1643,16 @@ def test_a_date_change_is_judged_in_the_users_zone_adr0046(
     spend = ev.add_event(conn, ev.Event("spend", chain.wallet, late, 600, D("30.00"), txid=first.txid), at=AT)
     second = _second_spend(chain, datetime(2025, 3, 2, 4, 55, tzinfo=UTC))  # 23:55 on 1 March there
     assert ledger.run().unchecked == (Unchecked(second, "chain_date", spend),)
+
+
+def test_a_damaged_stored_position_refuses_the_run_t408(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A spend's position set to 0 outside the app would order it first in its block: the run is refused
+    with the remedy, never ordered on it."""
+    conn, ledger = db
+    chain.bought()
+    chain.spend()
+    conn.execute("UPDATE tx_cache SET position = 0 WHERE txid = ?", (h(2),))
+    with pytest.raises(ImportRefused, match="damaged"):
+        ledger.run()
