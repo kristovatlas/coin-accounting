@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin
@@ -671,3 +672,15 @@ def test_a_burned_output_the_scan_hasnt_recorded_isnt_a_receipt_gap_adr0041(
 def cc_tip(height: int) -> Tip:
     """The block at `height` on the cached chain, as a fork point."""
     return Tip(h(10_000 + height), height)
+
+
+def test_a_receipt_both_pending_and_cached_shallow_blocks_once_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A pass from the tip before the one the snapshot holds can still list a transaction the cache has
+    since taken at one confirmation: it blocks once, as the first block leaves the wallet out of the
+    receipts' checks (ADR 0041 §5)."""
+    receive(chain, height=Chain.TIP_HEIGHT)  # one confirmation
+    view = MempoolView((PendingActivity("receive", WALLET_SCRIPT, h(50), 0, 2_000),), None, h(1))
+    run = Ledger(db[1]._open_reader, lambda: view).run()
+    assert run.unchecked.count(UncheckedCoin(chain.wallet, h(50), "unconfirmed")) == 1

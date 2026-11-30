@@ -614,3 +614,62 @@ def test_one_pending_event_reported_two_ways_hides_the_pass_t205(conn: sqlite3.C
 
     result = chain_sync.sync(Inconsistent(500), conn, [SUBJECT, Scan("t", ("addr(bcrt1qother)",))])
     assert result.pending == () and result.mempool_refused == ("s", "t")
+
+
+def test_a_mempool_refresh_runs_the_pass_alone_at_the_caches_tip_t207(conn: sqlite3.Connection) -> None:
+    """Between blocks (ADR 0041 §5): no scan, nothing stored; no tip yet gives no pass."""
+    assert chain_sync.mempool_refresh(Mempool(500), conn, [BUSY, SUBJECT]) == chain_sync.MempoolPass(None)
+    assert chain_sync.sync(Mempool(500), conn, [SUBJECT]).complete
+    marker = last_tip(conn)
+    found = chain_sync.mempool_refresh(Mempool(500), conn, [BUSY, SUBJECT])
+    assert found.pending is not None and [p.txid for p in found.pending] == [f"{1:064x}"]
+    assert (found.refused, found.tip, last_tip(conn)) == (("busy",), marker, marker)
+
+
+QUIET, LOUD = "0014" + "21" * 20, "0014" + "22" * 20
+BUCKET = Scan("addrs:0:b", (f"raw({QUIET})", f"raw({LOUD})"))
+
+
+class Bucket(Node):
+    """A bucket whose one script is over the mempool limit: asked whole or alone, it is busy."""
+
+    def call(self, method: str, params: Any = ()) -> Any:
+        if method == "getdescriptoractivity" and params[0] == [] and params[2] is True:
+            self.calls.append((method, params))
+            n = mempool.MAX_PENDING + 1 if f"raw({LOUD})" in params[1] else 1
+            spk = LOUD if n > 1 else QUIET
+            return {
+                "activity": [
+                    {
+                        "type": "receive",
+                        "amount": Decimal("0.2"),
+                        "txid": f"{i + 7:064x}",
+                        "vout": 0,
+                        "output_spk": {"hex": spk},
+                    }
+                    for i in range(n)
+                ]
+            }
+        return super().call(method, params)
+
+
+def test_a_busy_script_refuses_only_itself_not_its_bucket_t205(conn: sqlite3.Connection) -> None:
+    """A bucket over the limit is asked again one script at a time: a busy script (someone else's,
+    say) never hides the bucket's other scripts, which may be a traced wallet's (ADR 0041 §5)."""
+    result = chain_sync.sync(Bucket(500), conn, [BUCKET])
+    assert result.mempool_refused == () and result.mempool_refused_scripts == (LOUD,)
+    assert result.pending is not None and [(p.script_hex, p.txid) for p in result.pending] == [
+        (QUIET, f"{7:064x}")
+    ]
+
+
+def test_a_bucket_too_big_to_split_is_refused_whole_t205(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chain_sync, "SPLIT_LIMIT", 1)
+    result = chain_sync.sync(Bucket(500), conn, [BUCKET])
+    assert (result.mempool_refused, result.mempool_refused_scripts, result.pending) == (
+        ("addrs:0:b",),
+        (),
+        (),
+    )

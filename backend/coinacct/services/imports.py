@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final
@@ -296,6 +296,32 @@ def _digest(*parts: str) -> str:
 def descriptor_subject(d: accounts.Descriptor) -> str:
     """The scan subject of a descriptor's current window (see the module docstring)."""
     return f"desc:{_digest(d.text, str(d.range_end), str(d.start_height))}"
+
+
+def covered_scripts(
+    conn: Connection, scans: Sequence[Scan], refused: Collection[str], busy: Collection[str] = ()
+) -> frozenset[str] | None:
+    """The scripts a mempool pass over the `scans` a sync ran (`subjects`) covered: every scan's but the
+    `refused` ones', an address bucket's own `raw()` members and a descriptor's derived scripts over the
+    window it scanned, less the `busy` scripts a split bucket refused. None if a refused subject isn't
+    among the scans, or a scan holds anything else: the caller then counts no script covered (ADR 0041
+    §5)."""
+    names = set(refused)
+    by_subject = {descriptor_subject(d): d for d in accounts.descriptors(conn)}
+    out: set[str] = set()
+    for scan in scans:
+        if scan.subject in names:
+            names.discard(scan.subject)
+            continue
+        d = by_subject.get(scan.subject)
+        if d is not None:
+            out.update(script for i, script in accounts.descriptor_scripts(conn, d.id) if i <= d.range_end)
+            continue
+        for o in scan.scanobjects:
+            if not (isinstance(o, str) and o.startswith("raw(") and o.endswith(")")):
+                return None
+            out.add(o[4:-1])
+    return None if names else frozenset(out - set(busy))
 
 
 def subjects(conn: Connection) -> list[Scan]:

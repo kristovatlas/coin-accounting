@@ -125,7 +125,11 @@ function receivedTx(account: number, txid: string, reason: string, other?: numbe
 // A transaction spending a traced wallet's coins that no stored event records, which the run can't pass
 // yet (ADR 0041 §2).
 function unnamedTx(account: number, txid: string, reason: string, other?: number, otherTxid?: string): string {
-  const tx = `Transaction ${txid}, spending coins of wallet account ${account} with no event recording it,`;
+  // an unconfirmed one comes from the mempool, whether or not an event records it
+  const tx =
+    reason === "unconfirmed"
+      ? `Transaction ${txid}, spending coins of wallet account ${account},`
+      : `Transaction ${txid}, spending coins of wallet account ${account} with no event recording it,`;
   if (reason === "no_transaction") return `${tx} isn't in the chain cache yet. Sync the chain again.`;
   if (reason === "cache_mismatch")
     return CACHE_DAMAGED(tx);
@@ -188,9 +192,11 @@ function blocking(b: Blocking): string {
           : receivedTx(b.account, b.txid, b.reason, b.other, b.other_txid);
       if ("transaction" in b) return unrecorded(b.transaction, b.reason);
       if ("outpoint" in b) return receivedCoin(b.outpoint, b.reason);
-      return "account" in b
-        ? `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`
-        : untraced(b.event, b.reason, b.other, b.other_txid);
+      if ("account" in b)
+        return b.reason === "mempool_unchecked"
+          ? `Wallet account ${b.account}'s unconfirmed transactions couldn't all be checked: the app's check of the node's mempool hasn't covered every one of its addresses yet (it runs after start-up, at each new block and every half minute), or an address has more unconfirmed activity than the check's limit, or the node stopped answering. This clears by itself once a check covers every address; a very busy address's clears once its transactions confirm.`
+          : `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`;
+      return untraced(b.event, b.reason, b.other, b.other_txid);
     case "unknown_basis":
       return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "reorged":
