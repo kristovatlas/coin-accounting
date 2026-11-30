@@ -1350,7 +1350,8 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(
 
 
 class ChainNode:
-    """A node holding `Chain`'s blocks, which answers `getrawtransaction` from `known` (#372)."""
+    """A node holding `Chain`'s blocks, which answers `getrawtransaction` and `getblock` from `known`
+    (#372)."""
 
     def __init__(self, known: dict[str, Tx]) -> None:
         self.known = known
@@ -1371,6 +1372,9 @@ class ChainNode:
             }
         if method == "getrawtransaction":
             return core_json(self.known[params[0]])
+        if method == "getblock":  # a coinbase, then the known transactions in the block (ADR 0046 §5)
+            listed = sorted(t for t, x in self.known.items() if x.blockhash == params[0])
+            return {"hash": params[0], "confirmations": 1, "tx": [f"{9_999:064x}", *listed]}
         raise AssertionError(method)
 
 

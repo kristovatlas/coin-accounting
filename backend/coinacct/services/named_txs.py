@@ -8,7 +8,15 @@ of every chain sync (`services.chain_sync.sync`), caches the rest of what the le
 - **What:** the txid of every stored leaving event of a self-custody account, and of every lot link
   (`storage.tracing`), read in one snapshot. A txid is skipped once the cache holds a copy the
   ledger can use (`Tx.whole`, as `services.ledger` reads it), or a coinbase, which never is whole and
-  which the ledger blocks as a link anyway (`bad_link`): asking again could add nothing. A copy
+  which the ledger blocks as a link anyway (`bad_link`), and every copy's position in its block is
+  known: asking again could add nothing.
+- **Positions (ADR 0046 §5):** the ledger orders chain events by height, then position in the block.
+  Once a named transaction is cached, each copy whose position isn't known yet gets it from its
+  block's txid list (`txs.block_txids`, one `getblock` per distinct block in a step; the step keeps
+  only the positions of its own batch's txids, T-205), stored against the cache's reference tip
+  (`storage.chain_cache.put_position`).
+  A block that left the active chain is skipped (`not_found`); a list without the transaction, or a
+  position the cache refuses, is `refused`. A copy
   missing spent outputs (one an older graph view cached as Core sent it) is asked for again, and
   the filled-in copy completes its row (`storage.chain_cache.put_tx`).
 - **How:** through `chain/txs`, as the graph view fetches (F2 only, architecture §5): by `txindex`,
@@ -45,9 +53,9 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from coinacct.chain import reorg, txs
 from coinacct.chain.txs import ChainRpc, NodeError
@@ -63,9 +71,10 @@ MAX_FETCHES: Final = 100
 # Node calls per sync (T-205), spent-output fetches included: a few seconds on a local node.
 MAX_CALLS: Final = 1_000
 # What `chain/` spends on each (T-205): `reorg.node_tip` makes three calls; `txs.fetch_tx` without a
-# block hash makes one, and `txs.fill_prevouts` one per distinct parent.
+# block hash makes one, `txs.fill_prevouts` one per distinct parent, and `txs.block_txids` one.
 TIP_CALLS: Final = 3
 FETCH_CALLS: Final = 1
+BLOCK_CALLS: Final = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,19 +91,24 @@ class NamedTxs:
     unconfirmed: int = 0
     left: int = 0
     stopped: bool = False
+    positioned: int = 0  # cached already, and only its position in the block was asked for
 
     @property
     def more(self) -> bool:
         """Whether another sync soon would get on: txids are left, and this step made progress."""
-        return self.left > 0 and self.cached > 0 and not self.stopped
+        return self.left > 0 and (self.cached + self.positioned) > 0 and not self.stopped
 
 
 class _Calls:
     """The node calls a step has left (`MAX_CALLS`, T-205), counted as `chain/` makes them."""
 
-    def __init__(self, budget: int) -> None:
+    def __init__(self, budget: int, batch: Collection[str] = ()) -> None:
         self.budget = budget
         self.left = budget
+        self.batch = frozenset(batch)  # the txids this step may ask about
+        # each block asked this step: the positions of the batch's txids it lists, and no others, so a
+        # step holds at most one position per txid however long the blocks' lists are (T-205)
+        self.blocks: dict[str, dict[str, int]] = {}
 
     def spend(self, n: int) -> None:
         self.left -= n
@@ -121,17 +135,38 @@ def named_txids(conn: Connection) -> list[str]:
                 and s.event.txid is not None
             }
             named |= {h.link.txid for held in tracing.all_links(conn, stored).values() for h in held}
-            return sorted(t for t in named if is_hash(t) and not _settled(chain_cache.cached_txs(conn, t)))
+            return sorted(t for t in named if is_hash(t) and not _settled(conn, t))
         finally:
             if conn.in_transaction:  # SQLite may have rolled back already: keep the first error
                 conn.execute("COMMIT")
 
 
-def _settled(copies: Sequence[Tx]) -> bool:
-    """Whether fetching the transaction again could add nothing: it is cached, and every copy is
-    whole (`Tx.whole`, the ledger's test) or a coinbase, which never is (two copies are only ever
-    BIP30's duplicate coinbases)."""
+def _whole(copies: Sequence[Tx]) -> bool:
+    """Whether fetching the transaction again could add nothing to its rows: it is cached, and every
+    copy is whole (`Tx.whole`, the ledger's test) or a coinbase, which never is (two copies are only
+    ever BIP30's duplicate coinbases)."""
     return bool(copies) and all(c.whole or c.coinbase for c in copies)
+
+
+def _settled(conn: Connection, txid: str) -> bool:
+    """Whether the step could add nothing for `txid`: its copies are whole, and each one's position in
+    its block is known (ADR 0046 §5). A damaged stored position (T-408) leaves it unsettled, and `_place`
+    refuses that txid alone, with no node call, so one damaged row never stops the step for the others."""
+    copies = chain_cache.cached_txs(conn, txid)
+    return _whole(copies) and all(isinstance(_stored(conn, c), int) for c in copies)
+
+
+def _stored(conn: Connection, copy: Tx) -> int | Literal["damaged"] | None:
+    """A cached copy's stored position: None if it isn't known yet, "damaged" if the cache refuses it
+    (T-408). A busy DB isn't damage: it is raised, and the step stops for the next sync."""
+    if copy.blockhash is None:
+        return None
+    try:
+        return chain_cache.position(conn, copy.txid, copy.blockhash, coinbase=copy.coinbase)
+    except DbBusy:
+        raise
+    except DbError:
+        return "damaged"
 
 
 def _sqlite_name(e: SqliteError) -> str:
@@ -155,7 +190,8 @@ def cache_named(
         wanted = named_txids(conn)
         tip = chain_cache.reference_tip(conn) if wanted else None
     except (DbError, events.EventError, tracing.TracingError) as e:
-        # A damaged row's remedy is the ledger's to show (T-408); a busy DB waits for the next sync.
+        # A damaged event or link's remedy is the ledger's to show (T-408); a damaged stored position
+        # stops only its own txid (`_settled`, `_place`); a busy DB waits for the next sync.
         log.warning("couldn't read the transactions events name (%s); none cached", type(e).__name__)
         return NamedTxs(stopped=True)
     except SqliteError as e:
@@ -167,7 +203,7 @@ def cache_named(
     start = 0 if tip is None else (tip.height * limit) % len(wanted)
     order = wanted[start:] + wanted[:start]
     counts: Counter[str] = Counter()
-    budget = _Calls(calls)
+    budget = _Calls(calls, order[:limit])
     asked = 0
     stopped = False
     try:
@@ -177,7 +213,7 @@ def cache_named(
             if cancelled():
                 stopped = True
                 break
-            if budget.left < FETCH_CALLS + TIP_CALLS:
+            if budget.left < FETCH_CALLS + TIP_CALLS + BLOCK_CALLS:
                 break  # the bound: the rest wait
             outcome, after = _one(rpc, conn, txid, before, budget)
             if outcome == "budget":
@@ -204,6 +240,7 @@ def cache_named(
         counts["unconfirmed"],
         len(order) - asked,
         stopped,
+        counts["positioned"],
     )
 
 
@@ -213,7 +250,63 @@ def _parents(tx: Tx) -> int:
     return len({i.prevout.txid for i in tx.inputs if not i.coinbase and i.spent is None and i.prevout})
 
 
-def _one(  # noqa: PLR0911 - one outcome per way a fetch can end
+def _one(rpc: ChainRpc, conn: Connection, txid: str, before: Tip, budget: _Calls) -> tuple[str, Tip]:
+    """Cache one transaction and its position in its block: its outcome, and the node's tip after it.
+    "positioned": it was cached whole already, and only its position was asked for."""
+    if _whole(chain_cache.cached_txs(conn, txid)):
+        return _place(rpc, conn, txid, before, budget, done="positioned")
+    outcome, after = _fetch(rpc, conn, txid, before, budget)
+    if outcome != "cached":
+        return outcome, after
+    return _place(rpc, conn, txid, after, budget, done="cached")
+
+
+def _place(  # noqa: PLR0911, PLR0913 - one outcome per way it can end; as `_one`, and its outcome
+    rpc: ChainRpc, conn: Connection, txid: str, tip: Tip, budget: _Calls, *, done: str
+) -> tuple[str, Tip]:
+    """Record the position of each cached copy of `txid` whose position isn't known, from its block's
+    txids (ADR 0046 §5): `done` once each is known. "budget": a block's txids don't fit in the node calls
+    left. A block that left the active chain is "not_found"; a block not listing the transaction, or a
+    position the cache refuses, "refused". The block's list depends only on its hash, and the cache
+    checks `tip` is still its reference tip, so the node's tip isn't read again (T-207)."""
+    blocks = budget.blocks
+    for copy in chain_cache.cached_txs(conn, txid):
+        blockhash = copy.blockhash
+        stored = _stored(conn, copy)
+        if stored == "damaged":
+            log.warning("a stored position was refused; no position")
+            return "refused", tip
+        if blockhash is None or stored is not None:
+            continue
+        if blockhash not in blocks:
+            if budget.left < BLOCK_CALLS:
+                return "budget", tip
+            budget.spend(BLOCK_CALLS)
+            try:
+                keep = budget.batch | {txid}
+                blocks[blockhash] = {t: i for i, t in enumerate(txs.block_txids(rpc, blockhash)) if t in keep}
+            except txs.StaleBlockError:
+                return "not_found", tip
+            except txs.MalformedTxError as e:
+                log.warning("a block's transaction list was refused (%s); no position", type(e).__name__)
+                return "refused", tip
+        found = blocks[blockhash].get(txid)
+        if found is None:
+            log.warning("a cached transaction isn't in its block's list; no position")
+            return "refused", tip
+        try:
+            chain_cache.put_position(conn, txid, blockhash, found, tip)
+        except chain_cache.StaleTipError:
+            return "moved", tip
+        except DbBusy:
+            raise
+        except DbError as e:
+            log.warning("a position was refused by the user DB (%s)", type(e).__name__)
+            return "refused", tip
+    return done, tip
+
+
+def _fetch(  # noqa: PLR0911 - one outcome per way a fetch can end
     rpc: ChainRpc, conn: Connection, txid: str, before: Tip, budget: _Calls
 ) -> tuple[str, Tip]:
     """Fetch and cache one transaction: its outcome, and the node's tip after it. "moved": the tip
@@ -224,9 +317,9 @@ def _one(  # noqa: PLR0911 - one outcome per way a fetch can end
         tx = txs.fetch_tx(rpc, txid)
         if tx.confirmed and not tx.prevouts_known:
             parents = _parents(tx)
-            if FETCH_CALLS + parents + TIP_CALLS > budget.budget - TIP_CALLS:
+            if FETCH_CALLS + parents + TIP_CALLS + BLOCK_CALLS > budget.budget - TIP_CALLS:
                 raise txs.BudgetExceededError("too many parents to look up in one sync")
-            if parents + TIP_CALLS > budget.left:
+            if parents + TIP_CALLS + BLOCK_CALLS > budget.left:
                 return "budget", before
             budget.spend(parents)
             tx = txs.fill_prevouts(rpc, tx)

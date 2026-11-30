@@ -108,6 +108,9 @@ def test_a_sync_caches_a_wallet_spend_whole_and_the_ledger_traces_it_t508(
     assert copy.confirmations == node.admin("getrawtransaction", [spend, True])["confirmations"]
     [link] = cc.cached_txs(conn, received)
     assert link.whole and link.blockhash == received_in
+    # each one's position is its index in Core's own list of the block (ADR 0046 §5)
+    for txid, block in ((spend, spent_in), (received, received_in)):
+        assert cc.position(conn, txid, block) == node.admin("getblock", [block, 1])["tx"].index(txid)
 
     after = ledger.run()
     assert (after.unchecked, after.blocking) == ((), ())

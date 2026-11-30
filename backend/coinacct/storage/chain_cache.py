@@ -15,7 +15,8 @@ rules keep a reorg from leaving stale or orphaned data behind (T-207):
   moved in between is `StaleTipError` here.
 - **A row is written once.** Writing the same row again is a no-op; a different row under the same
   key is refused, never silently kept or replaced. The one exception: a cached transaction missing
-  spent outputs may be completed by a copy that adds them and changes nothing else (`put_tx`).
+  spent outputs may be completed by a copy that adds them and changes nothing else (`put_tx`), and
+  its position in its block is set once, from unknown (`put_position`, ADR 0046 §5).
 - **Negative answers are snapshots** ("unspent at this tip"), never facts.
 - **Coverage** is one contiguous height range per subject, with its stop block's hash.
 - **Mempool results never come here;** they are rebuilt on every refresh.
@@ -27,7 +28,7 @@ import json
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 
 from coinacct.domain.chain import MAX_SATS, Outpoint, Tx, TxIn, TxOut, is_hash, is_hex
 from coinacct.storage.chain_state import Tip, last_tip, set_tip
@@ -201,6 +202,61 @@ def _completes(txid: str, blockhash: str, stored: str, new: str) -> bool:
         (a.prevout, a.sequence) == (b.prevout, b.sequence) and a.spent in (None, b.spent)
         for a, b in zip(old.inputs, now.inputs, strict=True)
     )
+
+
+MAX_POSITION: Final = 99_999  # the last index in the longest block list `chain.txs` takes (MAX_BLOCK_TXS)
+
+
+def put_position(conn: sqlite3.Connection, txid: str, blockhash: str, position: int, at: Tip) -> None:
+    """Record where the cached transaction `txid` sits in block `blockhash` (its index in the block's
+    transaction list, ADR 0046 §5), computed against tip `at`, which must still be the reference tip
+    (T-207). Setting the position it has is a no-op; another is refused, and so is a transaction the
+    cache doesn't hold in that block. A coinbase is always at 0, and only it."""
+    if (
+        not is_hash(txid)
+        or not is_hash(blockhash)
+        or isinstance(position, bool)
+        or not isinstance(position, int)
+    ):
+        raise ValueError("a position names a txid, a block hash and an index")
+    if not 0 <= position <= MAX_POSITION:
+        raise ValueError("a position in a block is between 0 and the longest list's last index")
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT height, data, position FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
+        ).fetchone()
+        if row is None:
+            raise DbError("only a cached transaction has a position")
+        _at(conn, at, int(row[0]), blockhash)
+        if row[2] is not None:
+            if int(row[2]) != position:
+                raise DbError("a cached transaction's position can't change (T-207)")
+            return
+        if _decode(txid, blockhash, 1, str(row[1])).coinbase != (position == 0):
+            raise DbError("a block's coinbase, and only it, is at position 0")
+        conn.execute(
+            "UPDATE tx_cache SET position = ? WHERE txid = ? AND blockhash = ?", (position, txid, blockhash)
+        )
+
+
+def position(
+    conn: sqlite3.Connection, txid: str, blockhash: str, *, coinbase: bool | None = None
+) -> int | None:
+    """The cached transaction's position in its block, or None if it isn't cached there or the
+    position isn't known yet. A stored position `put_position` couldn't have written (0 for anything but
+    a coinbase, or not 0 for one) is refused (T-408); the schema refuses one out of range. `coinbase`, the
+    copy's own flag when the caller has decoded it already (`cached_txs`), saves decoding it again."""
+    row = conn.execute(
+        "SELECT data, position FROM tx_cache WHERE txid = ? AND blockhash = ?", (txid, blockhash)
+    ).fetchone()
+    if row is None or row[1] is None:
+        return None
+    found = int(row[1])  # m0018's CHECK holds it to 0..MAX_POSITION
+    if coinbase is None:
+        coinbase = _decode(txid, blockhash, 1, str(row[0])).coinbase
+    if coinbase != (found == 0):
+        raise DbError("a cached transaction's stored position is damaged (T-408)")
+    return found
 
 
 def get_tx(conn: sqlite3.Connection, txid: str, blockhash: str) -> Tx | None:
