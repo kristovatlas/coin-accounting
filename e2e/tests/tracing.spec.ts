@@ -1,12 +1,14 @@
-// M6's coin tracing screens (ADR 0041, ADR 0046 §6, #293): set and clear a wallet's tracking start,
-// open an event's links and see malformed links refused before anything is sent, and see a block-time
-// override refused for a malformed txid (in the page) and for a transaction the chain cache doesn't
-// hold (by the app, with its own message). The production build under the real CSP. Synthetic data only.
+// M6's coin tracing screens (ADR 0041, ADR 0046 §6, #293): set and clear a wallet's tracking start;
+// open an event's links, see malformed links refused before anything is sent, add a link and remove it,
+// and see a failed open clear the old event's panel; see a block-time override refused for a malformed
+// txid (in the page) and for a transaction the chain cache doesn't hold (by the app, in its words), then
+// set one for a cached transaction and withdraw it. The production build under the real CSP. Synthetic
+// data only: the harness mines to a public test address.
 import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { MINED_TO, startApp, stop, watchCsp } from "./app";
 
 /** A POST through the API with the page's own session (same origin, under the CSP). Throws on a refusal,
  * so a setup step can't fail silently. */
@@ -82,10 +84,35 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await page.locator("#link-txid").fill("ab".repeat(32));
     await page.locator("#link-add-button").click();
     await expect(page.locator("#tracing-error")).toHaveText("Enter the output's number (0 or more).");
+    await page.locator("#link-vout").fill("1e2"); // not output 100
+    await page.locator("#link-add-button").click();
+    await expect(page.locator("#tracing-error")).toHaveText("Enter the output's number (0 or more).");
     await page.locator("#link-vout").fill("0");
     await page.locator("#link-btc").fill("1,5");
     await page.locator("#link-add-button").click();
     await expect(page.locator("#tracing-error")).toHaveText("Enter the amount the link covers, in BTC.");
+
+    // A link is added (no chain data needed: the purchase arrived in a self-custody wallet), listed as the
+    // user's, and removed. An uppercase txid is taken in lowercase.
+    await page.locator("#link-txid").fill("AB".repeat(32));
+    await page.locator("#link-btc").fill("0.0005");
+    await page.locator("#link-add-button").click();
+    const link = page.locator("#links tbody tr");
+    await expect(link).toHaveCount(1);
+    await expect(link.locator(".txid")).toHaveText(`${"ab".repeat(32)}:0`);
+    await expect(link.locator("td").nth(1)).toHaveText("0.00050000");
+    await expect(link.locator("td").nth(2)).toHaveText("user");
+    await expect(page.locator("#link-txid")).toHaveValue(""); // cleared once added
+    await link.locator(".remove-link").click();
+    await expect(page.locator("#links-panel")).toContainText("No links.");
+    await page.locator("#links-show").click(); // still none once reopened
+    await expect(page.locator("#links-panel")).toContainText("No links.");
+
+    // Another event's number that doesn't exist: the old panel goes, so nothing can be linked to it.
+    await page.locator("#links-event").fill(String(buy + 100));
+    await page.locator("#links-show").click();
+    await expect(page.locator("#tracing-error")).not.toHaveCount(0);
+    await expect(page.locator("#links-panel")).toHaveCount(0);
 
     // A block-time override: a malformed txid is refused in the page, an uncached one by the app.
     await expect(page.locator("#tracing")).toContainText("No overrides.");
@@ -99,6 +126,36 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await page.locator("#override-set").click();
     await expect(page.locator("#tracing-error")).toContainText("sync first");
     await expect(page.locator("#block-times")).toHaveCount(0);
+
+    // A cached, confirmed transaction takes an override within two hours of its block's time, which
+    // is listed and then withdrawn. The miner's address, imported and scanned, has one; opening it in
+    // the graph caches it. Regtest's blocks were mined moments ago, so now is within two hours.
+    await page.locator("#kind-addresses").check();
+    await page.locator("#import-text").fill(MINED_TO);
+    await page.locator("#preview-button").click();
+    await page.locator("#import-button").click();
+    await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    const mined = page.locator("#holdings-addresses tbody tr", { hasText: MINED_TO });
+    await expect(async () => {
+      await page.locator("#holdings-refresh").click();
+      await expect(mined.locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
+    }).toPass({ timeout: 60_000 });
+    const outpoint = (await page.locator("#holdings-utxos .txid").first().textContent())?.trim() ?? "";
+    const [txid] = outpoint.split(":");
+    expect(txid).toMatch(/^[0-9a-f]{64}$/);
+    await page.locator("#graph-txid").fill(txid);
+    await page.locator("#graph-open").click();
+    await expect(page.locator("#graph-panel-txid")).toHaveText(txid);
+    await page.locator("#override-txid").fill(txid);
+    await page.locator("#override-at").fill(new Date().toISOString().slice(0, 19));
+    await page.locator("#override-set").click();
+    const override = page.locator("#block-times tbody tr");
+    await expect(override).toHaveCount(1);
+    await expect(override.locator(".txid")).toHaveText(txid);
+    await expect(page.locator("#tracing-error")).toHaveCount(0);
+    await override.locator(".withdraw-override").click();
+    await expect(page.locator("#block-times")).toHaveCount(0);
+    await expect(page.locator("#tracing")).toContainText("No overrides.");
 
     expect(await violations()).toEqual([]);
   } finally {

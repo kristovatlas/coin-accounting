@@ -33,6 +33,8 @@ function utc(local: string): string {
 }
 
 const TXID = /^[0-9a-f]{64}$/;
+// Whole decimal numbers only: `Number` would read " " as 0 and "1e2" as 100, another output or event.
+const DIGITS = /^[0-9]{1,9}$/;
 
 /** The open links panel: one event's links. */
 type Panel = { event: number; links: EventLink[] };
@@ -92,13 +94,23 @@ export function Tracing({ session }: { session: string }) {
     setPanel({ event: reply.id, links: reply.links });
   }
 
+  /** Open another event's links: the old panel and the add inputs go first, so a failed open never
+   * leaves the previous event's panel under the new number. */
+  async function openEvent(event: number) {
+    setPanel(null);
+    setLinkTxid("");
+    setLinkVout("");
+    setLinkBtc("");
+    await openLinks(event);
+  }
+
   async function onShowLinks() {
     const id = Number(eventId);
-    if (!Number.isSafeInteger(id) || id < 1) {
+    if (!DIGITS.test(eventId) || id < 1) {
       setError("Enter the event's number, as the Events list shows it.");
       return;
     }
-    await run(() => openLinks(id), async () => {});
+    await run(() => openEvent(id), async () => {});
   }
 
   async function onAddLink() {
@@ -106,7 +118,7 @@ export function Tracing({ session }: { session: string }) {
     const vout = Number(linkVout);
     const sats = satsOf(linkBtc);
     if (!TXID.test(linkTxid)) return setError("A transaction id is 64 lowercase hex characters.");
-    if (linkVout === "" || !Number.isSafeInteger(vout) || vout < 0) return setError("Enter the output's number (0 or more).");
+    if (!DIGITS.test(linkVout)) return setError("Enter the output's number (0 or more).");
     if (sats === null || sats < 1) return setError("Enter the amount the link covers, in BTC.");
     const event = panel.event;
     if (await run(() => addLink(session, event, linkTxid, vout, sats), () => openLinks(event))) {
@@ -151,8 +163,9 @@ export function Tracing({ session }: { session: string }) {
 
       <h3>Tracking starts</h3>
       <p>
-        Each wallet's coins are traced from its tracking start. Coins it received before then draw from the purchases
-        recorded for it; coins received after it must be linked to a recorded purchase or transfer.
+        Each wallet's coins are traced from its tracking start. Coins it received before then draw from the wallet's
+        unlinked lots (its recorded acquisitions and withdrawals); coins received after it must be linked to a recorded
+        acquisition (a purchase, income, a gift or an inheritance) or withdrawal.
       </p>
       {wallets.length === 0 ? (
         <p>No self-custody wallet yet.</p>
@@ -204,11 +217,11 @@ export function Tracing({ session }: { session: string }) {
 
       <h3>Links</h3>
       <p>
-        A link says which wallet output a recorded purchase or transfer arrived in, so its lots travel with that coin.
+        A link says which wallet output a recorded acquisition or withdrawal arrived in, so its lots travel with that coin.
       </p>
       <fieldset id="links-open" disabled={busy}>
         <legend>An event's links</legend>
-        <input autoComplete="off" id="links-event" inputMode="numeric" aria-label="Event number" value={eventId} onChange={(e) => setEventId(e.target.value)} />
+        <input autoComplete="off" id="links-event" spellCheck={false} inputMode="numeric" aria-label="Event number" value={eventId} onChange={(e) => setEventId(e.target.value)} />
         <button id="links-show" type="button" onClick={() => void onShowLinks()}>
           Show links
         </button>
@@ -255,7 +268,7 @@ export function Tracing({ session }: { session: string }) {
           )}
           <fieldset id="link-add" disabled={busy}>
             <legend>Add a link</legend>
-            <input autoComplete="off" id="link-txid" aria-label="Transaction id" value={linkTxid} onChange={(e) => setLinkTxid(e.target.value.trim())} />
+            <input autoComplete="off" id="link-txid" spellCheck={false} aria-label="Transaction id" value={linkTxid} onChange={(e) => setLinkTxid(e.target.value.trim().toLowerCase())} />
             <input autoComplete="off" id="link-vout" inputMode="numeric" aria-label="Output number" value={linkVout} onChange={(e) => setLinkVout(e.target.value)} />
             <input autoComplete="off" id="link-btc" inputMode="decimal" aria-label="BTC" value={linkBtc} onChange={(e) => setLinkBtc(e.target.value)} />
             <button id="link-add-button" type="button" onClick={() => void onAddLink()}>
@@ -301,7 +314,7 @@ export function Tracing({ session }: { session: string }) {
       )}
       <fieldset id="override-add" disabled={busy}>
         <legend>Override a block time</legend>
-        <input autoComplete="off" id="override-txid" aria-label="Transaction id" value={overrideTxid} onChange={(e) => setOverrideTxid(e.target.value.trim())} />
+        <input autoComplete="off" id="override-txid" spellCheck={false} aria-label="Transaction id" value={overrideTxid} onChange={(e) => setOverrideTxid(e.target.value.trim().toLowerCase())} />
         <input autoComplete="off" id="override-at" type="datetime-local" step={1} aria-label="Time to use (UTC)" value={overrideAt} onChange={(e) => setOverrideAt(e.target.value)} />
         <button id="override-set" type="button" onClick={() => void onSetOverride()}>
           Override
