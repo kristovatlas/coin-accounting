@@ -45,6 +45,7 @@ from coinacct.services.reports import (
     IncomeSummary,
     Received,
     Report,
+    WalletTx,
     YearSummary,
 )
 from coinacct.storage.datadir import DataDir
@@ -336,14 +337,15 @@ def _head(m: Any) -> dict[str, object]:
     shown = e if leaving is None else leaving
     always = getattr(shown, "donor_always_long", None)
     outpoint = e.outpoint if isinstance(e, Received) else None  # its engine id isn't a stored event's
+    unnamed = isinstance(e, WalletTx) and leaving is None  # no stored event records it: its txid names it
     return {
-        "event": None if outpoint is not None else shown.id,
+        "event": None if outpoint is not None or unnamed else shown.id,
         "outpoint": outpoint,
         "account": getattr(shown, "account", None),
         "kind": m.kind,
         "leaving_kind": None if leaving is None else leaving.kind,
         "on": e.on,
-        "txid": m.txid if outpoint is None else outpoint.rsplit(":", 1)[0],
+        "txid": outpoint.rsplit(":", 1)[0] if outpoint is not None else e.txid if unnamed else m.txid,
         "method": m.method,
         "stale_choice": _yes(m.stale),
         "standing_order": _yes(m.standing_order),

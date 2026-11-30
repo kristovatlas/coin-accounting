@@ -477,7 +477,18 @@ export type Blocking =
   // a chain-order or date block also names the other event (ADR 0046 §1)
   | { kind: "untraced"; event: number; reason: string; other?: number; other_txid?: string }
   // a transaction from outside paying a traced wallet coins the run can't pass (ADR 0041 §4)
-  | { kind: "untraced"; account: number; txid: string; reason: string; other?: number; other_txid?: string }
+  // with `spends`, instead a transaction spending its coins that no stored event records (ADR 0041 §2)
+  | {
+      kind: "untraced";
+      account: number;
+      txid: string;
+      reason: string;
+      other?: number;
+      other_txid?: string;
+      spends?: boolean;
+    }
+  // a transaction spending a traced wallet's coins that no stored event records, which the engine blocked
+  | { kind: "untraced"; transaction: string; reason: string }
   // a received coin no link covers, after its wallet's tracking start (ADR 0041 §3)
   | { kind: "untraced"; outpoint: string; reason: string }
   | { kind: "reorged"; event: number };
@@ -499,7 +510,10 @@ export type Late = { event: number; identified_at: string; replayed: boolean; st
 /** A built report's shared fields (ADR 0040: the late warnings and a stopped replay); a blocked run has
  * no figures, so it has neither. */
 // the replay stopped at a stored event, or at a coin received from outside (ADR 0041 §4)
-export type Built = { late: Late[]; replay_stopped: number | { outpoint: string } | null };
+export type Built = {
+  late: Late[];
+  replay_stopped: number | { outpoint: string } | { transaction: string } | null;
+};
 export type Blocked = { blocked: Blocking[] };
 export type Term = { rows: number; proceeds: string; basis: string; gain: string };
 export type Form8949 = {
@@ -547,6 +561,7 @@ export type Movement = {
   leaving_kind?: string; // a coin-traced wallet's transaction: its leaving event's kind (ADR 0041 §2)
   event?: number; // a stored event's id; a coin received from outside has its outpoint instead
   outpoint?: string;
+  transaction?: string; // a wallet transaction no stored event records: its txid (ADR 0041 §2)
   account: number;
   on: string;
   sats: number;

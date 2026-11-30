@@ -146,6 +146,7 @@ from coinacct.tax.engine import (
 __all__ = [
     "RECEIVED",
     "REFUSED",
+    "UNNAMED",
     "Allocation",
     "GiftGiven",
     "Ledger",
@@ -302,13 +303,17 @@ class UncheckedCoin:
     method isn't one tracing supports (ADR 0041 §3). `identical_outputs`: two of its outputs
     share value and script, so the canonical order can't tell which draws which lots (§2.3).
     `chain_order` and `chain_date`: as `Unchecked`'s, for its ordering moment, naming the stored event
-    `other`."""
+    `other`. With `spends`, it is instead a transaction spending the wallet's coins that no stored
+    event records (`_unnamed`), with the same reasons."""
 
     account: int
     txid: str
     reason: CoinCheck
     other: int | None = None
     other_txid: str | None = None  # as `Unchecked.other_txid`
+    # the transaction spends the wallet's coins, and no stored event records it (`_unnamed`, ADR 0041
+    # §2), rather than paying it coins from outside
+    spends: bool = False
 
 
 Blocked = Unchecked | UncheckedCoin
@@ -398,8 +403,9 @@ def traced_wallets(
     unchecked: list[Blocked] = []
     spends, left_out = _spends(stored, chain, unchecked)
     blocks = _Blocks(unchecked, left_out)
-    receipts = _receipts(chain, links, frozenset(starts), blocks)
+    # first: a transaction spending the wallet's coins blocks as such (`spends`), not as a receipt
     unnamed = _unnamed(chain, stored, frozenset(starts), blocks)
+    receipts = _receipts(chain, links, frozenset(starts), blocks)
     order = _ordered(_index(stored, links), spends, {**receipts, **unnamed}, chain, blocks)
     spends, places, moments = order.spends, order.places, order.moments
     by_id = {s.id: s.event for s in stored}
@@ -597,7 +603,7 @@ def _unnamed(
             continue
         tx = _one(chain.txs, txid)
         if tx is None or txid not in chain.places:  # not cached, or not positioned, yet: the next sync's
-            blocks.add(UncheckedCoin(account, txid, "no_transaction"), account)
+            blocks.add(UncheckedCoin(account, txid, "no_transaction", spends=True), account)
             continue
         height = chain.places[txid][0]
         if any(
@@ -606,13 +612,13 @@ def _unnamed(
             or not _spends_own(tx, r, chain.owners)
             for r in rows
         ):
-            blocks.add(UncheckedCoin(account, txid, "cache_mismatch"), account)
+            blocks.add(UncheckedCoin(account, txid, "cache_mismatch", spends=True), account)
             continue
         if method:  # a wallet tracing can't follow spent coins without a recorded event (§3)
-            blocks.add(UncheckedCoin(account, txid, "other_method"), account)
+            blocks.add(UncheckedCoin(account, txid, "other_method", spends=True), account)
             continue
         if tx.confirmations < chain.confirmations:  # it touches a wallet coin: it blocks (ADR 0041 §5)
-            blocks.add(UncheckedCoin(account, txid, "unconfirmed"), account)
+            blocks.add(UncheckedCoin(account, txid, "unconfirmed", spends=True), account)
             continue
         out[f"{UNNAMED}{txid}"] = _Unnamed(account, tx)
     return out
@@ -862,15 +868,17 @@ def _unordered(  # noqa: PLR0913, PLR0917 - one chain event's checks, apart from
                 for o in (*r.tx.outputs, *(i.spent for i in r.tx.inputs if i.spent is not None))
                 if o.script_hex in chain.owners
             }
+        spends = isinstance(r, _Unnamed)
         if date_moved:
-            return UncheckedCoin(r.account, r.tx.txid, "chain_date", *_named(previous)), r.account
+            found = UncheckedCoin(r.account, r.tx.txid, "chain_date", *_named(previous), spends=spends)
+            return found, r.account
         crossed = _crossed(window, touched, index.by_account, live)
         if crossed is None and isinstance(r, _Unnamed):
             crossed = _arrives_late(r.tx, at, index.arrivals, live)
         return (
             None
             if crossed is None
-            else (UncheckedCoin(r.account, r.tx.txid, "chain_order", crossed), r.account)
+            else (UncheckedCoin(r.account, r.tx.txid, "chain_order", crossed, spends=spends), r.account)
         )
     account = index.by_id[k].account
     if date_moved:

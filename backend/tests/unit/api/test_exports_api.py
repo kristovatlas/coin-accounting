@@ -40,6 +40,7 @@ from tests.unit.api.test_reports_api import (
     TOKEN,
     WALLET_SCRIPT,
     World,
+    consolidate,
 )
 
 from .asgi import PORT, call
@@ -231,6 +232,18 @@ def test_the_audit_trail_csv_names_a_received_coin_by_its_outpoint_adr0041(w: Ex
         if r["kind"] == "received"
     ] == [("", f"{tx.txid}:0", tx.txid, "drawn", str(pooled), f"{tx.txid}:0", "700")]
     assert all(r["outpoint"] == "" for r in rows if r["kind"] != "received")
+
+
+def test_the_audit_trail_csv_names_a_transaction_no_event_records_by_its_txid_adr0041(w: Exporting) -> None:
+    """Its rows leave `event` empty (it names no stored event) and give its txid (T-503)."""
+    _buy, tx = consolidate(w)
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
+    mine = [r for r in rows if r["txid"] == tx.txid]
+    assert mine and all((r["event"], r["kind"]) == ("", "wallet_tx") for r in mine)
+    assert not [r for r in rows if r["event"].startswith("cx")]
 
 
 _LATE = [

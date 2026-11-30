@@ -200,8 +200,9 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 5  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
-# 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
+_HASH_FORMAT: Final = 6  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+# 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks;
+# 6: the unnamed wallet transactions' blocks (`spends`)
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,7 +352,7 @@ def _payload(run: Run) -> str:
         "unchecked_coins": _canonical(
             sorted(
                 (
-                    [u.account, u.txid, u.reason, u.other, u.other_txid]
+                    [u.account, u.txid, u.reason, u.other, u.other_txid, u.spends]
                     for u in run.unchecked
                     if isinstance(u, UncheckedCoin)
                 ),

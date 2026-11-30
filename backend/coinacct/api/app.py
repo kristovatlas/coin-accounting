@@ -973,6 +973,8 @@ def _untraced(item: Any) -> dict[str, Any]:
             coin["other"] = item.other
         if item.other_txid is not None:
             coin["other_txid"] = item.other_txid
+        if item.spends:  # it spends the wallet's coins, and no stored event records it
+            coin["spends"] = True
         return coin
     # the engine's: the event's id (a wallet transaction's is its leaving event's, `Run.blocking`), a
     # received coin's outpoint, or a wallet's without a tracking start, and the fixed reason only, never
@@ -980,7 +982,7 @@ def _untraced(item: Any) -> dict[str, Any]:
     if item.event.startswith(ledger_service.UNNAMED):  # a wallet transaction no stored event names
         return {
             "kind": "untraced",
-            "txid": item.event.removeprefix(ledger_service.UNNAMED),
+            "transaction": item.event.removeprefix(ledger_service.UNNAMED),
             "reason": item.reason,
         }
     if item.event.startswith(ledger_service.RECEIVED):
@@ -1167,7 +1169,7 @@ def _stopped(stopped: str | None) -> int | dict[str, str] | None:
     if stopped is None:
         return None
     if stopped.startswith(ledger_service.UNNAMED):
-        return {"txid": stopped.removeprefix(ledger_service.UNNAMED)}
+        return {"transaction": stopped.removeprefix(ledger_service.UNNAMED)}
     return (
         {"outpoint": stopped.removeprefix(ledger_service.RECEIVED)}
         if stopped.startswith(ledger_service.RECEIVED)
@@ -1196,11 +1198,18 @@ def _movement(m: Any) -> dict[str, Any]:
         "dropped_at": None if m.dropped_at is None else m.dropped_at.isoformat(),
         "ignored_by_automatic": m.ignored_by_automatic,  # automatic mode didn't use it (ADR 0021 §1)
         "standing_order": m.standing_order,  # FIFO was the account's standing order, not the fallback
-        # a received coin's is its outpoint's: it names no stored event, so the run lists none for it
-        "txid": m.event.outpoint.rsplit(":", 1)[0]
-        if isinstance(m.event, report_service.Received)
-        else m.txid,
+        "txid": _movement_txid(m.event, m.txid),
     }
+
+
+def _movement_txid(e: Any, listed: str | None) -> str | None:
+    """A movement's transaction: a received coin's outpoint's, and a wallet transaction's own (neither
+    names a stored event, so the run lists none for an unnamed one or a coin), else the run's."""
+    if isinstance(e, report_service.Received):
+        return str(e.outpoint.rsplit(":", 1)[0])
+    if isinstance(e, report_service.WalletTx):
+        return str(e.txid)
+    return listed
 
 
 def _pick(p: Any) -> dict[str, Any]:
@@ -1216,7 +1225,7 @@ def _event(e: Any) -> dict[str, Any]:
         if e.also:  # pragma: no cover - the ledger passes no transaction with several leaving events
             raise TypeError("a wallet transaction the ledger doesn't pass")
         if e.leaving is None:  # one no stored event names (a consolidation): its txid names it
-            return {"txid": e.txid, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}
+            return {"transaction": e.txid, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}
         return _event(e.leaving) | {"txid": e.txid, "leaving_kind": e.leaving.kind}
     if isinstance(e, report_service.Received):  # a coin, not a stored event: its outpoint names it
         return {"outpoint": e.outpoint, "account": int(e.account), "on": e.on.isoformat(), "sats": e.sats}

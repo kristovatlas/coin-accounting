@@ -254,7 +254,7 @@ def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
             "automatic": [],
         }
         assert envelope["unsupported"] == list(UNSUPPORTED)
-        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 5)
+        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 6)
 
 
 def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World) -> None:
@@ -654,7 +654,7 @@ def test_every_report_carries_the_envelope_t507(world: World) -> None:
         out = world.get(route).json()
         assert "blocked" not in out, route
         assert out["app_version"] == APP_VERSION, route
-        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 5), route
+        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 6), route
         assert out["settings"] == _settings(world, "America/New_York"), route
         assert out["unsupported"] == list(UNSUPPORTED), route
         hashes.add(_hash(out))
@@ -675,7 +675,7 @@ def test_a_blocked_report_carries_the_envelope_t507(world: World) -> None:
             out["settings"],
             out["input_hash_format"],
             out["unsupported"],
-        ) == (APP_VERSION, RULESET, _settings(world), 5, list(UNSUPPORTED)), route
+        ) == (APP_VERSION, RULESET, _settings(world), 6, list(UNSUPPORTED)), route
         assert type(out["input_hash_format"]) is int, route
         _hash(out)
 
@@ -763,3 +763,43 @@ def test_the_audit_trail_shows_a_received_coins_pool_draws_adr0041(world: World)
     assert coin["draws"] == [{"lot": str(pooled), "sats": 700, "outpoint": f"{tx.txid}:0"}]
     assert coin["txid"] == tx.txid  # its outpoint's transaction, not "none recorded"
     assert out["pool"] == []
+
+
+def consolidate(world: World) -> tuple[int, Tx]:
+    """A buy withdrawn as one coin, then a transaction no event records moving it back to the wallet
+    (a consolidation), as the chain sync records the spend: the buy, and the transaction."""
+    buy, coin = world.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")
+    tx = world._tx("2025-02-01T12:00:00+00:00", [coin], [TxOut(990, WALLET_SCRIPT, KEYHASH)])
+    assert coin.prevout is not None
+    height = 100 + int(tx.txid, 16)
+    rows = [
+        chain_cache.Activity(
+            "spend", WALLET_SCRIPT, tx.txid, 0, 1_000, tx.blockhash or "", height, coin.prevout
+        )
+    ]
+    chain_cache.put_activity(world.db, rows, TIP)
+    return buy, tx
+
+
+def test_the_audit_trail_shows_a_transaction_no_event_records_by_its_txid_adr0041(world: World) -> None:
+    """A consolidation moves the coin's lot to the new coin within its wallet: the trail names it by its
+    transaction, never by an engine id (T-503)."""
+    _buy, tx = consolidate(world)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert "blocked" not in out, out
+    (moved,) = [m for m in out["movements"] if "transaction" in m]
+    assert "event" not in moved and "outpoint" not in moved
+    assert (moved["transaction"], moved["txid"], moved["account"], moved["on"], moved["sats"]) == (
+        tx.txid,
+        tx.txid,
+        world.wallet,
+        "2025-02-01",
+        1_000,
+    )
+    # a move within the wallet: no disposal, no lot leaving it; the coins chose its lots
+    assert (moved["kind"], moved["method"], moved["allocations"], moved["moves"]) == (
+        "wallet_tx",
+        "coins",
+        [],
+        [],
+    )
