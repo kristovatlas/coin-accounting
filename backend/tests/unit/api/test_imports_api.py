@@ -369,6 +369,8 @@ def test_the_runtime_serves_imports_and_connects_them_to_the_chain_jobs(tmp_path
         "last_refresh": None,
         "reference_through": None,
     }
+    # and the coin-tracing routes
+    assert call(rt.app, "GET", "/api/tracking-starts", headers=auth).json() == {"tracking_starts": []}
     db.close()
 
 
