@@ -135,7 +135,7 @@ def test_automatic_mode_shows_the_lots_it_used_adr0021(world: World) -> None:
     )
     # the spend names no transaction the chain cache holds, so the wallet's figures are FIFO's,
     # provisionally, and block (ADR 0041)
-    assert out["blocking"] == [{"kind": "untraced", "event": spend, "reason": "no_transaction"}]
+    assert out["blocking"] == [{"kind": "untraced", "event": spend, "reason": "no_txid"}]
 
 
 def test_a_late_choice_comes_with_the_standing_methods_figures_adr0008(world: World) -> None:
@@ -170,8 +170,8 @@ def test_moves_gifts_and_what_blocks_a_report(world: World) -> None:
     assert (move["carried_fee"], move["carried_from"]) == (100, [])  # the fee's basis rides on (ADR 0043)
     assert out["blocking"] == [
         {"kind": "missing_lots", "event": short, "sats": 400, "proceeds": "20.00"},
-        {"kind": "untraced", "event": deposit, "reason": "no_transaction"},  # no chain data: provisional
-        {"kind": "untraced", "event": gift, "reason": "no_transaction"},
+        {"kind": "untraced", "event": deposit, "reason": "no_txid"},  # no txid: provisional
+        {"kind": "untraced", "event": gift, "reason": "no_txid"},
     ]
 
 
@@ -244,7 +244,7 @@ def test_a_self_transfer_blocks_as_untraced_naming_only_the_event_adr0041(world:
     assert reply.json()["blocking"] == [
         {"kind": "untraced", "account": cold, "reason": "no_tracking_start"},
         {"kind": "untraced", "event": move, "reason": "mixed_transfer"},
-        {"kind": "untraced", "event": move, "reason": "no_transaction"},
+        {"kind": "untraced", "event": move, "reason": "no_txid"},
     ]
     assert "coin-traced" not in reply.body.decode()  # nothing of the engine's detail text
 
@@ -365,7 +365,7 @@ def test_a_gifted_inheritance_stays_long_term_and_an_unrecorded_withdrawal_makes
     )
     assert out["blocking"] == [
         {"kind": "unknown_basis", "lot": made["lot"]},
-        {"kind": "untraced", "event": gift, "reason": "no_transaction"},  # no chain data: provisional
+        {"kind": "untraced", "event": gift, "reason": "no_txid"},  # no txid: provisional
     ]
 
 

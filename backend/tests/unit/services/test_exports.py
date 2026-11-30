@@ -74,3 +74,10 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
         ],  # basis unknown
         ["10", AT.isoformat(), "yes", "moved", "1", "1@10", "20", "0.20", "2024-01-02", "", "4", "", "", ""],
     ]
+
+
+def test_a_replay_stopped_at_a_received_coin_names_its_outpoint_not_an_event_adr0041() -> None:
+    """The JSON report names it by its outpoint; the CSV envelope does too, never `event rx...`."""
+    coin = f"{'ab' * 32}:1"
+    assert exports._stopped_at(f"rx{coin}") == f"received coin {coin}"
+    assert exports._stopped_at("12") == "event 12"

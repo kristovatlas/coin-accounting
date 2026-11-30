@@ -16,6 +16,7 @@ import pytest
 from coinacct.api import runtime
 from coinacct.api.app import create_app
 from coinacct.api.session import Sessions
+from coinacct.domain.chain import Outpoint, TxIn, TxOut
 from coinacct.domain.secret import Secret
 from coinacct.services.events import Events
 from coinacct.services.exports import Exports
@@ -24,12 +25,22 @@ from coinacct.services.lifecycle import Shutdown
 from coinacct.services.reports import Reports
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
+from coinacct.storage import chain_cache, tracing
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
 from coinacct.storage.exports import STOPPING
 from coinacct.tax.reports import NOT_RECORDED
-from tests.unit.api.test_reports_api import EXCHANGE_SCRIPT, NOW, TOKEN, World
+from tests.unit.api.test_reports_api import (
+    EXCHANGE_SCRIPT,
+    KEYHASH,
+    NOW,
+    STRANGER,
+    TIP,
+    TOKEN,
+    WALLET_SCRIPT,
+    World,
+)
 
 from .asgi import PORT, call
 
@@ -199,6 +210,27 @@ def test_the_audit_trail_csv_names_a_wallet_transactions_leaving_kind_adr0041(w:
     assert [
         (r["kind"], r["leaving_kind"], r["txid"], r["part"]) for r in rows if r["event"] == str(spend)
     ] == [("wallet_tx", "spend", sent, "allocation")]
+
+
+def test_the_audit_trail_csv_names_a_received_coin_by_its_outpoint_adr0041(w: Exporting) -> None:
+    """A coin from outside names no stored event: its rows leave `event` empty and give its outpoint,
+    as the JSON trail does, with its draws from the pool (T-503)."""
+    tracing.set_tracking_start(w.db, w.wallet, datetime(2025, 6, 1, tzinfo=UTC), at=NOW)
+    pooled = w.add("buy", w.wallet, "2025-01-02T12:00:00Z", 700, usd="7.00")
+    source = TxIn(Outpoint(f"{998:064x}", 0), 0xFFFFFFFD, TxOut(5_000, STRANGER, KEYHASH))
+    tx = w._tx("2025-02-01T12:00:00+00:00", [source], [TxOut(700, WALLET_SCRIPT, KEYHASH)])
+    row = chain_cache.Activity("receive", WALLET_SCRIPT, tx.txid, 0, 700, tx.blockhash or "", 101)
+    chain_cache.put_activity(w.db, [row], TIP)
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
+    assert [
+        (r["event"], r["outpoint"], r["txid"], r["part"], r["lot"], r["into"], r["sats"])
+        for r in rows
+        if r["kind"] == "received"
+    ] == [("", f"{tx.txid}:0", tx.txid, "drawn", str(pooled), f"{tx.txid}:0", "700")]
+    assert all(r["outpoint"] == "" for r in rows if r["kind"] != "received")
 
 
 _LATE = [

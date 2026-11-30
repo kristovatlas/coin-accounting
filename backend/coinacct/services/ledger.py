@@ -236,6 +236,7 @@ type Check = Literal[
     "bad_link",
     "identical_outputs",
     "unconfirmed",
+    "no_txid",
     "no_transaction",
     "shared_transaction",
     "fee_mismatch",
@@ -277,7 +278,13 @@ class Unchecked:
 
 
 CoinCheck = Literal[
-    "no_transaction", "unconfirmed", "other_method", "identical_outputs", "chain_order", "chain_date"
+    "no_transaction",
+    "cache_mismatch",
+    "unconfirmed",
+    "other_method",
+    "identical_outputs",
+    "chain_order",
+    "chain_date",
 ]
 
 
@@ -314,6 +321,7 @@ class Receipt:
     vout: int
     sats: int
     blockhash: str
+    height: int | None = None  # the block's height, as the sync recorded it
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,26 +481,14 @@ def _receipts(
         groups.setdefault((r.txid, r.account), []).append(r)
     out: dict[str, _Receipt] = {}
     for (txid, account), rs in sorted(groups.items()):
-        if account in chain.other_method and account in started:  # it holds coins tracing can't follow
-            blocks.add(UncheckedCoin(account, txid, "other_method"), account)
+        method = account in chain.other_method  # a wallet tracing can't follow: its coins from outside block
+        if not method and (account in blocks.left_out or account not in started):
             continue
-        if account in blocks.left_out or account not in started:
-            continue
-        copies = chain.txs.get(txid, ())
-        tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
-        if (
-            tx is None
-            or any(r.blockhash != tx.blockhash for r in rs)  # a stale or damaged row in another block
-            or len({r.vout for r in rs}) != len(rs)
-            or txid not in chain.places
-            or any(not _recorded_output(tx, r, account, chain.owners) for r in rs)
-        ):
-            blocks.add(UncheckedCoin(account, txid, "no_transaction"), account)
+        tx = _vouched(txid, rs, account, chain)
+        if isinstance(tx, str):
+            blocks.add(UncheckedCoin(account, txid, tx), account)
             continue
         if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
-            continue
-        if tx.confirmations < chain.confirmations:  # it touches a wallet coin: it blocks (ADR 0041 §5)
-            blocks.add(UncheckedCoin(account, txid, "unconfirmed"), account)
             continue
         ranks = _ranks(tx)
         coins = sorted(  # a provably unspendable output is burned, never a coin (§3)
@@ -500,12 +496,41 @@ def _receipts(
             for r in rs
             if f"{txid}:{r.vout}" not in linked and r.sats > 0 and not tx.outputs[r.vout].unspendable
         )
+        if not coins:  # no coin, or every one linked: nothing to trace, so nothing blocks on it
+            continue
+        if method:  # whether or not it has a tracking start; a linked coin's arrival blocks already
+            blocks.add(UncheckedCoin(account, txid, "other_method"), account)
+            continue
+        if tx.confirmations < chain.confirmations:  # it touches a wallet coin: it blocks (ADR 0041 §5)
+            blocks.add(UncheckedCoin(account, txid, "unconfirmed"), account)
+            continue
         ranked = tuple((v, n, rank) for v, n, rank in coins if rank is not None)
         if len(ranked) != len(coins):  # an output that shares its value and script with another
             blocks.add(UncheckedCoin(account, txid, "identical_outputs"), account)
         elif ranked:
             out[f"{txid}/{account}"] = _Receipt(account, tx, ranked)
     return out
+
+
+def _vouched(
+    txid: str, rs: Sequence[Receipt], account: int, chain: Chain
+) -> Tx | Literal["no_transaction", "cache_mismatch"]:
+    """The received transaction's one cached copy, if it bears out the sync's rows; else why not: it
+    isn't cached whole, or positioned, yet (`no_transaction`, the next sync's), or the copy contradicts
+    the rows (`cache_mismatch`: another block or height, an output twice, other sats or script). A cached copy
+    never changes, so no sync mends that: the remedy is removing the cache (T-207, T-408)."""
+    copies = chain.txs.get(txid, ())
+    tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
+    if tx is None or txid not in chain.places:
+        return "no_transaction"
+    height = chain.places[txid][0]
+    if (
+        any(r.blockhash != tx.blockhash or r.height not in {None, height} for r in rs)
+        or len({r.vout for r in rs}) != len(rs)
+        or any(not _recorded_output(tx, r, account, chain.owners) for r in rs)
+    ):
+        return "cache_mismatch"
+    return tx
 
 
 def _recorded_output(tx: Tx, r: Receipt, account: int, owners: Mapping[str, int]) -> bool:
@@ -535,14 +560,14 @@ def _spends(
     stored: Sequence[Stored], chain: Chain, unchecked: list[Blocked]
 ) -> tuple[dict[int, Tx], set[int]]:
     """Each spend from a self-custody account that can be traced, if every spend from that account can,
-    and the accounts left out. A spend can't be traced if its transaction isn't cached whole
-    (`no_transaction`), another leaving event names it (`shared_transaction`, ADR 0041 §3), it is a
-    deposit's or self-transfer's whose fee isn't the transaction's (`fee_mismatch`, ADR 0043), or no
-    output of the transaction would pay it (`unpaid_output`, §2: the engine refuses a leaving event on
-    no output); and none of a wallet's spends is traced if its recorded method isn't oldest-first
-    (`other_method`, §3): such a wallet is left out from the start, and a self-transfer into it from
-    a traced wallet blocks too. Each is listed in `unchecked`, as is the unconfirmed. Refused: a coin
-    two traced spends name (T-207)."""
+    and the accounts left out. A spend can't be traced if it names no txid (`no_txid`), its
+    transaction isn't cached whole (`no_transaction`), another leaving event names it
+    (`shared_transaction`, ADR 0041 §3), it is a deposit's or self-transfer's whose fee isn't the
+    transaction's (`fee_mismatch`, ADR 0043), or no output of the transaction would pay it
+    (`unpaid_output`, §2: the engine refuses a leaving event on no output); and none of a wallet's
+    spends is traced if its recorded method isn't oldest-first (`other_method`, §3): such a wallet is
+    left out from the start, and a self-transfer into it from a traced wallet blocks too. Each is
+    listed in `unchecked`, as is the unconfirmed. Refused: a coin two traced spends name (T-207)."""
     found: dict[int, Tx] = {}
     # a wallet whose method isn't oldest-first is never traced, whether or not it has spent yet (§3)
     left_out: set[int] = set(chain.other_method & chain.self_custody)
@@ -559,7 +584,8 @@ def _spends(
         tx = _one(chain.txs, e.txid)
         if tx is None or tx.txid not in chain.places:  # no place in the chain yet: the next sync's
             left_out.add(e.account)
-            unchecked.append(Unchecked(s.id, "no_transaction"))
+            # with no txid, no sync can find it: the user enters it
+            unchecked.append(Unchecked(s.id, "no_txid" if e.txid is None else "no_transaction"))
         else:
             found[s.id] = tx
     named = _leaving_events(stored, found)
@@ -578,7 +604,7 @@ def _spends(
     for i, tx in spends.items():
         outpoints = [_outpoint(vin.prevout) for vin in tx.inputs]
         if spent.intersection(outpoints) or len(set(outpoints)) != len(outpoints):
-            raise ImportRefused("the chain cache spends one coin twice (T-207): sync again")
+            raise ImportRefused(_CACHE_DAMAGED.format("spends one coin twice"))
         spent.update(outpoints)
         if tx.confirmations < chain.confirmations:
             unchecked.append(Unchecked(i, "unconfirmed"))
@@ -1187,7 +1213,7 @@ def _read_wallets(
         named = {s.event.txid for s in stored if s.event.account in self_custody and s.event.txid is not None}
         named |= {h.link.txid for held in links.values() for h in held}
         receipts = [
-            Receipt(owner, a.txid, a.n, a.sats, a.blockhash)
+            Receipt(owner, a.txid, a.n, a.sats, a.blockhash, a.height)
             for script, owner in sorted(owners.items())
             if owner in self_custody
             for a in chain_cache.activity_for(reader, script)

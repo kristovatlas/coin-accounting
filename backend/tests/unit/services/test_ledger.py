@@ -814,17 +814,27 @@ def _unconfirmed(run: Run, event: int) -> bool:
     return blocked
 
 
+def test_a_spend_naming_a_txid_the_cache_doesnt_hold_blocks_as_no_transaction_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    conn, ledger = db
+    chain.bought()
+    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 600, D("30.00"), txid=h(88)), at=AT)
+    assert ledger.run().unchecked == (Unchecked(spend, "no_transaction"),)
+
+
 def test_a_spend_without_its_transaction_leaves_its_wallet_out_and_blocks_adr0041(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """A spend naming no cached transaction can't be traced: its wallet goes to the engine as an
-    exchange account would, figured by FIFO provisionally, and blocks (`no_transaction`); its links are
-    left out, since the engine links only a coin-traced wallet's outputs."""
+    """A spend naming no txid can't be traced, and no sync can find its transaction: its wallet goes to
+    the engine as an exchange account would, figured by FIFO provisionally, and blocks (`no_txid`: the
+    user enters it); its links are left out, since the engine links only a coin-traced wallet's
+    outputs. One naming a txid the cache doesn't hold yet blocks as `no_transaction` (the next sync's)."""
     conn, ledger = db
     chain.bought()
     spend = ev.add_event(conn, ev.Event("spend", chain.wallet, SPENT, 600, D("30.00")), at=AT)
     run = ledger.run()
-    assert run.unchecked == (Unchecked(spend, "no_transaction"),)
+    assert run.unchecked == (Unchecked(spend, "no_txid"),)
     assert wallet_txs(run) == []
     (row,) = run.result.allocations
     assert (row.disposal, row.sats) == (str(spend), 600)

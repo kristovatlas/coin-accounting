@@ -125,13 +125,14 @@ def named_txids(conn: Connection) -> list[str]:
     """The txids the ledger looks up that the chain cache has no usable copy of (`_settled`), sorted,
     in one snapshot (a deferred transaction on the writer, under its lock, architecture §3): every
     leaving event's of a self-custody account, every lot link's, and every transaction the chain sync
-    saw paying the script of a self-custody account with a tracking start (the coins it received,
-    ADR 0041 §4; the ledger passes no others')."""
+    saw paying the script of a self-custody account with a tracking start, or whose method tracing
+    doesn't support (the coins it received, ADR 0041 §3-4; the ledger passes no others')."""
     with hold(conn):
         conn.execute("BEGIN")
         try:
             stored = events.events(conn)
-            self_custody = {a.id for a in accounts.tax_accounts(conn) if a.kind == "self_custody"}
+            tax_accounts = [a for a in accounts.tax_accounts(conn) if a.kind == "self_custody"]
+            self_custody = {a.id for a in tax_accounts}
             named = {
                 s.event.txid
                 for s in stored
@@ -140,7 +141,10 @@ def named_txids(conn: Connection) -> list[str]:
                 and s.event.txid is not None
             }
             named |= {h.link.txid for held in tracing.all_links(conn, stored).values() for h in held}
-            started = set(tracing.tracking_starts(conn)) & self_custody  # the ledger passes no others'
+            # the ledger passes no others': a traced wallet's, and one whose method tracing doesn't
+            # support, whose coins from outside block it (ADR 0041 §3), with or without a start
+            started = set(tracing.tracking_starts(conn)) & self_custody
+            started |= {a.id for a in tax_accounts if a.standing_method == "specific"}
             named |= {  # each transaction paying a traced wallet's script: a coin received (ADR 0041 §4)
                 a.txid
                 for address in accounts.addresses(conn)

@@ -235,6 +235,17 @@ def test_a_wallet_without_a_tracking_start_names_no_received_transaction_adr0041
     assert h(70) not in named_txids(conn)
 
 
+def test_a_wallet_whose_method_tracing_doesnt_support_names_its_received_transactions_adr0041(
+    conn: sqlite3.Connection,
+) -> None:
+    """A coin from outside into such a wallet blocks it, with or without a tracking start (§3): the
+    sync caches the transaction, so the ledger can tell such a coin from a self-transfer's."""
+    specific = ac.add_tax_account(conn, "Picked", "self_custody", standing_method="specific")
+    ac.add_addresses(conn, [(STRANGER, None)], entity_id=1, tax_account_id=specific, source="manual")
+    cc.put_activity(conn, [cc.Activity("receive", STRANGER, h(70), 0, 5_000, bh(300), 300)], TIP)
+    assert h(70) in named_txids(conn)
+
+
 def test_a_transaction_already_cached_isnt_asked_for_again(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
