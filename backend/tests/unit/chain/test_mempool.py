@@ -27,7 +27,8 @@ TIP = Tip(h(100), 100)
 class Node:
     def __init__(self, activity: Any, best: list[str] | None = None) -> None:
         self.activity = activity
-        self.best = list(best or [TIP.blockhash, TIP.blockhash])  # getbestblockhash before, after; a copy: mutmut reruns the test
+        # getbestblockhash before, after; a copy, since mutmut reruns the test in one process
+        self.best = list(best or [TIP.blockhash, TIP.blockhash])
         self.calls: list[tuple[str, Any]] = []
 
     def call(self, method: str, params: Any = ()) -> Any:
