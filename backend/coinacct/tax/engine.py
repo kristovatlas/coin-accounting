@@ -20,7 +20,8 @@ date (time zones run from UTC-12 to UTC+14), and disposals come in the order of 
   lots they replaced, `Result.opening_differs` warns: the allocation moves the unused basis, each unit
   keeping its date, and adds none. It is late (`Result.opening_late`, a warning, T-508) if the user's
   attested completion isn't before their first sale, disposition or transfer of BTC from any account on or
-  after 2025-01-01 (any wallet transaction counts), or the 2025 return's due date if that is earlier (ADR
+  after 2025-01-01 (any wallet transaction counts, and one the caller names in `blocks_2025`: an override
+  dates it 2024 though its block is in 2025, #481), or the 2025 return's due date if that is earlier (ADR
   0041 §5; Rev. Proc. 2024-28 §5.02(4): "before"; the due date from the moment 2026-04-15 begins anywhere
   (UTC+14), without extensions, so only ever warning more). A coin-traced wallet's allocation (ADR 0041
   §5: the pool and the fragments drawn from it) isn't built yet: it blocks (`Untraced`,
@@ -123,7 +124,9 @@ date (time zones run from UTC-12 to UTC+14), and disposals come in the order of 
   where the user's override of it (§6) starts the moment earlier. A linked arrival moved to its coin
   (§3) runs at the coin's start, recorded at the earlier of its own time and the block time, which may
   be up to `OVERRIDE_RANGE` after that start (#485); the engine can't see the coin's block time, so it
-  checks only that range.
+  checks only that range. It names in `blocks_2025` the wallet transactions an earlier override dates
+  before 2025-01-01 though their block's date in the user's zone is in 2025 (the engine can't see the
+  zone): they count for the opening deadline only (#481).
   The engine checks that order, that each moment is at or after its block time, and that every chain
   event carries its place or none does; it blocks a chain event run after an off-chain event of an
   account it touches recorded after its block time (`chain_order`), and judges a late choice and the
@@ -784,6 +787,7 @@ class _Engine:
             if isinstance(event, OpeningAllocation) and in_2025:
                 raise EngineError(f"opening allocation {event.id!r} comes before every other 2025 event")
             in_2025 = in_2025 or (not isinstance(event, OpeningAllocation) and event.on >= OPENING_DAY)
+            _check_new_year(event, self._blocks_2025)
             if not isinstance(event, Acquisition | OpeningAllocation):
                 if isinstance(event, WalletTx):
                     _check_shape(event)
@@ -2109,6 +2113,22 @@ def _raw(event: Disposal | Transfer | WalletTx | Received) -> datetime:
     if isinstance(event, WalletTx | Received):
         return event.at if event.place is None else event.place.block_time
     return _recorded(event)
+
+
+def _check_new_year(event: Event, named: frozenset[str]) -> None:
+    """A caller's `blocks_2025` (`named`) names only a wallet transaction dated before 2025-01-01 by an
+    override earlier than its block time (#481): the engine can't see the zone, but it checks the shape,
+    so a caller's bug fails closed rather than moving the deadline."""
+    if event.id in named and not (
+        isinstance(event, WalletTx)
+        and event.place is not None
+        and event.place.override is not None
+        and event.place.override < event.place.block_time
+        and event.on < OPENING_DAY
+    ):
+        raise EngineError(
+            f"event {event.id!r}: blocks_2025 names it, but no override dates its block into 2024"
+        )
 
 
 def _deadline_time(event: Disposal | Transfer | WalletTx | Received) -> datetime:

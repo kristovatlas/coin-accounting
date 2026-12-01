@@ -507,6 +507,18 @@ def test_a_spend_whose_block_is_in_2025_counts_for_the_deadline_under_a_2024_ove
     assert _new_year_spend(frozenset()) == ()
 
 
-def test_blocks_2025_must_be_a_frozenset_of_ids_481() -> None:
+@pytest.mark.parametrize("bad", [{"a"}, frozenset({1})])
+def test_blocks_2025_must_be_a_frozenset_of_ids_481(bad: object) -> None:
     with pytest.raises(EngineError, match="blocks_2025"):
-        run([], blocks_2025={"a"})  # type: ignore[arg-type]
+        run([], blocks_2025=bad)  # type: ignore[arg-type]
+
+
+def test_blocks_2025_naming_anything_but_a_wallet_tx_dated_2024_by_its_override_is_refused_481() -> None:
+    """A caller's bug fails closed: an acquisition, or a wallet transaction with no override, named in
+    `blocks_2025` is refused rather than moving the deadline; an id the run doesn't hold names nothing."""
+    with pytest.raises(EngineError, match="blocks_2025 names it"):
+        run([HELD[0]], blocks_2025=frozenset({"a"}))
+    plain = placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON))
+    with pytest.raises(EngineError, match="blocks_2025 names it"):
+        run([*COIN, plain], wallets=WALLETS, blocks_2025=frozenset({"txt1"}))
+    assert _new_year_spend(frozenset({"txt1", "never-seen"}))

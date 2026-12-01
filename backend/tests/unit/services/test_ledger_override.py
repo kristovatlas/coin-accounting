@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from coinacct.domain.chain import Outpoint, TxOut
-from coinacct.services.ledger import Ledger, Unchecked, blocks_2025
+from coinacct.services.ledger import Ledger, Unchecked, blocks_2025, run_upto
 from coinacct.storage import block_times as bt
 from coinacct.storage import events as ev
 from coinacct.storage.chain_state import record_chain
@@ -159,3 +159,40 @@ def test_blocks_2025_takes_the_block_dates_in_the_users_zone_481(zone: str, flag
 
     inputs = [tx("a", eve, early), tx("b", eve, None), tx("c", date(2025, 1, 1), early)]
     assert blocks_2025(inputs, ZoneInfo(zone)) == (frozenset({"a"}) if flagged else frozenset())
+
+
+def test_a_run_names_a_spend_whose_block_is_in_2025_under_a_2024_override_481(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#481: a spend in a block at 2025-01-01 00:30 (UTC, the default zone), with a stored override an hour
+    earlier, is dated 2024-12-31; the run names it in `blocks_2025` and passes that set to the engine, and
+    `run_upto` passes the same set. Without the override it isn't named. (Stored data can't hold an
+    opening allocation yet, so the deadline itself is the engine's test.)"""
+    conn, ledger = db
+    block = datetime(2025, 1, 1, 0, 30, tzinfo=UTC)
+    chain.bought()
+    chain.tx(
+        h(2),
+        150,
+        block,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
+    )
+    ev.add_event(conn, ev.Event("spend", chain.wallet, block, 600, D("30.00"), txid=h(2)), at=AT)
+    assert ledger.run().blocks_2025 == frozenset()
+    bt.set_block_time(conn, h(2), block - timedelta(hours=1), made_at=AT)
+    seen: list[frozenset[str]] = []
+    real = engine.run
+
+    def spy(*args: object, blocks_2025: frozenset[str] = frozenset(), **kw: object) -> engine.Result:
+        seen.append(blocks_2025)
+        return real(*args, blocks_2025=blocks_2025, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(engine, "run", spy)
+    run = ledger.run()
+    assert run.unchecked == ()
+    [w] = wallet_txs(run)
+    assert w.on == date(2024, 12, 31)
+    assert run.blocks_2025 == frozenset({w.id})
+    run_upto(run, date(2025, 12, 31))
+    assert seen[-2:] == [frozenset({w.id})] * 2
