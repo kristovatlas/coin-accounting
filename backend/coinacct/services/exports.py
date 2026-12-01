@@ -495,7 +495,7 @@ def _maybe_yes(part: Any, name: str) -> str | None:
 def _late(report: Any) -> Rendered:
     """Every late warning with the standing method's figures it is judged against (ADR 0008 §4, ADR
     0040): one row per part the standing method would have used, with what the JSON route's `late`
-    shows of it: an allocation's lot bases and Form 8949 inputs, a fee carry, a gift's term."""
+    shows of it: an allocation's lot bases and Form 8949 inputs, a fee carry, a gift's always-long flag."""
     rows: list[list[object]] = []
     for late in report.late:
         head = [late.disposal, _at(late.identified_at), _yes(late.replayed)]

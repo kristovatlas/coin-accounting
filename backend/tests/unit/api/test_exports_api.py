@@ -365,9 +365,13 @@ def _every_json_field_has_a_column(trail: dict[str, Any], parts: list[list[list[
             for key, value in m.items():
                 if key in _PART_LISTS:
                     continue
-                if key == "basis" and part is None and m["kind"] != "acquired":
-                    continue  # only an acquisition's row is its own lot
+                if key == "basis" and part is not None:
+                    continue  # a part's row has the part's basis: only a row with no part is the event's lot
                 assert row[_MOVEMENT_COLUMNS[key]] == _cell(key, value), (key, m, row)
+            # and the event's columns the JSON doesn't show for it are empty: nothing CSV-only
+            shown = {_MOVEMENT_COLUMNS[key] for key in m if key not in _PART_LISTS}
+            for column in set(_MOVEMENT_COLUMNS.values()) - shown - {"basis"}:  # basis: a part's too
+                assert row[column] == "", (column, m, row)
             if part is not None:
                 _same_part(_PART_COLUMNS, part, row)
     assert next(rows, None) is None  # no CSV row the JSON doesn't show
@@ -376,8 +380,9 @@ def _every_json_field_has_a_column(trail: dict[str, Any], parts: list[list[list[
     for warning in trail["late"]:
         for part in warning["standing"]:
             row = next(late_rows)
-            for key in ("event", "identified_at", "replayed"):
-                assert row[_LATE_COLUMNS[key]] == _cell(key, warning[key]), (key, warning, row)
+            for key, value in warning.items():
+                if key != "standing":  # a key not named in the map fails here
+                    assert row[_LATE_COLUMNS[key]] == _cell(key, value), (key, warning, row)
             _same_part(_STANDING_COLUMNS, part, row)
     assert next(late_rows, None) is None
 
