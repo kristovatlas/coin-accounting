@@ -227,6 +227,47 @@ def all_links(
         return out
 
 
+@dataclass(frozen=True, slots=True)
+class Logged:
+    """One change-log row of coin tracing's records, as stored (T-408, T-503): `before` and `after` are
+    its JSON text, never parsed, so a report's input hash takes them exactly as the log holds them."""
+
+    id: int
+    at: str
+    kind: str
+    subject: str
+    before: str | None
+    after: str
+    origin: str | None
+
+
+_LOGGED_KINDS: Final = ("tracking_start", "lot_link", "wallet_fifo")
+
+
+def history(conn: sqlite3.Connection) -> tuple[Logged, ...]:
+    """Every change-log row of tracking starts, links and the whole-wallet FIFO setting, in the order
+    written (ADR 0041 §5: a report's input hash covers their edits, removals and times). A row of the
+    wrong shape is refused as damage (T-408)."""
+    rows = conn.execute(
+        "SELECT id, at, kind, subject, before, after, origin FROM change_log"
+        " WHERE kind IN (?, ?, ?) ORDER BY id",
+        _LOGGED_KINDS,
+    ).fetchall()
+    out = []
+    for i, at, kind, subject, before, after, origin in rows:
+        if not (
+            type(i) is int
+            and isinstance(at, str)
+            and isinstance(subject, str)
+            and (before is None or isinstance(before, str))
+            and isinstance(after, str)
+            and (origin is None or isinstance(origin, str))
+        ):
+            raise TracingError(_DAMAGED)
+        out.append(Logged(i, at, kind, subject, before, after, origin))
+    return tuple(out)
+
+
 def _arrival_wallet(event: ev.Event) -> int | None:
     """The account an arrival event's lots arrive in: an acquisition's own, a withdrawal's destination;
     None for any other event."""

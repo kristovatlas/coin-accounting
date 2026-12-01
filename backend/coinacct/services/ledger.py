@@ -1552,10 +1552,12 @@ def engine_events(
         # the recorded time a choice is judged against: the block time, whatever the override, so an
         # override never makes a late choice look on time, nor an on-time one late (ADR 0046 §2, §6)
         raw_at = None if place is None else place.block_time
-        if s.id in moved:  # a moved arrival runs at its coin's start; recorded at the earlier time (§3)
-            # never after its moment, which an earlier override of its coin's block time sets (§6)
+        # a moved arrival runs at its coin's start, recorded at the earlier of the exchange's time and the
+        # block time, whatever an override says (§3, §6: an override never makes an on-time choice late;
+        # the engine allows it, #485)
+        if s.id in moved:
             moment = moved[s.id].start
-            raw_at = min(e.at, moved[s.id].block_time, moment)
+            raw_at = min(e.at, moved[s.id].block_time)
         ident, account = str(s.id), str(e.account)
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
@@ -1659,6 +1661,9 @@ class Run:
     reorged_txids: tuple[str, ...] = ()
     # every block time override that holds, applied or stale, as stored (ADR 0046 §6; T-503: in the hash)
     overrides: tuple[block_times.BlockTime, ...] = ()
+    # coin tracing's change log, as stored: tracking starts, links and the whole-wallet FIFO setting, with
+    # their edits, removals and times (ADR 0041 §5; T-503: in the hash)
+    tracing_log: tuple[tracing.Logged, ...] = ()
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1730,6 +1735,10 @@ class Ledger:
                 except settings.SettingsError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
                 traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone, mempool)
+                try:
+                    logged = tracing.history(reader)
+                except tracing.TracingError as e:  # its fixed message names the remedy (T-408)
+                    raise ImportRefused(str(e)) from None
                 reader.execute("COMMIT")
             finally:
                 reader.close()
@@ -1771,6 +1780,7 @@ class Ledger:
                 confirmations,
                 unnamed,
                 traced.overrides,
+                logged,
             )
 
 
