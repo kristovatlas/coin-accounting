@@ -60,7 +60,14 @@ for (const [name, log, message] of throwing) {
   test(`netFindings: throws on ${name}`, () => {
     const workdir = workdirWith(log);
     try {
-      expect(() => netFindings(running(workdir))).toThrow(message);
+      let thrown: unknown = null;
+      try {
+        netFindings(running(workdir));
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toBe(message); // the whole message, not a part of it
     } finally {
       rmSync(workdir, { recursive: true, force: true });
     }

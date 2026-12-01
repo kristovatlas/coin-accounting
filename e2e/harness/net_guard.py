@@ -88,6 +88,17 @@ def finding(event: str, args: tuple[Any, ...]) -> str | None:
     return f"{event} {target[0]} {target[1]!r}"
 
 
+def _unjudged(event: str, args: tuple[Any, ...], error: BaseException) -> str:
+    """The line for an event the guard couldn't judge. It names the error's and the arguments' types,
+    never their reprs (the app's code, and maybe what raised); a type's name can run the app's code
+    too (a metaclass), so a failure there leaves a fixed line instead."""
+    try:
+        types = ", ".join(type(a).__name__ for a in args)
+        return f"{event}: the guard couldn't judge it ({type(error).__name__}; arguments: {types or 'none'})"
+    except Exception:  # a name that raised: the fixed line
+        return f"{event}: the guard couldn't judge it"
+
+
 def hook(fd: int, die: Callable[[int], object] = os._exit) -> Callable[[str, tuple[Any, ...]], None]:
     def record(event: str, args: tuple[Any, ...]) -> None:
         try:
@@ -95,9 +106,7 @@ def hook(fd: int, die: Callable[[int], object] = os._exit) -> Callable[[str, tup
         except Exception as e:  # any error raised here would refuse the app's own call
             # An argument shape the guard doesn't know (a future CPython's): record that the event
             # went unjudged, so the spec fails, rather than raise into the app's call and log nothing.
-            # Argument types, never their reprs: a repr is the app's code and may be what raised.
-            types = ", ".join(type(a).__name__ for a in args)
-            line = f"{event}: the guard couldn't judge it ({type(e).__name__}; arguments: {types or 'none'})"
+            line = _unjudged(event, args, e)
         if line is not None:
             data = (line + "\n").encode("utf-8", "backslashreplace")  # each target is a repr: one line
             try:

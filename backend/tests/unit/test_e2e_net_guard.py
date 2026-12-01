@@ -241,6 +241,29 @@ def test_an_event_the_guard_cant_judge_is_logged_not_raised_into_the_app_511(
     assert log.read_text() == f"{event}: the guard couldn't judge it ({error}; arguments: {types})\n"
 
 
+class _RaisingName(type):
+    @property
+    def __name__(cls) -> str:  # type: ignore[override]
+        raise RuntimeError("the app's own metaclass")
+
+
+class _NamelessArg(metaclass=_RaisingName):
+    def __repr__(self) -> str:
+        raise ValueError("the app's own repr")
+
+
+def test_an_unjudged_event_whose_type_names_raise_still_gets_a_line_511(tmp_path: Path) -> None:
+    log = tmp_path / "net.log"
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    ended: list[int] = []
+    try:
+        net_guard.hook(fd, die=ended.append)("subprocess.Popen", (_NamelessArg(),))
+    finally:
+        os.close(fd)
+    assert ended == []
+    assert log.read_text() == "subprocess.Popen: the guard couldn't judge it\n"
+
+
 def test_an_unjudged_event_that_cant_be_logged_still_ends_the_app_511(tmp_path: Path) -> None:
     fd = os.open(tmp_path / "net.log", os.O_WRONLY | os.O_CREAT, 0o600)
     os.close(fd)  # writes to it now fail
