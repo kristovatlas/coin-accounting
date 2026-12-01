@@ -76,6 +76,9 @@ const alternatives = (p: Part[]) => p.map(figures).join("; ");
 
 // A traced spend that can't run in chain order names the other event and the remedy (ADR 0046 §1).
 function untraced(event: number, reason: string, other?: number, otherTxid?: string): string {
+  // links that over-fill an output with an earlier event's (#534): either may be the wrong one
+  if (reason === "bad_link" && other !== undefined)
+    return `Event ${event} can't be traced: its links, with those of event ${other} before it, claim more of an output than the output holds. One of the two events' links is wrong: check both against the transaction, and correct the wrong one under Coin tracing by removing that link and adding the right one.`;
   if (reason === "chain_order" && other !== undefined)
     return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time (or your override of it), or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
