@@ -1662,7 +1662,10 @@ class Run:
     result: Result
     automatic: tuple[int, ...]  # events whose stored choice wasn't used: automatic mode (ADR 0021 §1)
     stale: tuple[int, ...]  # events whose stored choice went stale and took the standing method: warn
-    traced: tuple[int, ...] = ()  # wallet spends whose stored choice wasn't used: the coins identify lots
+    # wallet spends whose stored choice wasn't used, since the ledger passed their transactions to the engine:
+    # the coins identify lots. The engine can still block one (`Result.blocking`, an `Untraced` naming it):
+    # that spend is then figured by its account's FIFO order, provisionally, and the report is blocked (#372)
+    traced: tuple[int, ...] = ()
     unchecked: tuple[Blocked, ...] = ()  # what the ledger's own chain checks block (`traced_wallets`)
     tax_accounts: tuple[accounts.TaxAccount, ...] = ()  # from the same snapshot: kinds and methods
     reorged: tuple[int, ...] = ()  # events whose txid a reorg removed, still in the review queue

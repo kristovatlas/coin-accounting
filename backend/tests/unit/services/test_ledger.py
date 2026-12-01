@@ -753,14 +753,14 @@ def test_a_transaction_below_the_confirmation_threshold_blocks_t207(
     _, ledger = db
     buy = chain.bought()
     shallow = Chain.TIP_HEIGHT - DEFAULT_CONFIRMATIONS + 2  # DEFAULT_CONFIRMATIONS - 1
-    if which == "link":
+    if which == "link":  # the linked coin alone is shallow: nothing spends it, so only the link can block
         chain.conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (shallow, h(1)))
-        spend = chain.spend(height=Chain.TIP_HEIGHT)
+        run = ledger.run()
+        assert run.unchecked == (Unchecked(buy, "unconfirmed"),)
     else:
         spend = chain.spend(height=shallow)
-    run = ledger.run()
-    named = buy if which == "link" else spend
-    assert Unchecked(named, "unconfirmed") in run.unchecked
+        run = ledger.run()
+        assert Unchecked(spend, "unconfirmed") in run.unchecked
     assert run.blocking[-len(run.unchecked) :] == run.unchecked
 
 
@@ -1200,6 +1200,59 @@ def _paying(chain: Chain, *outputs: TxOut) -> None:
     chain.tx(
         h(2), 150, SPENT, ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash")),), outputs
     )
+
+
+def test_a_self_transfer_whose_fee_isnt_its_transactions_blocks_adr0043(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A self-transfer's recorded fee must be its transaction's, as a deposit's must (ADR 0043): 20 sats
+    recorded against a 10-sat fee can't be traced, so it blocks (`fee_mismatch`) and is figured by FIFO,
+    provisionally (#372)."""
+    conn, ledger = db
+    chain.bought()
+    _paying(
+        chain, TxOut(600, OTHER_SCRIPT, "witness_v0_keyhash"), TxOut(390, WALLET_SCRIPT, "witness_v0_keyhash")
+    )
+    move = ev.add_event(
+        conn,
+        ev.Event("self_transfer", chain.wallet, SPENT, 620, to=chain.other, fee_sats=20, txid=h(2)),
+        at=AT,
+    )
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(move, "fee_mismatch"),)
+    assert wallet_txs(run) == []
+
+
+def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A self-transfer's transaction that also pays a stranger: the output no event records is nobody's
+    the engine can classify, so the transaction blocks (`unclassified_output`), naming the self-transfer,
+    rather than the payment vanishing as fee or moving with the transfer (#372)."""
+    conn, ledger = db
+    chain.bought()
+    _paying(
+        chain,
+        TxOut(600, OTHER_SCRIPT, "witness_v0_keyhash"),
+        TxOut(300, STRANGER, "witness_v0_keyhash"),
+        TxOut(90, WALLET_SCRIPT, "witness_v0_keyhash"),
+    )
+    move = ev.add_event(
+        conn,
+        ev.Event("self_transfer", chain.wallet, SPENT, 610, to=chain.other, fee_sats=10, txid=h(2)),
+        at=AT,
+    )
+    run = ledger.run()
+    (wtx,) = wallet_txs(run)
+    assert [(o.vout, o.value, o.account, o.event) for o in wtx.outputs] == [
+        (0, 600, str(chain.other), str(move)),
+        (1, 300, None, None),
+        (2, 90, str(chain.wallet), None),
+    ]
+    assert run.unchecked == ()
+    assert [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)] == [
+        (str(move), "unclassified_output")
+    ]
 
 
 THIRD_SCRIPT = "0014" + "55" * 20  # a third wallet of the user's

@@ -483,9 +483,20 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world
         ),
         (Unchecked(4, "chain_date", 3), {"kind": "untraced", "event": 4, "reason": "chain_date", "other": 3}),
         (Unchecked(4, "no_transaction"), {"kind": "untraced", "event": 4, "reason": "no_transaction"}),
+        # the ledger's link and confirmation blocks, and the engine's own `bad_link` (#372)
+        (Unchecked(4, "bad_link"), {"kind": "untraced", "event": 4, "reason": "bad_link"}),
+        (Unchecked(4, "unconfirmed"), {"kind": "untraced", "event": 4, "reason": "unconfirmed"}),
+        (
+            Untraced("4", "bad_link", "the engine's detail"),
+            {"kind": "untraced", "event": 4, "reason": "bad_link"},
+        ),
+        (
+            Untraced("3", "no_tracking_start", "the engine's detail"),
+            {"kind": "untraced", "account": 3, "reason": "no_tracking_start"},
+        ),
     ],
 )
-def test_a_chain_order_block_names_the_other_event_adr0046(item: Unchecked, shown: dict[str, object]) -> None:
+def test_a_chain_order_block_names_the_other_event_adr0046(item: object, shown: dict[str, object]) -> None:
     """The ledger's chain-order blocks name the stored event they'd cross (ADR 0046 §1); the others don't."""
     assert _blocking(item) == shown
 
