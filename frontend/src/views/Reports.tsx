@@ -189,11 +189,16 @@ function receivedCoin(outpoint: string, reason: string): string {
   return `Coin ${outpoint} can't be traced: ${reason}.`;
 }
 
-// A received coin's placeholder lot: the wallet's pool fell short of it (ADR 0041 §4).
+// A placeholder lot: a received coin's, the wallet's pool fell short of it (ADR 0041 §4), or an opening
+// allocation's, for the sats it left out.
 function placeholder(lot: string): string | null {
   const m = /^rx(.+)@@placeholder$/.exec(lot);
-  return m
-    ? `Coin ${m[1]}, received before its wallet's tracking start, holds more than the wallet's unlinked lots cover. Link a purchase to it, or enter one.`
+  if (m)
+    return `Coin ${m[1]}, received before its wallet's tracking start, holds more than the wallet's unlinked lots cover. Link a purchase to it, or enter one.`;
+  // a 2025 opening allocation of fewer sats than its account held: the rest is left with no basis (ADR 0008 §6)
+  const o = /^(\d+)@@placeholder$/.exec(lot);
+  return o
+    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. Add lots for the remaining sats.`
     : null;
 }
 
