@@ -765,6 +765,8 @@ def test_a_consolidations_fee_basis_stays_on_the_change_output_tracing_names() -
         "L1@tx1#0": (500, D("6.50")),
     }
     assert set(result.coins) == {CoinLot("t1:0", "L1@tx1#0", 500), CoinLot("t1:1", "L1", 450)}
+    # the fee's basis joined the split-off fragment, the lot of its own on that coin (#293)
+    assert result.fees == (FeeBasis("tx1", "L1", 150, D("1.50"), None, "L1@tx1#0"),)
 
 
 def test_links_from_several_events_over_the_outputs_value_block_at_once() -> None:
@@ -1393,6 +1395,7 @@ def test_a_consolidations_fee_takes_its_basis_before_the_change_fragments() -> N
         "L": (1, D("0.01")),
         "L@tx1#0": (1, D("0.00")),
     }
+    assert result.fees == (FeeBasis("tx1", "L", 2, D("0.00"), None, "L@tx1#0"),)
 
 
 @pytest.mark.parametrize(("kind", "bought"), [("buy", True), ("p2p_buy", False)])
