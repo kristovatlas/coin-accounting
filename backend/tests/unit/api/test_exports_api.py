@@ -223,8 +223,8 @@ def test_the_audit_trail_csv_names_a_wallet_transactions_leaving_kind_adr0041(w:
 
 
 def test_the_audit_trail_csv_shows_the_time_a_late_choice_is_judged_against_561(w: Exporting) -> None:
-    """A traced spend runs at its override but a choice of its lots is judged against its block time
-    (ADR 0046 §2, §6): its row carries both, as the JSON trail does (`trail_csv` compares them)."""
+    """A traced spend runs at its override, and its recorded time is its block time (ADR 0046 §2, §6;
+    its coins choose its lots): its row carries both, as the JSON trail does (`trail_csv` compares them)."""
     _, coin = w.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")
     sent = w.spend_tx("2025-02-01T12:00:00+00:00", [coin], 1_000)
     spend = w.add("spend", w.wallet, "2025-02-01T09:00:00Z", 1_000, usd="9.00", txid=sent)
@@ -410,6 +410,7 @@ def _stopped_at(stopped: int | dict[str, str]) -> str:
     """The JSON's name for where a replay stopped, or what set a deadline, as the CSV writes it."""
     if isinstance(stopped, int):
         return f"event {stopped}"
+    assert set(stopped) in ({"outpoint"}, {"transaction"}), stopped  # a key the CSV doesn't carry fails
     if "outpoint" in stopped:
         return f"received coin {stopped['outpoint']}"
     return f"transaction {stopped['transaction']}"
@@ -419,13 +420,16 @@ def _envelope_rows(trail: dict[str, Any]) -> list[list[str]]:
     """The envelope part the JSON trail's envelope keys make, in the CSV's order."""
     yes = {True: "yes", False: "no"}
     settings = trail["settings"]
-    # the nested keys too, so a field added inside one can't be left out of the CSV (#565); a stale
-    # choice's method and standing order are its movement's row's (`method`, `standing_order`)
+    # the nested keys too, so a field added inside one can't be left out of the CSV (#565)
     assert set(settings) == {"time_zone", "confirmations", "accounts"}, settings
     for a in settings["accounts"]:
         assert set(a) == {"id", "kind", "standing_method", "automatic", "issues_1099da"}, a
     for s in trail["stale"]:
         assert set(s) == {"event", "method", "standing_order", "warning"}, s
+        # the CSV's row carries its method and standing order only in its warning (a stale choice of an
+        # earlier year has no movement row): FIFO's the one method, and the warning names the order
+        assert s["method"] == "fifo", s
+        assert ("the account's FIFO standing order" in s["warning"]) is s["standing_order"], s
     for w in trail["opening_late"]:
         assert set(w) == {"event", "recorded_at", "deadline", "first"}, w
     rows = [
@@ -776,6 +780,15 @@ def test_the_audit_trail_csv_carries_a_stale_choice_and_a_stopped_replay_565(w: 
     w.add("sell", x, "2024-03-02T12:00:00Z", 1_000, usd="15.00")
     stale = w.add("sell", x, "2025-03-01T12:00:00Z", 500, usd="30.00")
     w.identify(stale, (a, 500))
+    # and one of an earlier year, on an account with a FIFO standing order: no 2025 movement shows it
+    ordered = ac.add_tax_account(
+        w.db, "Ordered exchange", "custodial", entity_id=exchange, standing_method="fifo", automatic=False
+    )
+    c = w.add("buy", ordered, "2023-01-02T12:00:00Z", 1_000, usd="10.00")
+    w.add("buy", ordered, "2023-02-02T12:00:00Z", 1_000, usd="20.00")
+    w.add("sell", ordered, "2023-03-02T12:00:00Z", 1_000, usd="15.00")
+    earlier = w.add("sell", ordered, "2024-03-01T12:00:00Z", 500, usd="30.00")
+    w.identify(earlier, (c, 500))
     # a late choice the replay can't follow: the withdrawal's coin is spent from the wallet
     y = ac.add_tax_account(w.db, "Second manual exchange", "custodial", entity_id=exchange, automatic=False)
     w.add("buy", y, "2023-12-31T12:00:00Z", 500, usd="1.00")
@@ -788,14 +801,14 @@ def test_the_audit_trail_csv_carries_a_stale_choice_and_a_stopped_replay_565(w: 
     sent = w._tx("2025-03-05T12:00:00+00:00", [coin], halves).txid
     spend = w.add("spend", w.wallet, "2025-03-05T12:00:00Z", 1_000, usd="30.00", txid=sent)
     trail = w.get("/api/reports/audit-trail?year=2025").json()
-    assert (trail["replay_stopped"], [s["event"] for s in trail["stale"]]) == (spend, [stale])  # the scenario
+    stales = [(s["event"], s["standing_order"]) for s in trail["stale"]]
+    assert (trail["replay_stopped"], sorted(stales)) == (spend, sorted([(stale, False), (earlier, True)]))
     reply = w.trail_csv()
     assert reply.status == 200, reply.body
     envelope = _parts(reply.body.decode("utf-8"))[-1]
-    fields = [(f, v) for f, v in envelope[1:] if f in ("stale_choice", "late_choice_replay_stopped_at")]
-    assert [f for f, _ in fields] == ["stale_choice", "late_choice_replay_stopped_at"]
-    assert fields[0][1].startswith(f"event {stale}: ")
-    assert fields[1][1] == f"event {spend}"
+    stale_rows = sorted(v.split(":")[0] for f, v in envelope[1:] if f == "stale_choice")
+    assert stale_rows == sorted([f"event {stale}", f"event {earlier}"])
+    assert [v for f, v in envelope[1:] if f == "late_choice_replay_stopped_at"] == [f"event {spend}"]
 
 
 def test_the_audit_trail_csv_carries_a_differing_gift_with_a_loss_basis_565(w: Exporting) -> None:

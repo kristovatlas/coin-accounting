@@ -1399,7 +1399,8 @@ def _event(e: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per kind of 
         raise TypeError("an event the ledger doesn't pass")  # pragma: no cover
     out |= {
         "at": e.at.isoformat(),
-        # the time a choice of its lots is judged against (ADR 0046 §2): a chain event's block time, a
+        # its recorded time, the one a stored choice of its lots is judged against (ADR 0046 §2; a traced
+        # spend's coins choose its lots, ADR 0041 §2, so none is judged there): a chain event's block time, a
         # moved arrival's earlier of its stored and block times, else its own moment; `at` can differ
         # from it (a chain event's ordering moment, §1; a moved arrival's coin start, §3; #561)
         "recorded_time": report_service.recorded_time(e).isoformat(),
