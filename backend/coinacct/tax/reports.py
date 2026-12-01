@@ -73,7 +73,7 @@ from decimal import Decimal
 from typing import Final, Literal
 
 from coinacct.domain.chain import SATS_PER_BTC
-from coinacct.domain.money import add, signed_usd, subtract, usd, value_of
+from coinacct.domain.money import add, share, signed_usd, subtract, usd, value_of
 from coinacct.tax.engine import (
     UNRECORDED,
     Acquisition,
@@ -523,6 +523,22 @@ class Holding:
 
 
 @dataclass(frozen=True)
+class HeldCoin:
+    """One lot's part on one coin a coin-traced wallet holds (ADR 0041), with that part's share of the
+    lot's bases (`share`, by sats) and the lot's holding periods on the date asked about: what a sale of
+    the coin would take, for the sell planner (PLAN M4)."""
+
+    outpoint: str  # txid:vout
+    lot: str
+    sats: int
+    basis: Decimal
+    loss_basis: Decimal | None
+    acquired: date  # the lot's: a gift's is the donor's, as the gain side's holding period runs
+    long_term: bool
+    loss_long_term: bool | None
+
+
+@dataclass(frozen=True)
 class Holdings:
     as_of: date
     rows: tuple[Holding, ...]
@@ -530,6 +546,7 @@ class Holdings:
     late: tuple[LateIdentification, ...] = ()
     ruleset: str = RULESET
     positions: tuple[str, ...] = POSITIONS
+    coins: tuple[HeldCoin, ...] = ()  # each coin's lots, in the engine's order
 
 
 def holdings(  # noqa: PLR0913 - the events, both runs, the date, the price and the caller's blocks
@@ -579,7 +596,20 @@ def holdings(  # noqa: PLR0913 - the events, both runs, the date, the price and 
             )
         )
     rows.sort(key=lambda h: h.account)  # stable: each account's lots stay in the engine's order
-    return Holdings(as_of, tuple(rows), upto.replay_stopped, tuple(upto.late))
+    shown = {h.lot: h for h in rows}
+    coins: list[HeldCoin] = []
+    for c in upto.coins:
+        held = shown.get(c.lot)
+        if held is None or not 0 < c.sats <= held.sats:
+            raise EngineError(f"coin {c.outpoint}: its lot {c.lot!r} isn't held with {c.sats} sats")
+        loss = None if held.loss_basis is None else share(held.loss_basis, c.sats, held.sats)
+        part = share(held.basis, c.sats, held.sats)
+        coins.append(
+            HeldCoin(
+                c.outpoint, c.lot, c.sats, part, loss, held.acquired, held.long_term, held.loss_long_term
+            )
+        )
+    return Holdings(as_of, tuple(rows), upto.replay_stopped, tuple(upto.late), coins=tuple(coins))
 
 
 def _unrealized(value: Decimal, basis: Decimal, loss_basis: Decimal | None) -> Decimal:

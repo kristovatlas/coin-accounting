@@ -18,95 +18,87 @@ Routes:
   - `POST /api/imports/addresses` and `/api/imports/descriptor`: import it (the UI sends this only
     after the user confirmed the preview of the same upload).
 
-  A refusal is a 422 with the service's fixed message, which never repeats the upload (T-403,
-  T-703); a busy DB is a 503; a descriptor while offline is a 409 (T-203). Upload size is bounded by
-  the security layer's body limit, before any of this runs.
-- Events (bearer; PLAN §2, §7, T-408, T-508), through `services.events.Events`: `GET /api/events`
-  (every event with its choice of lots), `POST /api/events` (add), `/api/events/update`,
-  `/api/events/remove` and `/api/events/identify` (when, from the app's clock). An unknown event is
-  404, a refusal 422 with a fixed message, a busy DB 503.
-- Coin tracing (bearer; ADR 0041 §1, §4, T-105, T-408), through `services.tracing.Tracing`:
-  `GET /api/tracking-starts` (every self-custody account's), `POST /api/tracking-starts` (set or
-  replace one) and `/api/tracking-starts/clear`; `GET /api/events/links?event_id=N` (an event's links
-  to wallet outputs), `POST /api/events/links` (add one, the user's) and `/api/events/links/remove`. A
-  txid is only ever in a body (T-105). An unknown event is 404; an unknown or not self-custody account,
-  set or cleared, is a 422 refusal, as is any other, with a fixed message that never repeats the input
-  (T-403); a busy DB 503. A SQLite error is never a 500: busy is 503, anything else a fixed 422.
-- Ledger (bearer; PLAN §7, ADR 0021 §1, T-507, T-508), through `services.ledger.Ledger`:
-  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and
-  each move's, the lots held, the late choices with the standing method's figures, what blocks a
-  report (the ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which
-  stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
-  coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
-  busy DB 503.
-- Report exports (bearer; PLAN §8, M7, ADR 0045, T-702, T-108), through `services.exports`: `POST
-  /api/exports/<report>` with `{"year": "YYYY"}` (or `{"as_of": "YYYY-MM-DD"}` for holdings) and
-  `"format": "csv"` (any report) or `"json"` (the audit trail) writes the report under
-  `<data>/exports/` under a name the app chooses, and replies 201 with that name; `POST
-  /api/exports/<report>/download` with the same body replies with the file itself, as an attachment,
-  for the browser to save once the user has confirmed where (architecture §6). A blocked report is a
-  409 with the report's JSON reply (what blocks it, and the envelope); a write the app refuses (shutdown
-  has begun, or the volume can't take it) a 503 with a fixed message.
-- Reports (bearer; PLAN §8, M7, ADR 0011, ADR 0040, ADR 0044, T-507 to T-510), through
-  `services.reports.Reports`, each from one ledger run: `GET /api/reports/8949?year=YYYY` (Form 8949's
-  rows and box totals), `/api/reports/income?year=YYYY`, `/api/reports/summary?year=YYYY` (realized
-  short- and long-term totals), `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
-  date, without a price) and `/api/reports/audit-trail?year=YYYY` (the year's events in the engine's
-  order, each with its lot movements: allocations and fee carries, gifts, moved parts, a created lot,
-  how its lots were chosen (FIFO by the account's standing order or by default), whether late, stale
-  (with the dropped choice) or set aside by automatic mode, and its txid; and what the engine doesn't
-  record yet). Each
-  carries the stated positions, every late warning, a stopped late-choice replay, and each stale
-  choice's warning with the method used instead (#323). Every one, blocked or not, carries the
-  envelope (PLAN §8, T-503, T-507): `app_version`, the `ruleset`, the tax-affecting `settings` (the
-  time zone, the confirmation threshold, and each account's kind, standing order, automatic mode and
-  1099-DA flag), the `input_hash` and its `input_hash_format`, and the `unsupported` situations, all
-  from the same ledger run as its figures. A blocked report is a 200 with `blocked` (as the ledger's
-  `blocking`, plus `reorged` events), the stale warnings and the envelope. A year outside the rule
-  sets, or a malformed date, is a 422 with a fixed message; the CSV export is still to come (T-702).
-- Settings (bearer; PLAN §2, T-207, T-403, T-503), through `services.settings.Settings`:
-  `GET /api/settings`, the time zone and the confirmation threshold, with their defaults where unset,
-  from one snapshot; `POST /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a
-  whole number from 1 to 100 (T-207). A refusal, or a damaged stored setting, is a 422 with a fixed
-  message that never repeats the value (T-403, T-408); a busy DB 503.
-- Prices (bearer; PLAN §6, ADR 0039), through `services.price_cache.PriceReader`, from the cache only
-  (no download): `GET /api/prices?currency=USD|EUR|GBP`, every cached price in that currency by day,
-  each with its method, source and the batch that wrote it; `GET /api/prices/status`, the last
-  refresh (when, the reference rate's last day and staleness, each source's SHA-256, how many review
-  flags of each kind) and the reference rate's last day any refresh priced (`reference_through`;
-  later days may be Bitstamp's fill, ADR 0039). A damaged price is a 422 with the backup
-  remedy, a busy DB 503, any other
-  DB failure (a full disk, an I/O error) a 422 with "see the log".
-- History (bearer; PLAN §3), through `services.history.History`, from the chain cache only, as of the
-  last finished sync (`as_of`; each address's `scanned_to` says how far its own history is scanned):
-  - `GET /api/addresses[?tax_account_id=N]`: every address, with its owner, balance, UTXO count and
-    activity.
-  - `POST /api/addresses/events` `{"script": …}`: one address's receives and spends (404 if not in
-    the DB; 422 for a script that isn't lowercase hex). A POST, so the script never appears in a URL
-    (T-105).
-  - `GET /api/utxos[?tax_account_id=N]`: the user's own unspent outputs, oldest first, each marked
-    `complete` when its address's history is scanned to `as_of`.
+  A refusal is a 422 with the service's fixed message, which never repeats the upload (T-403, T-703); a
+  busy DB is a 503; a descriptor while offline is a 409 (T-203). Upload size is bounded by the security
+  layer's body limit, before any of this runs. - Events (bearer; PLAN §2, §7, T-408, T-508), through
+  `services.events.Events`: `GET /api/events` (every event with its choice of lots), `POST /api/events`
+  (add), `/api/events/update`, `/api/events/remove` and `/api/events/identify` (when, from the app's
+  clock). An unknown event is 404, a refusal 422 with a fixed message, a busy DB 503. - Coin tracing
+  (bearer; ADR 0041 §1, §4, T-105, T-408), through `services.tracing.Tracing`: `GET /api/tracking-starts`
+  (every self-custody account's), `POST /api/tracking-starts` (set or replace one) and
+  `/api/tracking-starts/clear`; `GET /api/events/links?event_id=N` (an event's links to wallet outputs),
+  `POST /api/events/links` (add one, the user's) and `/api/events/links/remove`. A txid is only ever in a
+  body (T-105). An unknown event is 404; an unknown or not self-custody account, set or cleared, is a 422
+  refusal, as is any other, with a fixed message that never repeats the input (T-403); a busy DB 503. A
+  SQLite error is never a 500: busy is 503, anything else a fixed 422. - Ledger (bearer; PLAN §7, ADR 0021
+  §1, T-507, T-508), through `services.ledger.Ledger`: `GET /api/ledger`, the lot engine's run of every
+  stored event: each disposal's lots, each gift's and each move's, the lots held, the late choices with
+  the standing method's figures, what blocks a report (the ledger's own checks of coin-traced wallets'
+  chain data included, ADR 0041), and which stored choices weren't used (automatic mode's, stale ones, to
+  warn about, and wallet spends', whose coins identify the lots). A refusal is a 422 with a fixed message
+  naming at most the event's id, a busy DB 503. - Report exports (bearer; PLAN §8, M7, ADR 0045, T-702,
+  T-108), through `services.exports`: `POST /api/exports/<report>` with `{"year": "YYYY"}` (or `{"as_of":
+  "YYYY-MM-DD"}` for holdings) and `"format": "csv"` (any report) or `"json"` (the audit trail) writes the
+  report under `<data>/exports/` under a name the app chooses, and replies 201 with that name; `POST
+  /api/exports/<report>/download` with the same body replies with the file itself, as an attachment, for
+  the browser to save once the user has confirmed where (architecture §6). A blocked report is a 409 with
+  the report's JSON reply (what blocks it, and the envelope); a write the app refuses (shutdown has begun,
+  or the volume can't take it) a 503 with a fixed message. - Reports (bearer; PLAN §8, M7, ADR 0011, ADR
+  0040, ADR 0044, T-507 to T-510), through `services.reports.Reports`, each from one ledger run: `GET
+  /api/reports/8949?year=YYYY` (Form 8949's rows and box totals), `/api/reports/income?year=YYYY`,
+  `/api/reports/summary?year=YYYY` (realized short- and long-term totals),
+  `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that date, without a price, and each traced
+  coin's lots with their share of the basis: `coins`) and `/api/reports/audit-trail?year=YYYY` (the year's
+  events in the engine's order, each with its lot movements: allocations and fee carries, gifts, moved
+  parts, a created lot, how its lots were chosen (FIFO by the account's standing order or by default),
+  whether late, stale (with the dropped choice) or set aside by automatic mode, and its txid; and what the
+  engine doesn't record yet). Each carries the stated positions, every late warning, a stopped late-choice
+  replay, and each stale choice's warning with the method used instead (#323). Every one, blocked or not,
+  carries the envelope (PLAN §8, T-503, T-507): `app_version`, the `ruleset`, the tax-affecting `settings`
+  (the time zone, the confirmation threshold, and each account's kind, standing order, automatic mode and
+  1099-DA flag), the `input_hash` and its `input_hash_format`, and the `unsupported` situations, all from
+  the same ledger run as its figures. A blocked report is a 200 with `blocked` (as the ledger's
+  `blocking`, plus `reorged` events), the stale warnings and the envelope. A year outside the rule sets,
+  or a malformed date, is a 422 with a fixed message; the CSV export is still to come (T-702). - Settings
+  (bearer; PLAN §2, T-207, T-403, T-503), through `services.settings.Settings`: `GET /api/settings`, the
+  time zone and the confirmation threshold, with their defaults where unset, from one snapshot; `POST
+  /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a whole number from 1 to 100
+  (T-207). A refusal, or a damaged stored setting, is a 422 with a fixed message that never repeats the
+  value (T-403, T-408); a busy DB 503. - Prices (bearer; PLAN §6, ADR 0039), through
+  `services.price_cache.PriceReader`, from the cache only (no download): `GET
+  /api/prices?currency=USD|EUR|GBP`, every cached price in that currency by day, each with its method,
+  source and the batch that wrote it; `GET /api/prices/status`, the last refresh (when, the reference
+  rate's last day and staleness, each source's SHA-256, how many review flags of each kind) and the
+  reference rate's last day any refresh priced (`reference_through`; later days may be Bitstamp's fill,
+  ADR 0039). A damaged price is a 422 with the backup remedy, a busy DB 503, any other DB failure (a full
+  disk, an I/O error) a 422 with "see the log". - History (bearer; PLAN §3), through
+  `services.history.History`, from the chain cache only, as of the last finished sync (`as_of`; each
+  address's `scanned_to` says how far its own history is scanned): - `GET
+  /api/addresses[?tax_account_id=N]`: every address, with its owner, balance, UTXO count and activity. -
+  `POST /api/addresses/events` `{"script": …}`: one address's receives and spends (404 if not in the DB;
+  422 for a script that isn't lowercase hex). A POST, so the script never appears in a URL (T-105). - `GET
+  /api/utxos[?tax_account_id=N]`: the user's own unspent outputs, oldest first, each marked `complete`
+  when its address's history is scanned to `as_of`.
 
-  A busy DB is a 503, and an unusable one a 422 with a fixed message, as for the import routes.
-- Sell planner (bearer; PLAN §5, ADR 0010, T-504, T-505, T-511), through `services.doxx.Planner`, from
-  the user DB and the chain cache only: `GET /api/sell-planner`, the user's unspent outputs grouped by
-  doxx set (the identity-knowing entities that can link them; empty: no known link), each link with
-  its confidence, reason, transaction, source coin and whether it rests on the cluster heuristic; the
-  receipts the graph suggests and no event records; recorded receipts the engine couldn't apply; the
-  transactions the cache doesn't hold (`uncached`) or holds without an input's spent coin
-  (`partial`): links through them may be missing; the cached transactions nobody flagged that look
-  like a CoinJoin, which count as mixing (`detected_mixes`); the owned scripts not scanned through `as_of`
-  (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
-  those naming no transaction; the user's holding overrides (`overrides`) and the links their removals
-  kept off (`suppressed`, T-511); and the fields it doesn't have yet (`not_yet`: basis and holding
-  period, #293). `POST /api/tags/doxx-override` stores the user's answer whether an identity-knowing
+  A busy DB is a 503, and an unusable one a 422 with a fixed message, as for the import routes. - Sell
+  planner (bearer; PLAN §5, ADR 0010, T-504, T-505, T-511), through `services.doxx.Planner`, from the user
+  DB and the chain cache only: `GET /api/sell-planner`, the user's unspent outputs grouped by doxx set
+  (the identity-knowing entities that can link them; empty: no known link), each link with its confidence,
+  reason, transaction, source coin and whether it rests on the cluster heuristic; the receipts the graph
+  suggests and no event records; recorded receipts the engine couldn't apply; the transactions the cache
+  doesn't hold (`uncached`) or holds without an input's spent coin (`partial`): links through them may be
+  missing; the cached transactions nobody flagged that look like a CoinJoin, which count as mixing
+  (`detected_mixes`); the owned scripts not scanned through `as_of` (`incomplete`) and whether the whole
+  plan is (`complete`); withdrawals that match no output, and those naming no transaction; the user's
+  holding overrides (`overrides`) and the links their removals kept off (`suppressed`, T-511). Each coin's
+  basis and holding period come from the holdings report (`coins`, below), which the sell planner view
+  joins by outpoint. `POST /api/tags/doxx-override` stores the user's answer whether an identity-knowing
   owner can link one of their coins (`present`), withdrawing a holding one with the other answer;
-  `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
-  is logged).
-  `GET /api/block-times` lists the user's block time overrides that hold; `POST /api/block-times` sets
-  one for a cached confirmed transaction (ADR 0046 §6: within two hours of its block time, in whole
-  seconds), replacing a holding one; `POST /api/block-times/withdraw` withdraws one (T-408: each is logged).
-  A refusal is a 422 with a fixed message, a busy DB 503.
+  `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each is
+  logged). `GET /api/block-times` lists the user's block time overrides that hold; `POST /api/block-times`
+  sets one for a cached confirmed transaction (ADR 0046 §6: within two hours of its block time, in whole
+  seconds), replacing a holding one; `POST /api/block-times/withdraw` withdraws one (T-408: each is
+  logged). A refusal is a 422 with a fixed message, a busy DB 503.
 
 FastAPI's docs, OpenAPI schema and default validation errors are off: the docs page loads
 third-party assets (T-106), and the default error body echoes the request input.
@@ -1186,6 +1178,21 @@ def _report_body(report: Any) -> dict[str, Any]:
                 }
                 for h in report.rows
             ],
+            # each lot's part on each coin a coin-traced wallet holds: what a sale of the coin would take
+            # (ADR 0041), for the sell planner
+            "coins": [
+                {
+                    "outpoint": c.outpoint,
+                    "lot": c.lot,
+                    "sats": c.sats,
+                    "basis": _usd(c.basis),
+                    "loss_basis": _maybe_usd(c.loss_basis),
+                    "acquired": c.acquired.isoformat(),
+                    "long_term": c.long_term,
+                    "loss_long_term": c.loss_long_term,
+                }
+                for c in report.coins
+            ],
         }
     if isinstance(report, report_service.AuditTrail):
         # the ledger passes no opening allocations yet (#293), so the engine makes no replaced lots or
@@ -1636,7 +1643,6 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
         "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
         "unmatched_events": list(plan.unmatched),
         "withdrawals_without_txid": list(plan.withdrawals_without_txid),
-        "not_yet": [{"field": name, "issue": 293} for name in doxx_service.NOT_YET],
     }
 
 

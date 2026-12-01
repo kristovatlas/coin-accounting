@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
 from typing import Any
@@ -9,9 +10,21 @@ from typing import Any
 import pytest
 
 from coinacct.domain.money import value_of
-from coinacct.tax.engine import Acquisition, Disposal, EngineError, Event, Pick, Transfer, run
+from coinacct.tax.engine import (
+    Acquisition,
+    Coin,
+    CoinLot,
+    Disposal,
+    EngineError,
+    Event,
+    Pick,
+    Transfer,
+    Wallet,
+    run,
+)
 from coinacct.tax.reports import (
     Blocked,
+    HeldCoin,
     Holding,
     Holdings,
     IncomeRow,
@@ -304,6 +317,79 @@ def test_holdings_are_blocked_while_anything_blocks_t509() -> None:
     assert hold([gift], date(2025, 2, 1)) == Blocked(result.blocking)
     bought: list[Event] = [Acquisition("b", "x", date(2025, 1, 1), "buy", 1, D("1.00"))]
     assert hold(bought, date(2025, 2, 1), blocking=["unconfirmed tx"]) == Blocked(("unconfirmed tx",))
+
+
+WALLETS = {"w": Wallet(datetime(2024, 1, 1, tzinfo=UTC))}
+# one lot on two coins of a coin-traced wallet, and a gift on a third, its loss basis the lower FMV
+ON_COINS: list[Event] = [
+    Acquisition(
+        "L",
+        "w",
+        date(2024, 3, 1),
+        "buy",
+        BTC,
+        D("30000.01"),
+        coins=(Coin("c0:0", 30_000_000, 30_000_000), Coin("c0:1", 70_000_000, 70_000_000)),
+    ),
+    Acquisition(
+        "G",
+        "w",
+        date(2025, 1, 10),
+        "gift_in",
+        100_000,
+        D("10.00"),
+        D("6.00"),
+        date(2020, 1, 1),
+        coins=(Coin("c2:0", 40_000, 40_000), Coin("c2:1", 60_000, 60_000)),
+    ),
+]
+
+
+def test_holdings_give_each_coins_share_of_its_lots_bases_and_their_holding_periods() -> None:
+    """Each lot's part on each coin, with that part's share of the lot's bases by sats, rounded to the
+    cent like the engine's share of a lot, and the lot's holding periods on the date: what a sale of the
+    coin would take (the sell planner, ADR 0041)."""
+    on = date(2025, 3, 2)  # L held a year and a day: long-term; the gift's FMV side from 2025-01-10: short
+    found = holdings(
+        ON_COINS, run(ON_COINS, wallets=WALLETS), run(ON_COINS, wallets=WALLETS), on, blocking=()
+    )
+    assert isinstance(found, Holdings)
+    assert found.coins == (
+        HeldCoin("c0:0", "L", 30_000_000, D("9000.00"), None, date(2024, 3, 1), True, None),
+        HeldCoin("c0:1", "L", 70_000_000, D("21000.01"), None, date(2024, 3, 1), True, None),
+        # a gift: the donor's date for the gain side
+        HeldCoin("c2:0", "G", 40_000, D("4.00"), D("2.40"), date(2020, 1, 1), True, False),
+        HeldCoin("c2:1", "G", 60_000, D("6.00"), D("3.60"), date(2020, 1, 1), True, False),
+    )
+    # exactly a year: short-term, as the lot's row says
+    early = holdings(
+        ON_COINS,
+        run(ON_COINS, wallets=WALLETS),
+        run(ON_COINS, wallets=WALLETS),
+        date(2025, 3, 1),
+        blocking=(),
+    )
+    assert isinstance(early, Holdings)
+    assert [c.long_term for c in early.coins] == [False, False, True, True]
+    assert [r.long_term for r in early.rows if r.lot == "L"] == [False]
+
+
+def test_holdings_without_coin_traced_wallets_have_no_coins() -> None:
+    bought: list[Event] = [Acquisition("b", "x", date(2025, 1, 1), "buy", 10, D("1.00"))]
+    found = hold(bought, date(2025, 3, 2))
+    assert isinstance(found, Holdings)
+    assert found.coins == ()
+
+
+@pytest.mark.parametrize(
+    "coin",
+    [CoinLot("c0:0", "nope", 1), CoinLot("c0:0", "L", BTC + 1), CoinLot("c0:0", "L", 0)],
+    ids=["unknown_lot", "more_than_the_lot", "empty"],
+)
+def test_holdings_refuse_a_coin_its_lot_doesnt_hold(coin: CoinLot) -> None:
+    result = run(ON_COINS[:1], wallets=WALLETS)
+    with pytest.raises(EngineError, match="isn't held"):
+        holdings(ON_COINS[:1], result, replace(result, coins=(coin,)), date(2025, 3, 2), blocking=())
 
 
 def test_holdings_need_a_run_up_to_the_date() -> None:

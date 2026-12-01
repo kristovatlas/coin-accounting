@@ -239,6 +239,22 @@ def test_holdings_are_the_lots_held_on_the_date(world: World) -> None:
         (str(ids["wb"]), 500, "10.00", True)
     ]
 
+    # the coin-traced wallet's coins, each with its lot's share of the basis and the holding period on
+    # the date: what a sale of that coin would take, for the sell planner (ADR 0041)
+    def coin(n: int, vout: int) -> str:  # an output of the world's nth cached transaction
+        return f"{n:064x}:{vout}"
+
+    picked = ("outpoint", "lot", "sats", "basis", "loss_basis", "acquired", "long_term", "loss_long_term")
+    assert [tuple(c[k] for k in picked) for c in out["coins"]] == [
+        (coin(1, 0), str(ids["wa"]), 1_000, "10.00", None, "2024-01-02", True, None),
+        (coin(2, 0), str(ids["wb"]), 1_000, "20.00", None, "2025-01-02", False, None),
+    ]
+    assert [set(c) for c in out["coins"]] == [set(picked)] * 2
+    # after the spend: the change holds half of the later lot, now long-term
+    assert [tuple(c[k] for k in picked) for c in later["coins"]] == [
+        (coin(3, 1), str(ids["wb"]), 500, "10.00", None, "2025-01-02", True, None)
+    ]
+
 
 def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
     gift = world.add(

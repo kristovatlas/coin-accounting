@@ -69,7 +69,6 @@ from coinacct.storage.chain_cache import Activity, reference_tip, scan_target
 from coinacct.storage.chain_state import Tip, last_tip
 from coinacct.storage.db import Connection
 
-NOT_YET = ("basis", "holding_period")  # per-coin lots come with M6's coin tracing (#293)
 DAMAGED = "the cached chain data is damaged (T-408); remove the user DB's cache and sync again"
 
 
