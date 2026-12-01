@@ -256,7 +256,7 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
       )}
       {r.after_the_fact.length > 0 && (
         <div className="report-warning report-after-the-fact">
-          <h4>Coin tracing records entered after the fact</h4>
+          <h4>Coin tracing records changed after the fact</h4>
           <ul>
             {r.after_the_fact.map((m) => (
               <li key={m.log}>
@@ -266,7 +266,7 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
               </li>
             ))}
           </ul>
-          <p>The figures use the records as they are now (ADR 0041 §5).</p>
+          <p>The figures use the records as they are now (ADR 0041 §5, ADR 0050). A record's first entry is never listed here.</p>
         </div>
       )}
       {r.late !== undefined && r.late.length > 0 && (

@@ -1662,15 +1662,18 @@ class AfterTheFact:
 def after_the_fact(
     log: Sequence[tracing.Logged], chain: Chain | None, covered: Set[str] = frozenset()
 ) -> tuple[AfterTheFact, ...]:
-    """Every change-log row of `log` entered after the chain had settled what it changes, in log order
-    (ADR 0041 §5). Times are raw block times (ADR 0046 §2), from each transaction's one cached copy
-    (`_one`), confirmed: a coin not cached yet or unconfirmed isn't known spent or arrived, and the run
-    blocks on it already. A tracking start set or changed classifies the coins from outside as pool draws
-    or unrecorded receipts (§4), the ones `_receipts` would take: an output with value, not provably
-    unspendable, that the current links (`covered`, `_covered`) don't cover whole, in a transaction
-    spending none of the user's coins (a coinbase included), for a wallet whose method tracing supports
-    (an `other_method` wallet's coins block whatever its start). A change classifies those arriving
-    between the old and new start; a first start (or one set again after a removal), every such coin. Its
+    """Every change-log row of `log` that changed a record after the chain had settled what it changes, in log
+    order (ADR 0041 §5 as ADR 0050 amends it). A record's first entry is never marked, however late: a link's
+    first row (its `event:txid:vout` subject never logged before) and an account's first tracking start. A
+    link's later rows (a removal, or the link entered again) are marked after its coin's spend; a later
+    tracking start is judged against the last start the account had. Times are raw block times (ADR 0046 §2),
+    from each transaction's one cached copy (`_one`), confirmed: a coin not cached yet or unconfirmed isn't
+    known spent or arrived, and the run blocks on it already. A tracking start set or changed classifies the
+    coins from outside as pool draws or unrecorded receipts (§4), the ones `_receipts` would take: an output
+    with value, not provably unspendable, that the current links (`covered`, `_covered`) don't cover whole, in
+    a transaction spending none of the user's coins (a coinbase included), for a wallet whose method tracing
+    supports (an `other_method` wallet's coins block whatever its start). A change classifies those arriving
+    between the old and new start, and one set again after a removal is judged against the start removed. Its
     removal classifies none: without a start the wallet blocks (§3). Judged by the current links, as the
     figures are: a coin linked whole now rests on no start, whenever the link was made.
 
@@ -1679,23 +1682,27 @@ def after_the_fact(
     reports do, in its envelope (§5's mark on the audit trail). A damaged row is refused (T-408)."""
     spent, arrived = _coin_times(chain, covered)
     marks = []
+    linked: set[str] = set()  # links whose first row has been read: later rows change them (ADR 0050)
+    last_start: dict[int, datetime] = {}  # each account's last start set, kept through a removal
     for row in log:
         recorded = tracing.logged_at(row)
         if row.kind == "lot_link":
             outpoint = tracing.logged_outpoint(row)
+            first = row.subject not in linked and row.before is None  # a removal never is
+            linked.add(row.subject)
             hit = spent.get(outpoint)
-            if hit is not None and hit[0] < recorded:
+            if not first and hit is not None and hit[0] < recorded:
                 marks.append(AfterTheFact(row.id, row.at, "link", outpoint, hit[1], hit[0]))
         elif row.kind == "tracking_start":
-            account, before, after = tracing.logged_starts(row)
+            account, _, after = tracing.logged_starts(row)
+            earlier = last_start.get(account)
             if after is None:
                 continue
-            lo, hi = (None, None) if before is None else sorted((before, after))
-            coins = sorted(
-                c
-                for c in arrived.get(account, ())
-                if c[0] < recorded and (lo is None or hi is None or lo <= c[0] < hi)
-            )
+            last_start[account] = after
+            if earlier is None:  # the account's first start: a first entry (ADR 0050)
+                continue
+            lo, hi = sorted((earlier, after))
+            coins = sorted(c for c in arrived.get(account, ()) if c[0] < recorded and lo <= c[0] < hi)
             if coins:
                 marks.append(
                     AfterTheFact(row.id, row.at, "tracking_start", row.subject, coins[0][1], coins[0][0])

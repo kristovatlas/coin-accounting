@@ -847,12 +847,19 @@ def _mark() -> ledger_service.AfterTheFact:
 def test_every_report_marks_coin_tracing_records_entered_after_the_fact_adr0041(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ADR 0041 §5: the ledger's after-the-fact marks reach every report's envelope, built or blocked
-    (the marks themselves: `unit/services/test_ledger_after_the_fact.py`)."""
-    _sales(world)
-    # the fixture's links were entered after their coins were spent: marked
-    first = world.get(ROUTES[0]).json()["after_the_fact"]
-    assert [(m["log"], m["kind"]) for m in first] == [(3, "link"), (5, "link")]
+    """ADR 0041 §5, as ADR 0050 amends it: the ledger's after-the-fact marks reach every report's
+    envelope, built or blocked (the marks themselves: `unit/services/test_ledger_after_the_fact.py`)."""
+    ids = _sales(world)
+    # the fixture's links were entered after their coins were spent, but each is its link's first row:
+    # a first entry, never marked (ADR 0050)
+    assert world.get(ROUTES[0]).json()["after_the_fact"] == []
+    # removed and entered again, after the spend: both rows change the link, and both are marked
+    coin_a = f"{1:064x}"  # the first coin the fixture cached
+    tracing.remove_link(world.db, ids["wa"], coin_a, 0, at=NOW)
+    tracing.add_link(world.db, ids["wa"], tracing.Link(coin_a, 0, 1_000), at=NOW)
+    changed = world.get(ROUTES[0]).json()["after_the_fact"]
+    assert [(m["kind"], m["subject"]) for m in changed] == [("link", f"{coin_a}:0")] * 2
+    assert changed[0]["log"] + 1 == changed[1]["log"]  # the removal, then the link entered again
     monkeypatch.setattr(ledger_service, "after_the_fact", lambda _log, _chain, _covered: (_mark(),))
     shown = {
         "log": 12,
