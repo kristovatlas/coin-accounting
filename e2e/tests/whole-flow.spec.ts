@@ -202,9 +202,10 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     const recorded = page.locator(`#report-audit-trail .audit-entry[data-event="${deposit}"] dt`, { hasText: "Recorded time" });
     await expect(recorded).toHaveCount(1);
     const blockTime = new Date(chain.deposited_at).getTime();
-    const shown = (await recorded.locator("xpath=following-sibling::dd[1]").innerText()).trim();
+    const recordedText = recorded.locator("xpath=following-sibling::dd[1]");
+    const shown = (await recordedText.innerText()).trim();
+    expect(shown).toMatch(/^\S+$/); // one time alone: no override, so it runs at its block's time
     expect(new Date(shown).getTime()).toBe(blockTime);
-    expect(shown).not.toContain("runs at"); // no override: it runs at its block's time
     const hash = await report.locator(".envelope-input-hash").innerText();
     await report.locator(".export-download").click();
     await expect(report.locator(".export-confirm")).toContainText("outside the encrypted data volume");
@@ -224,6 +225,22 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     expect(late.split("\r\n")).toHaveLength(1);
     expect(envelope).toContain(`"account ${account}","kind=custodial; standing_method=none; automatic=yes; issues_1099da=no"`);
     expect(envelope).toContain(`"input_hash","${hash}"`);
+
+    // 10. An override of the deposit's block time (ADR 0046 §6), a minute on, to the minute: the deposit
+    // now runs at the override, but its recorded time stays its block's time (§2), and the audit trail
+    // shows both (#567).
+    const minute = new Date(blockTime + 60_000).toISOString().slice(0, 16); // `fill` takes no seconds
+    await page.locator("#tracing-refresh").click();
+    await page.locator("#override-txid").fill(chain.deposit_txid);
+    await page.locator("#override-at").fill(minute);
+    await page.locator("#override-set").click();
+    await expect(page.locator("#block-times tbody tr")).toHaveCount(1);
+    await expect(page.locator("#tracing-error")).toHaveCount(0);
+    await page.locator("#reports-refresh").click();
+    await expect(recordedText).toHaveText(/^\S+ \(it runs at \S+\)$/);
+    const [, recordedAt, runsAt] = /^(\S+) \(it runs at (\S+)\)$/.exec((await recordedText.innerText()).trim()) ?? [];
+    expect(new Date(recordedAt).getTime()).toBe(blockTime);
+    expect(new Date(runsAt).getTime()).toBe(new Date(`${minute}:00Z`).getTime());
 
     expect(await violations()).toEqual([]);
     expect(netFindings(app)).toEqual([]);
