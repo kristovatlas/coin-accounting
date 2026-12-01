@@ -153,7 +153,7 @@ Amounts are integer sats. Fiat is `Decimal`, stored as a string with a currency 
 - **Discovery:** scan each imported script or descriptor with `scanblocks` (batched into as few scans as possible) to get all funding and spending txs. Those are cached, and owned UTXOs (current and historical) are derived.
 - **Third-party tags** work the same way (e.g. an employer's address). Suggestion engine:
   - **Common-input heuristic:** addresses co-spent with a tagged address are suggested as the same entity. This is suppressed for txs the user flags `mixing` (CoinJoin/PayJoin-like). A tx nobody flagged with three or more outputs of one non-zero value gets no co-spend suggestion; one that also spends someone else's coin is offered to the user as a likely mix to flag.
-  - A tx that pays the user from a tagged cluster produces a suggested event (e.g. `income` from Employer).
+  - A tx that pays the user from a tagged cluster produces a suggested event (e.g. `income` from Employer) (deferred past v1 by the owner, 2026-11-30: see Later; v1 lists receipt suggestions read-only in the sell planner).
   - Suggestions are never auto-applied. The user accepts or rejects each one, rejections are remembered, and the tag records its provenance.
 
 ### 4. Graph UI (`frontend/`)
@@ -167,7 +167,7 @@ Amounts are integer sats. Fiat is `Decimal`, stored as a string with a currency 
   - see the lot fragments in the UTXO
 - Other views:
   - address list, entity/account/client manager
-  - suggestions inbox
+  - suggestions inbox (deferred past v1, see Later)
   - exchange accounts and sells
   - lots/holdings as of a date
   - reports
@@ -410,13 +410,13 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
 
    As built, it differs from this plan in these ways:
    - **Basis and holding period** in the sell planner wait for M6's coin tracing (#293), listed under M6; the planner shows doxx sets only.
-   - **Mixing:** detection only suggests; the user's flag alone changes the plan (ADR 0010). Auto-*setting* the flag (`source` `auto`) is left to the owner (T-504).
+   - **Mixing:** detection only suggests; the user's flag alone changes the plan (ADR 0010). The flag is never set automatically: ADR 0010 says heuristics only suggest, and the owner approved T-504's wording as built (2026-11-30, #504).
    - **Receipts** from income and gifts name no payer yet (T-511).
    - **Graph badges:** the graph doesn't show doxx sets or draw certain and inferred links differently; only the sell planner view does (#493; deferred past v1 by the owner, see Later).
-   - **Suggested events:** receipt suggestions are a read-only list in the sell planner; none becomes an event, or can be accepted or rejected, and there is no suggestions inbox (#493). The owner deferred the decision on whether v1 needs them; it's tracked as needed for v1 (#504).
+   - **Suggested events:** receipt suggestions are a read-only list in the sell planner; none becomes an event, or can be accepted or rejected, and there is no suggestions inbox (#493). Deferred past v1 by the owner (2026-11-30, #504): see Later.
    - **Stored doxx tags:** doxx sets are computed on every plan, not stored as PLAN §2's `doxx_tag`; only the user's overrides are stored (`doxx_override`, m0017).
 
-   **Test audit** (ENGINEERING §3.5; first pass by AI, recorded on PR #492 for the human's approval): weak tests strengthened or deleted, and a manual mutation sample of `doxx/` (22 mutants: 16 killed, 2 equivalent, listed with their reasons in `backend/tests/mutation-exclusions.md`, 4 survivors now killed by new tests). The owner's approval of this audit is deferred and tracked as needed for v1 (#504). ENGINEERING §3.4's full `mutmut` run is not replaced by the sample: M4 waits for it (#499).
+   **Test audit** (ENGINEERING §3.5; first pass by AI, recorded on PR #492 for the human's approval): weak tests strengthened or deleted, and a manual mutation sample of `doxx/` (22 mutants: 16 killed, 2 equivalent, listed with their reasons in `backend/tests/mutation-exclusions.md`, 4 survivors now killed by new tests). The owner approved this audit on 2026-11-30 (#504), delegating the decision to the AI's recommendation. ENGINEERING §3.4's full `mutmut` run is not replaced by the sample: M4 waits for it (#499).
 
    **E2E gaps, tracked as needed for v1 (#504, #411):** these user-visible M4 paths have no E2E yet, because the regtest harness mines to one script only and makes no wallet spends (#411): accepting, rejecting and undoing a co-spend suggestion; auto-detected mixing; inferred, heuristic, paid-to and change links in the planner; and its receipt suggestions. Their logic is covered by unit and API tests.
 
@@ -433,6 +433,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
 8. **M7 reports:** 8949 CSV (box selection per tax year), income summary, year summary/holdings, audit trail. Every report shows each stale choice's warning and the method used instead (ADR 0044, #323). Every report prints ADR 0040's position (late choices judged against a full replay) and shows a stopped late-choice replay (`Result.replay_stopped`, the event, and that later warnings used the user's lots: ADR 0040). Progress: the JSON report routes are built (`GET /api/reports/8949`, `/income`, `/summary`, `/holdings`, `/audit-trail`), with the stale and late warnings, the positions and a stopped replay. The audit trail lists each event of the year with the lot movements the engine records for it (allocations and fee carries, gifts, moved parts, created lots), how its lots were chosen and whether late or stale, each stored event's txid, and what the engine doesn't record yet, such as a consolidation's fee carry (#293). Every report, blocked or not, carries the envelope (T-503, T-507, #358): the app version, the settings that affect tax treatment (the time zone, the confirmation threshold, and each account's kind, standing order, automatic mode and 1099-DA flag), the rule set (`ruleset`, the built report's), an input hash over the ledger run's input from the same snapshot (coin tracing's input and what the ledger's chain checks block among it) and its format (`input_hash_format`), and the unsupported list. The UI's Reports view shows all five for a chosen tax year, each with its stale and late warnings, ADR 0040's position (a blocked report's too), a stopped replay and its envelope, and a blocked report's blocking items instead of figures; it warns when the five reports' input hashes differ. The hash doesn't cover price rows or the change-log records of links and tracking starts yet. The type-aware CSV writer (`storage/exports.py`, T-702) is built, and so are the exports: `POST /api/exports/<report>` writes a report to `<data>/exports/` and `/download` returns it for the browser, after the Reports view's confirmation that warns where the browser saves it; CSV for every report with the envelope after its rows, and with every late choice's standing-method figures (the audit trail's CSV carries what its JSON shows: each event's and part's figures, the term and basis rule, and the lots' accounts), JSON for the audit trail too; refused once shutdown has begun (ADR 0045). The E2E test `e2e/tests/exports.spec.ts` saves and downloads a year's Form 8949; the whole-flow test that ends with it (§ End-to-end: import a descriptor, expand the graph, tag an exchange, record a sale with timely identification, export 8949) is still to come.
 9. Later:
    - **doxx badges on the graph** (#493): each output of yours marked with who can link it, certain and inferred drawn differently. Deferred past v1 by the owner (2026-11-30); the sell planner shows the same links.
+   - **suggested events and the suggestions inbox** (#493): a payment from a tagged cluster offered as an event to accept or reject, with one place to review every suggestion. Deferred past v1 by the owner (2026-11-30, #504); the sell planner lists receipt suggestions read-only, and the user records the event by hand.
    - exchange CSV import
    - in-app lock (see threat model open questions)
    - lost/stolen and airdrop events
