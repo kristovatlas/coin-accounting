@@ -536,6 +536,10 @@ def traced_wallets(
     unchecked: list[Blocked] = []
     spends, left_out = _spends(stored, chain, unchecked)
     blocks = _Blocks(unchecked, left_out)
+    by_id = {s.id: s.event for s in stored}
+    for u in unchecked:  # why `_spends` left each account out
+        if isinstance(u, Unchecked):
+            blocks.causes.setdefault(by_id[u.event].account, set()).add(u.reason)
     _unscanned(chain, frozenset(starts), blocks)
     _unconfirmed(chain, frozenset(starts), blocks)
     # first: a transaction spending the wallet's coins blocks as such (`spends`), not as a receipt
@@ -543,7 +547,6 @@ def traced_wallets(
     receipts = _receipts(chain, links, frozenset(starts), blocks)
     moved = _moves(stored, links, spends, unnamed, chain, blocks)
     _all_consistent(spends, {**receipts, **unnamed}, {i: links[i][0].link.txid for i in moved}, chain)
-    by_id = {s.id: s.event for s in stored}
     while True:  # each pass blocks a move, or ends
         index = _index(stored, links, moved)
         order = _ordered(index, spends, {**receipts, **unnamed}, chain, blocks)
@@ -558,11 +561,14 @@ def traced_wallets(
         u.tx.txid for k, u in unnamed.items() if k in order.received
     }
     over_value: set[int] = set()
+    shadow: set[int] = set()  # arrivals into a wallet left out until a sync: judged, never traced (#538)
     arrivals, waiting = _arrivals(
         links,
         by_id,
         chain,
         left_out=left_out,
+        settling=blocks.settling(),
+        shadow=shadow,
         spent_txs=spent_txs,
         # a transaction a wallet may spend in, though not placed yet: a stored leaving event's, or one the
         # sync saw spend a wallet's coin; once placed, links to its outputs are `bad_link` if that spend
@@ -578,11 +584,18 @@ def traced_wallets(
     )
     known = {**{i: (tx, held) for i, (tx, held, _) in arrivals.items()}, **waiting}
     same = _identical(known, by_id)
-    unchecked.extend(_waiting(waiting, known, same, by_id, over_value))
+    # a left-out wallet blocks already: only what contradicts its links is added, not that they wait
+    unchecked.extend(
+        u
+        for u in _waiting(waiting, known, same, by_id, over_value)
+        if not (u.event in shadow and u.reason == "no_transaction")
+    )
     coins: dict[int, tuple[Coin, ...]] = {}
     for event_id, (tx, _, checked) in arrivals.items():
         if event_id in same:
             unchecked.append(Unchecked(event_id, "identical_outputs"))
+            continue
+        if event_id in shadow:  # its wallet isn't traced in this run
             continue
         coins[event_id] = checked
         if tx.confirmations < chain.confirmations:
@@ -669,14 +682,25 @@ def _blocked_key(u: Blocked) -> tuple[int, int, str, str]:
 
 @dataclass(frozen=True)
 class _Blocks:
-    """What the checks so far block, and the accounts they leave out of tracing in this run."""
+    """What the checks so far block, and the accounts they leave out of tracing in this run, with why
+    (`causes`: each account's reasons, so a wallet left out only until a sync can be told apart, #538)."""
 
     unchecked: list[Blocked]
     left_out: set[int]
+    causes: dict[int, set[str]] = field(default_factory=dict)
 
     def add(self, found: Blocked, account: int) -> None:
         self.unchecked.append(found)
         self.left_out.add(account)
+        self.causes.setdefault(account, set()).add(found.reason)
+
+    def settling(self) -> set[int]:
+        """The wallets left out only by a transaction the next sync can cache, complete or place
+        (`no_transaction`): their arrivals' links are judged all the same, for what already contradicts
+        them (#538)."""
+        # an account left out with no recorded cause (a wallet whose method tracing can't follow, §3)
+        # isn't one
+        return {a for a in self.left_out if self.causes.get(a, {"other"}) <= {"no_transaction"}}
 
 
 @dataclass(frozen=True)
@@ -1503,6 +1527,8 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
     chain: Chain,
     *,
     left_out: set[int],
+    settling: Set[int],
+    shadow: set[int],
     spent_txs: set[str],
     spending: Set[str],
     unchecked: list[Blocked],
@@ -1511,7 +1537,12 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
     """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a
     sync may still settle (`waiting`, with their one cached copy), which the caller judges across events
     (#534), with those of them over an output's value in `over_value` (#539), unless their transaction
-    may be a wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`)."""
+    may be a wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`). An
+    arrival into a wallet left out only until a sync (`settling`) is checked too, and put in `shadow`:
+    its wallet blocks already, so only what contradicts its links is reported (`bad_link`, and, with
+    the other links, `identical_outputs` and an over-fill), never that they wait, and its coins are
+    known only for judging the other links (#538). A wallet left out for any other reason blocks until
+    the user acts, so its arrivals aren't judged."""
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
     waiting: dict[int, tuple[Tx, Sequence[Linked]]] = {}
     for event_id, held in sorted(links.items()):
@@ -1520,8 +1551,10 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
         if wallet is not None and wallet in chain.other_method:  # an untraced method: its arrivals block too
             unchecked.append(Unchecked(event_id, "other_method"))
             continue
-        if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
+        if wallet is None or (wallet in left_out and wallet not in settling):  # it blocks already
             continue
+        if wallet in left_out:
+            shadow.add(event_id)
         tx = _linked(chain, held[0].link.txid) if held else None
         # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
         checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
@@ -1539,7 +1572,7 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
                 # outputs: once placed, those are `bad_link` whatever they are (§2.6)
                 waiting[event_id] = (copies[0], held)
                 over_value.add(event_id)
-            else:
+            elif event_id not in shadow or reason in {"bad_link", "over_value"}:
                 unchecked.append(Unchecked(event_id, "bad_link" if reason == "over_value" else reason))
             continue
         arrivals[event_id] = (tx, held, checked)
