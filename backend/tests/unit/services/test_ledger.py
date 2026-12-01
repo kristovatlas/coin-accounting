@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
-from coinacct.services import chain_sync
+from coinacct.services import chain_sync, imports
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
     DEFAULT_CONFIRMATIONS,
@@ -542,8 +542,21 @@ def h(n: int) -> str:
     return f"{n:064x}"
 
 
+def cover(conn: sqlite3.Connection) -> None:
+    """Record every scan subject's coverage through the reference tip, as a finished sync leaves it
+    (#465): without it, a traced wallet's reports block as `scan_incomplete`."""
+    tip = cc.reference_tip(conn)
+    assert tip is not None
+    for scan in imports.subjects(conn):
+        if scan.start_height <= tip.height and cc.coverage(conn, scan.subject) is None:
+            cc.extend_coverage(
+                conn, cc.Coverage(scan.subject, scan.start_height, tip.height, tip.blockhash), tip
+            )
+
+
 class Chain:
-    """A wallet with a tracking start, its script, and a chain cache whose tip is at `TIP_HEIGHT`."""
+    """A wallet with a tracking start, its script, and a chain cache whose tip is at `TIP_HEIGHT`,
+    scanned through it."""
 
     TIP_HEIGHT = 200
 
@@ -556,6 +569,7 @@ class Chain:
             tr.set_tracking_start(conn, account, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
         self.tip = Tip(h(10_000 + self.TIP_HEIGHT), self.TIP_HEIGHT)
         set_tip(conn, self.tip)
+        cover(conn)
         self.placed: dict[int, int] = {}  # each block's last position given
 
     def tx(  # noqa: PLR0913 - a transaction's fields, and its position
@@ -1203,6 +1217,7 @@ def test_a_self_transfer_paying_no_output_of_its_destination_blocks_adr0041(
     conn, ledger = db
     third = ac.add_tax_account(conn, "Third wallet", "self_custody")
     ac.add_addresses(conn, [(THIRD_SCRIPT, None)], entity_id=1, tax_account_id=third, source="manual")
+    cover(conn)
     tr.set_tracking_start(conn, third, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
     chain.bought()
     script = UNRECORDED if case == "unrecorded_destination" else THIRD_SCRIPT
@@ -1300,6 +1315,7 @@ def test_a_burned_output_on_the_users_own_script_is_nobodys_and_blocks_adr0041(
     unclassified output (ADR 0041 §3), rather than counting the burned sats as change."""
     conn, ledger = db
     ac.add_addresses(conn, [(BURN, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     chain.bought()
     _paying(
         chain,
@@ -1327,6 +1343,7 @@ def test_a_link_to_a_burned_output_on_the_users_own_script_is_refused_adr0041(
     (ADR 0041 §3): the link is left out (`bad_link`)."""
     conn, ledger = db
     ac.add_addresses(conn, [(BURN, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     chain.tx(
         h(1),
         100,

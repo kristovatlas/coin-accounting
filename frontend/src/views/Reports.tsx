@@ -206,6 +206,8 @@ function blocking(b: Blocking): string {
           : receivedTx(b.account, b.txid, b.reason, b.other, b.other_txid);
       if ("transaction" in b) return unrecorded(b.transaction, b.reason);
       if ("outpoint" in b) return receivedCoin(b.outpoint, b.reason);
+      if ("account" in b && b.reason === "scan_incomplete")
+        return `Wallet account ${b.account}'s addresses haven't all been scanned up to the latest block the app knows: the first sync, a newly added address, a wider descriptor window or a catch-up is still under way, so a coin it received might be missing. Let the sync finish, or sync again.`;
       if ("account" in b)
         return b.reason === "mempool_unchecked"
           ? `Wallet account ${b.account}'s unconfirmed transactions couldn't all be checked: the app's check of the node's mempool hasn't covered every one of its addresses yet (it runs after start-up, at each new block and every half minute), or an address has more unconfirmed activity than the check's limit, or the node stopped answering. This clears by itself once a check covers every address; a very busy address's clears once its transactions confirm.`

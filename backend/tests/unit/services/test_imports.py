@@ -17,8 +17,9 @@ from coinacct.rpc import RpcCallError
 from coinacct.services import imports
 from coinacct.services.imports import ImportRefused, OfflineError
 from coinacct.storage import accounts as ac
+from coinacct.storage import chain_cache as cc
 from coinacct.storage.accounts import ME
-from coinacct.storage.chain_state import record_chain
+from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db
 
@@ -473,3 +474,146 @@ def test_an_upload_of_exactly_the_line_limit_ending_in_a_newline_passes(conn: sq
     assert preview.repeated == imports.MAX_LINES - 1
     with pytest.raises(ImportRefused, match="more than"):
         imports.preview_addresses(conn, f"{address}\n" * (imports.MAX_LINES + 1))
+
+
+def _cover(conn: sqlite3.Connection, scan: Scan, tip: Tip) -> None:
+    cc.extend_coverage(conn, cc.Coverage(scan.subject, scan.start_height, tip.height, tip.blockhash), tip)
+
+
+def test_the_scripts_scanned_through_the_reference_tip_t210(conn: sqlite3.Connection, wallet: int) -> None:
+    """#465: a subject's scripts count only once its coverage stops at the reference tip, by height and
+    hash; none before any tip; a subject whose history starts above the tip has nothing to scan yet; a
+    wider descriptor window is a new subject, unscanned until it is scanned."""
+    preview = imports.preview_descriptor(Node(), conn, TPUB_DESC, gap_limit=3)
+    d = imports.import_descriptor(conn, preview, entity_id=ME, tax_account_id=wallet, start_height=7)
+    lone_address, lone_script = p2wpkh(5)
+    imports.import_addresses(
+        conn,
+        imports.preview_addresses(conn, lone_address),
+        entity_id=ME,
+        tax_account_id=wallet,
+        start_height=9,
+    )
+    derived = frozenset(script for _, script in ac.descriptor_scripts(conn, d))
+    assert imports.scanned_scripts(conn) == frozenset()  # no tip yet
+    tip = Tip(f"{50:064x}", 50)
+    set_tip(conn, tip)
+    assert imports.scanned_scripts(conn) == frozenset()
+    [desc, lone] = imports.subjects(conn)
+    cc.extend_coverage(conn, cc.Coverage(desc.subject, 7, 40, f"{40:064x}"), tip)  # below the tip
+    assert imports.scanned_scripts(conn) == frozenset()
+    _cover(conn, lone, tip)
+    assert imports.scanned_scripts(conn) == frozenset({lone_script})
+    cc.extend_coverage(conn, cc.Coverage(desc.subject, 41, 50, tip.blockhash), tip)
+    assert imports.scanned_scripts(conn) == derived | {lone_script}
+    ac.extend_descriptor(conn, d, [(3, p2wpkh(1003)[1], p2wpkh(1003)[0])])  # a wider window
+    assert imports.scanned_scripts(conn) == frozenset({lone_script})
+    late_address, late_script = p2wpkh(6)
+    imports.import_addresses(
+        conn,
+        imports.preview_addresses(conn, late_address),
+        entity_id=ME,
+        tax_account_id=wallet,
+        start_height=60,
+    )
+    assert late_script in imports.scanned_scripts(conn)  # it starts above the tip
+
+
+def test_coverage_at_the_tips_height_in_another_block_isnt_scanned_t210(
+    conn: sqlite3.Connection, wallet: int
+) -> None:
+    lone_address, _ = p2wpkh(5)
+    imports.import_addresses(
+        conn, imports.preview_addresses(conn, lone_address), entity_id=ME, tax_account_id=wallet
+    )
+    [lone] = imports.subjects(conn)
+    set_tip(conn, Tip(f"{50:064x}", 50))
+    conn.execute(
+        "INSERT INTO coverage (subject, start_height, stop_height, stop_hash) VALUES (?, 0, 50, ?)",
+        (lone.subject, f"{51:064x}"),
+    )
+    assert imports.scanned_scripts(conn) == frozenset()
+
+
+def test_a_script_in_two_subjects_is_scanned_only_once_both_are_t210(
+    conn: sqlite3.Connection, wallet: int
+) -> None:
+    """#487 round 1: an address imported with an earlier start than the descriptor deriving it keeps
+    its own subject for its earlier history, so covering the descriptor's alone doesn't scan it."""
+    preview = imports.preview_descriptor(Node(), conn, TPUB_DESC, gap_limit=3)
+    d = imports.import_descriptor(conn, preview, entity_id=ME, tax_account_id=wallet, start_height=30)
+    address, shared = p2wpkh(1000)  # the descriptor's first derived address
+    assert (0, shared) in ac.descriptor_scripts(conn, d)
+    imports.import_addresses(
+        conn, imports.preview_addresses(conn, address), entity_id=ME, tax_account_id=wallet, start_height=7
+    )
+    tip = Tip(f"{50:064x}", 50)
+    set_tip(conn, tip)
+    scans = {s.start_height: s for s in imports.subjects(conn)}
+    assert set(scans) == {30, 7}
+    _cover(conn, scans[30], tip)
+    assert shared not in imports.scanned_scripts(conn)
+    _cover(conn, scans[7], tip)
+    assert shared in imports.scanned_scripts(conn)
+
+
+def test_coverage_starting_after_the_subjects_history_isnt_scanned_t210(
+    conn: sqlite3.Connection, wallet: int
+) -> None:
+    lone_address, _ = p2wpkh(5)
+    imports.import_addresses(
+        conn,
+        imports.preview_addresses(conn, lone_address),
+        entity_id=ME,
+        tax_account_id=wallet,
+        start_height=9,
+    )
+    [lone] = imports.subjects(conn)
+    tip = Tip(f"{50:064x}", 50)
+    set_tip(conn, tip)
+    cc.extend_coverage(conn, cc.Coverage(lone.subject, 10, 50, tip.blockhash), tip)
+    assert imports.scanned_scripts(conn) == frozenset()
+
+
+def test_a_bucket_holding_anything_but_raw_scripts_counts_nothing_scanned_t210(
+    conn: sqlite3.Connection, wallet: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lone_address, _ = p2wpkh(5)
+    imports.import_addresses(
+        conn,
+        imports.preview_addresses(conn, lone_address),
+        entity_id=ME,
+        tax_account_id=wallet,
+        start_height=60,
+    )
+    set_tip(conn, Tip(f"{50:064x}", 50))
+    [lone] = imports.subjects(conn)
+    assert imports.scanned_scripts(conn) != frozenset()  # it starts above the tip
+    odd = Scan(lone.subject, (*lone.scanobjects, f"addr({lone_address})"), start_height=60)
+    monkeypatch.setattr(imports, "subjects", lambda _conn: [odd])
+    assert imports.scanned_scripts(conn) == frozenset()
+
+
+def test_during_a_catch_up_coverage_must_reach_the_scan_target_t210(
+    conn: sqlite3.Connection, wallet: int
+) -> None:
+    """The reference tip is the scan target while a catch-up runs, so coverage at the last-seen tip
+    no longer counts until the catch-up extends it (ADR 0048, Bad)."""
+    lone_address, lone_script = p2wpkh(5)
+    imports.import_addresses(
+        conn,
+        imports.preview_addresses(conn, lone_address),
+        entity_id=ME,
+        tax_account_id=wallet,
+        start_height=9,
+    )
+    [lone] = imports.subjects(conn)
+    old = Tip(f"{50:064x}", 50)
+    set_tip(conn, old)
+    _cover(conn, lone, old)
+    assert imports.scanned_scripts(conn) == frozenset({lone_script})
+    target = Tip(f"{51:064x}", 51)
+    cc.set_scan_target(conn, target)
+    assert imports.scanned_scripts(conn) == frozenset()
+    cc.extend_coverage(conn, cc.Coverage(lone.subject, 51, 51, target.blockhash), target)
+    assert imports.scanned_scripts(conn) == frozenset({lone_script})
