@@ -1,7 +1,7 @@
 // The user's events (PLAN §2, §7, M6): every buy, sale, gift and movement, entered by hand, with its
 // choice of lots, and each account's 2025 opening allocation (ADR 0008 §6) with its lots. Amounts are typed as BTC and USD text and never pass through floats; moments are
 // entered in UTC. React renders every value as text (T-104); refusals show the app's fixed messages.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 
 import {
   type Accounts,
@@ -367,6 +367,12 @@ export function Events({ session }: { session: string }) {
               blocks the reports; less leaves the rest with an unknown basis, which blocks them too. You don't need
               this if you already tracked your coins per wallet.
             </p>
+            {account !== "" && !custodial(Number(account)) && (
+              <p id="opening-traced" className="report-warning">
+                This is a coin-traced wallet: its coins already carry their own basis, and an opening allocation for it
+                isn&apos;t supported yet (ADR 0041 §5). It would block the reports.
+              </p>
+            )}
             <input
               autoComplete="off"
               id="opening-method"
@@ -511,52 +517,54 @@ export function Events({ session }: { session: string }) {
           </tr>
         </thead>
         <tbody>
-          {events.map((e) => [
-            <tr key={e.id}>
-              <td className="id">{e.id}</td>
-              <td>{e.at}</td>
-              <td className="kind">{label(e.kind)}</td>
-              <td>
-                {name(e.account)}
-                {e.to !== null ? ` → ${name(e.to)}` : ""}
-              </td>
-              <td className="btc">{btc(e.sats)}</td>
-              <td className="usd">{e.usd ?? ""}</td>
-              <td className="choices">
-                {e.choices.map((c) => `${c.lot} ${btc(c.sats)}`).join(", ")}
-                {e.identified_at !== null ? ` (chosen ${e.identified_at})` : ""}
-              </td>
-              <td className="txid">{e.txid ?? ""}</td>
-              <td>
-                {CHOOSES.includes(e.kind) && !selectsItself(e.account) && e.missing_basis === null && (
-                  <button type="button" className="choose" disabled={busy} onClick={() => openChoice(e)}>
-                    Choose lots
+          {events.map((e) => (
+            <Fragment key={e.id}>
+              <tr>
+                <td className="id">{e.id}</td>
+                <td>{e.at}</td>
+                <td className="kind">{label(e.kind)}</td>
+                <td>
+                  {name(e.account)}
+                  {e.to !== null ? ` → ${name(e.to)}` : ""}
+                </td>
+                <td className="btc">{btc(e.sats)}</td>
+                <td className="usd">{e.usd ?? ""}</td>
+                <td className="choices">
+                  {e.choices.map((c) => `${c.lot} ${btc(c.sats)}`).join(", ")}
+                  {e.identified_at !== null ? ` (chosen ${e.identified_at})` : ""}
+                </td>
+                <td className="txid">{e.txid ?? ""}</td>
+                <td>
+                  {CHOOSES.includes(e.kind) && !selectsItself(e.account) && e.missing_basis === null && (
+                    <button type="button" className="choose" disabled={busy} onClick={() => openChoice(e)}>
+                      Choose lots
+                    </button>
+                  )}
+                  <button type="button" className="remove" disabled={busy} onClick={() => void run(() => removeEvent(session, e.id))}>
+                    Remove
                   </button>
-                )}
-                <button type="button" className="remove" disabled={busy} onClick={() => void run(() => removeEvent(session, e.id))}>
-                  Remove
-                </button>
-              </td>
-            </tr>,
-            e.kind === OPENING && (
-              <tr key={`${e.id}-lots`} className="opening-row">
-                <td />
-                <td colSpan={8}>
-                  <p className="opening-method">Method stated: {e.method ?? ""}</p>
-                  <ul className="opening-listed">
-                    {e.lots.map((l) => (
-                      <li key={l.lot}>
-                        <code>{l.lot}</code>: {btc(l.sats)} BTC, basis {l.basis}, acquired {l.acquired}
-                        {l.always_long ? ", inherited (always long-term)" : ""}
-                        {l.received !== null ? `, a gift received ${l.received}` : ""}
-                        {l.loss_basis !== null ? `, loss basis ${l.loss_basis}` : ""}
-                      </li>
-                    ))}
-                  </ul>
                 </td>
               </tr>
-            ),
-          ])}
+              {e.kind === OPENING && (
+                <tr className="opening-row">
+                  <td />
+                  <td colSpan={8}>
+                    <p className="opening-method">Method stated: {e.method ?? ""}</p>
+                    <ul className="opening-listed">
+                      {e.lots.map((l) => (
+                        <li key={l.lot}>
+                          <code>{l.lot}</code>: {btc(l.sats)} BTC, basis {l.basis}, acquired {l.acquired}
+                          {l.always_long ? ", inherited (always long-term)" : ""}
+                          {l.received !== null ? `, a gift received ${l.received}` : ""}
+                          {l.loss_basis !== null ? `, loss basis ${l.loss_basis}` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </td>
+                </tr>
+              )}
+            </Fragment>
+          ))}
         </tbody>
       </table>
 

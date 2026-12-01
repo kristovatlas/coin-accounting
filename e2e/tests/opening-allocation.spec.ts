@@ -65,6 +65,7 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await expect(page.locator("#event-btc")).toHaveCount(0);
     await expect(page.locator("#event-usd")).toHaveCount(0);
     await expect(page.locator("#opening-about")).toContainText("Rev. Proc. 2024-28");
+    await expect(page.locator("#opening-traced")).toHaveCount(0); // a custodial account, not a coin-traced wallet
     await page.locator("#event-at").fill("2025-01-03T10:00");
     await page.locator("#event-add").click();
     await expect(page.locator("#events-error")).toHaveText("Say how you allocated the basis: the method you used.");
