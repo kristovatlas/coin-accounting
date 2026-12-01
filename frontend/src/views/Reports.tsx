@@ -209,7 +209,7 @@ function placeholder(lot: string): string | null {
   // a 2025 opening allocation of fewer sats than its account held: the rest is left with no basis (ADR 0008 §6)
   const o = /^(\d+)@@placeholder(@.*)?$/.exec(lot); // also once moved to another account
   return o
-    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. Correct the account's events before 2025 (a missing or duplicated one), or the allocation. ${REDO(o[1])}`
+    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. Correct the account's events before 2025 (one missing, duplicated, or with the wrong amount or date), or the allocation. ${REDO(o[1])}`
     : null;
 }
 
@@ -238,7 +238,7 @@ function blocking(b: Blocking): string {
         ? `Transaction ${b.txid}, which paid or spent coins of your wallets or is linked to a purchase or transfer, was reorganized out of the chain. A review of what was built on it isn't available yet (issue #359).`
         : `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
     case "opening_mismatch":
-      return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's events before 2025 (a missing or duplicated one), or the allocation. ${REDO(String(b.event))}`;
+      return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's events before 2025 (one missing, duplicated, or with the wrong amount or date), or the allocation. ${REDO(String(b.event))}`;
     case "opening_basis_added":
       return `The 2025 opening allocations add basis: leaving out every group of lots (those of one acquisition date, inheritance, gift and received date) in which a lot replaced has an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations. ${REDO(null)}`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)

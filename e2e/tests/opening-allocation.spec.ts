@@ -214,9 +214,11 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     expect(shortStatus).toBe(201);
     const shortId = (short as { id: number }).id;
     await page.locator("#reports-refresh").click();
+    const CORRECT =
+      "Correct the account's events before 2025 (one missing, duplicated, or with the wrong amount or date), or the allocation.";
     const shortfall =
       `Event ${shortId}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, ` +
-      "so the rest has no basis. Correct the account's events before 2025 (a missing or duplicated one), or the allocation. " +
+      `so the rest has no basis. ${CORRECT} ` +
       `Allocations can't be edited yet: clear any choice of lots naming event ${shortId}'s lots (such as ${shortId}@1), ` +
       "remove it under Events, enter it again, dated when you made the allocation it records, then choose its lots again by the new id.";
     for (const report of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"]) {
@@ -230,6 +232,44 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
       const [, report] = await api(page, "GET", `/api/reports/${route}`);
       expect((report as { blocked?: unknown }).blocked).toBeDefined();
       expect(JSON.stringify(report)).not.toContain("half of it"); // nor a blocked report's JSON (T-702)
+    }
+
+    // One of more sats than its account held blocks every report too, with the same choice of remedies.
+    const [, fourth] = await api(page, "POST", "/api/tax-accounts", {
+      name: "Fourth broker",
+      kind: "custodial",
+      entity_id: (exchange as { id: number }).id,
+    });
+    const fourthBroker = (fourth as { id: number }).id;
+    const [heldStatus] = await api(page, "POST", "/api/events", {
+      account: fourthBroker,
+      kind: "buy",
+      at: "2024-04-01T10:00:00Z",
+      sats: 1_000,
+      usd: "1.00",
+    });
+    expect(heldStatus).toBe(201);
+    const [overStatus, over] = await api(page, "POST", "/api/events", {
+      account: fourthBroker,
+      kind: "opening_allocation_2025",
+      at: "2025-01-03T10:00:00Z",
+      sats: 2_000,
+      usd: "2.00",
+      method: "twice what it held",
+      lots: [{ sats: 2_000, basis: "2.00", acquired: "2024-04-01" }],
+    });
+    expect(overStatus).toBe(201);
+    const overId = (over as { id: number }).id;
+    await page.locator("#reports-refresh").click();
+    const mismatch =
+      `Event ${overId}, the 2025 opening allocation, allocates 0.00002000 BTC, but its account held 0.00001000 BTC at the start of 2025. ` +
+      `${CORRECT} ` +
+      `Allocations can't be edited yet: clear any choice of lots naming event ${overId}'s lots (such as ${overId}@1), ` +
+      "remove it under Events, enter it again, dated when you made the allocation it records, then choose its lots again by the new id.";
+    for (const report of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"]) {
+      const named = page.locator(`${report} .report-blocked li`).filter({ hasText: `Event ${overId},` });
+      await expect(named).toHaveCount(1);
+      await expect(named).toHaveText(mismatch);
     }
 
     // Last, as a wallet with no tracking start blocks the reports: the form warns of a coin-traced wallet's allocation.
