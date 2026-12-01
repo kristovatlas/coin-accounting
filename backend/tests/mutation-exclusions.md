@@ -2,12 +2,13 @@
 
 Equivalent mutants from `make mutation` (mutmut 3.7.0 on `coinacct/tax/` and `coinacct/doxx/`; ENGINEERING §3.4): changes no input the code accepts can tell apart from the original, with the reason for each. Every other mutant is killed by a test.
 
-- **Runs:** two full runs on 2026-12-01 (#499).
+- **Runs:** three full runs on 2026-12-01 (#499).
   - **The first:** 5,490 mutants: 5,128 killed, 9 timed out, 353 survived. 262 of the survivors are now killed by new tests (`tests/unit/tax/test_engine_kills_*.py`, `test_tax_kills_*.py`, `tests/unit/doxx/test_doxx_kills_*.py`), and 91 are listed below as equivalent.
-  - **The second,** with those tests: 5,372 killed, 9 timed out, 109 survived. 86 of the survivors are the equivalents below; 23 the first run had counted killed. 15 of those are now killed by new tests, and 8 are equivalent (the last section).
-- **Spurious kills, and their fix:** each run counted some mutants killed that no test catches when its tests are run on their own: 23 in the first run, and 5 of the equivalents below in the second. mutmut counts any failing test run as a kill, so a test that fails intermittently during the run hides a survivor. **The cause:** mutmut's children ran pytest at once in the user's shared numbered temp root, where each run deletes the oldest directories, so one run could delete another's mid-test (reproduced with ten parallel runs: `FileNotFoundError`s and a failing test). `tests/mutation_basetemp.py`, which `mutation-pytest.ini` loads, now gives each run a directory of its own.
+  - **The second,** with those tests: 5,372 killed, 9 timed out, 109 survived. 86 of the survivors are the equivalents below; 23 the first run had counted killed. 15 of those are now killed by new tests, and 8 are equivalent ("Found by the second run").
+  - **The third,** with a temporary directory per test run: 5,372 killed, 9 timed out, 109 survived: the 99 equivalents listed by then, and 10 more that both earlier runs had counted killed. 7 are now killed by new tests, and 3 are equivalent ("Found by the third run").
+- **Spurious kills, and their fix:** each run counted some mutants killed that no test catches when its tests are run on their own: 33 in the first run, and 15 in the second (5 of them equivalents listed here). mutmut counts any failing test run as a kill, so a test that fails intermittently during the run hides a survivor. **The cause:** mutmut's children ran pytest at once in the user's shared numbered temp root, where each run deletes the oldest directories, so one run could delete another's mid-test (reproduced with ten parallel runs: `FileNotFoundError`s and a failing test). `tests/mutation_basetemp.py`, which `mutation-pytest.ini` loads, now gives each run a directory of its own.
 - **Names:** mutmut's mutant names (`<function>__mutmut_<n>`). They change when the code changes, so the next run's survivors are compared again by their diffs, not their numbers.
-- **Equivalent under the input contract** (not under every input): `tax/engine.py`'s `_fee_onto_coins__mutmut_10` and `_13`. They change `rsplit(':', 1)` on an outpoint. The engine checks only that an outpoint contains a `:`, so an outpoint like `a:b:1` would tell them apart. The ledger only ever builds `<64-hex txid>:<vout>`, which has one colon.
+- **Equivalent under the input contract** (not under every input): `tax/engine.py`'s `_fee_onto_coins__mutmut_10`, `_11` and `_13`. They change `rsplit(':', 1)` on an outpoint. The engine checks only that an outpoint contains a `:`, so an outpoint like `a:b:1` would tell them apart. The ledger only ever builds `<64-hex txid>:<vout>`, which has one colon.
 
 ## `tax/engine.py`, part 1 (`_acquire` to `_mixed`)
 
@@ -128,3 +129,11 @@ The first run counted these as killed, but the unit tests don't catch them: its 
 - engine.xǁ_Engineǁrun__mutmut_16 (`in_2025 = False` -> `None`): only read for truth (`... and in_2025`) and in `in_2025 = in_2025 or (...)`, where `None or x` is `x` and `False or x` is `x`; it never leaves `run`.
 - engine.xǁ_Engineǁ_traced_transfer__mutmut_18 (`Pick(lot, 0)` -> `Pick(lot, 1)`): like the listed `_15`: `_in_fifo_order` sorts by the lot's place only, and the loop reads only `pick.lot`.
 - tracing.x__unsupported_outputs__mutmut_69 (`_owner_fits(o, tx.leaving, tx.account)` -> `..., None)`): `account` is read only in `leaving.account != account` for a deposit or transfer, and `_check` has already required such a leaving's account to be a non-empty name different from tx.account. So both `!= tx.account` and `!= None` are True.
+
+## Found by the third run (2026-12-01 #3)
+
+The first run with a temporary directory per test run (`tests/mutation_basetemp.py`). 10 survivors weren't listed: both earlier runs had counted them killed, spuriously. 7 are now killed by `tests/unit/tax/test_engine_kills_e_checks.py` and `test_tax_kills_e_refusals.py`, and these 3 are equivalent.
+
+- doxx.engine.xǁ_Stateǁ__init____mutmut_16 (`self.changed = True` -> `False`): the same as the listed `_15` (-> None; both falsy). Every seed or paid_to tag goes through `give`, which sets `changed = True`; `_forward`, `_reuse` and `_cluster` only spread tags already in `state.tags`, so with no tag given the loop has nothing to do and the result (empty tags) is the same.
+- engine.xǁ_Engineǁ_opening_groups__mutmut_10 (`zip(..., strict=True)` -> `zip(...)` without strict): the same as the listed `_7`/`_11`: `_allocated`/`_allocated_places` and `_replaced`/`_replaced_places` are always appended together (engine.py ~959-970), so the lengths are always equal.
+- engine.xǁ_Engineǁ_fee_onto_coins__mutmut_11 (`outpoint.rsplit(':', 1)[1]` -> `outpoint.split(':', 1)[1]`): equivalent under the input contract, exactly like the listed `_10`/`_13`: identical for any outpoint with one colon ("txid:vout"), and the ledger builds only those; a synthetic "a:b:1" would tell them apart (the engine checks only `":" in outpoint`), so the same caveat applies.
