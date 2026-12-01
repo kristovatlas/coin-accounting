@@ -36,7 +36,11 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       await expect(page.locator("#planner-as-of")).toHaveText("As of block 101.", { timeout: 2_000 });
       await expect(page.locator("#planner-incomplete")).toHaveCount(0, { timeout: 2_000 });
       await expect(groups).toHaveCount(1, { timeout: 2_000 });
-      // and the holdings read before and after the plan agree: no scan landed in between (#551)
+      // and the holdings read before and after the plan agree: no scan landed in between (#551); the
+      // bases settle first (the plan shows before its second holdings read answers)
+      await expect(
+        page.locator("#planner-basis-blocked, #planner-basis-changed, #planner-basis-error, #planner-basis-note"),
+      ).toHaveCount(1, { timeout: 2_000 });
       await expect(page.locator("#planner-basis-changed")).toHaveCount(0, { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
 
@@ -152,14 +156,24 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     // shows the blocked notice again.
     // Each request is logged as it starts and once answered: holdings, then the plan, then holdings,
     // each one started only after the one before has answered.
+    // the Undo's own load first settles, so none of its requests reach the routes below
+    await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
+    // The second holdings reply is held until the test has seen the new plan shown with no figures.
     let replies = 0;
     const order: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     await page.route("**/api/reports/holdings**", async (route) => {
       order.push("holdings>");
       const response = await route.fetch();
       const body = (await response.json()) as { input_hash: string };
       replies += 1;
-      if (replies === 2) body.input_hash = "0".repeat(64);
+      if (replies === 2) {
+        body.input_hash = "0".repeat(64);
+        await held;
+      }
       order.push("holdings<"); // logged before the page can have the answer, so before anything it starts
       await route.fulfill({ response, json: body });
     });
@@ -170,6 +184,12 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       await route.fulfill({ response });
     });
     await page.locator("#planner-refresh").click();
+    // while the second read is held: the plan is shown, every basis still loading, none shown
+    await expect.poll(() => order).toEqual(["holdings>", "holdings<", "plan>", "plan<", "holdings>"]);
+    await expect(page.locator("#sell-planner .planner-basis-loading")).toHaveCount(101);
+    await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
+    await expect(page.locator("#planner-basis-blocked, #planner-basis-note, #planner-basis-changed")).toHaveCount(0);
+    release();
     await expect(page.locator("#planner-basis-changed")).toContainText("your data changed while the plan loaded");
     await expect(page.locator("#planner-basis-blocked, #planner-basis-note, #planner-basis-error")).toHaveCount(0);
     // no figure on any row, only the placeholder (the coins are linked by now, so the whole planner)

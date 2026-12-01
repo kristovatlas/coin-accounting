@@ -402,10 +402,10 @@ export function SellPlanner({ session }: { session: string }) {
     setHeld(null);
     // The bases come from the holdings report on the server's today, a run apart from the plan (#551):
     // the holdings are read before and after the plan, and shown only where both carry one input hash,
-    // so nothing the hash covers changed around the plan's snapshot (T-503; it doesn't cover all chain
-    // data, #460). Each request starts once the one before has answered; the plan is shown when it
-    // arrives, its bases once the second read agrees. A refusal or a blocked run shows no figures, and
-    // leaves the plan shown.
+    // so nothing the hash covers differs between the two reads (T-503; it doesn't cover all chain data,
+    // #460, and a change undone in between isn't seen). Each request starts once the one before has
+    // answered. The previous plan stays, without figures, until the new one arrives; its bases follow
+    // once the second read agrees. A refusal or a blocked run shows no figures, and leaves the plan shown.
     const holdings = () =>
       getHoldingsToday(session).then(
         (r) => ({ ok: r }),
@@ -427,19 +427,26 @@ export function SellPlanner({ session }: { session: string }) {
     if (mine !== loads.current) return;
     // shown now, with its bases still loading (held is null): never an older load's figures against it
     setPlan(p);
-    const after = "ok" in before ? await holdings() : before;
+    const after = await holdings(); // always read: a first read's failure may have been passing
     if (mine !== loads.current) return;
     let next: Held;
-    if ("error" in after) next = { error: after.error };
-    else if (!("ok" in before) || before.ok.input_hash !== after.ok.input_hash) next = { changed: true };
-    else if (isBlocked(after.ok)) next = { blocked: true };
-    else {
-      const r = after.ok;
-      const coins = new Map<string, HeldCoin[]>();
-      for (const c of r.coins) coins.set(c.outpoint, [...(coins.get(c.outpoint) ?? []), c]);
-      // what every report warns about before its figures (T-508, ADR 0040): said here too
-      const warned = r.stale.length > 0 || r.automatic.length > 0 || r.late.length > 0 || r.replay_stopped !== null;
-      next = { on: r.as_of, coins, warned };
+    try {
+      if ("error" in after) next = { error: after.error };
+      else if ("error" in before) next = { error: before.error };
+      else if (before.ok.input_hash !== after.ok.input_hash) next = { changed: true };
+      else if (isBlocked(after.ok)) next = { blocked: true };
+      else {
+        const r = after.ok;
+        const coins = new Map<string, HeldCoin[]>();
+        for (const c of r.coins) coins.set(c.outpoint, [...(coins.get(c.outpoint) ?? []), c]);
+        // what every report warns about before its figures (T-508, ADR 0040): said here too
+        const warned =
+          r.stale.length > 0 || r.automatic.length > 0 || r.late.length > 0 || r.replay_stopped !== null;
+        next = { on: r.as_of, coins, warned };
+      }
+    } catch (e) {
+      // a reply not of the expected shape shows no figures, and never leaves the view busy
+      next = { error: message(e) };
     }
     setHeld(next);
     setBusy(false);
@@ -521,7 +528,7 @@ export function SellPlanner({ session }: { session: string }) {
           {held !== null && "changed" in held && (
             <p id="planner-basis-changed" className="planner-notice">
               Basis and holding period aren&apos;t shown: your data changed while the plan loaded (a sync, most
-              likely). Refresh to see them.
+              likely, or the date). Refresh to see them.
             </p>
           )}
           {held !== null && "error" in held && (
