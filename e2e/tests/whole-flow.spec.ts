@@ -8,7 +8,8 @@
 // (ADR 0041). The production build under the real CSP. Synthetic regtest data only: the harness makes
 // the coin and the deposit on a chain with fixed block times (e2e/harness/deposit.py). The network
 // guard's log must show no connection, name lookup or child process off loopback (F1–F3, T-305): the
-// flow needs none.
+// flow needs none. It ends by overriding the deposit's block time, then crossing it with a later
+// purchase, so the reports show a chain-order block naming both events (ADR 0046, #461, #567).
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
@@ -40,7 +41,7 @@ async function post(page: Page, path: string, body: object): Promise<number> {
   );
 }
 
-test("a descriptor is imported, the graph expanded and a deposit address tagged, and a sale of the deposited lot exported on Form 8949, by FIFO in automatic mode", async ({
+test("a descriptor is imported, the graph expanded and a deposit address tagged, and a sale of the deposited lot exported on Form 8949, by FIFO in automatic mode, then every report blocked by a chain-order crossing (#461)", async ({
   page,
 }) => {
   test.setTimeout(240_000); // the two waits below take up to 150 s, on top of start-up and import
@@ -241,6 +242,29 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     const [, recordedAt, runsAt] = /^(\S+) \(it runs at (\S+)\)$/.exec((await recordedText.innerText()).trim()) ?? [];
     expect(new Date(recordedAt).getTime()).toBe(blockTime);
     expect(new Date(runsAt).getTime()).toBe(new Date(`${minute}:00Z`).getTime());
+
+    // 11. A Broker purchase recorded at the override's moment: the deposit, which pays the Broker
+    // account, would now run at or after it, so the ledger can't keep chain order and every report is
+    // blocked, naming both events and the remedy (ADR 0046 §1, #461).
+    const crossing = await post(page, "/api/events", {
+      kind: "buy",
+      account,
+      at: `${minute}:00Z`,
+      sats: 1_000,
+      usd: "0.50",
+    });
+    await page.locator("#reports-refresh").click();
+    const chainOrder =
+      `Event ${deposit} can't run in chain order: its transaction would run after event ${crossing}, which is recorded ` +
+      "at or after its block time (or your override of it), or brings a coin it spends. " +
+      `Correct one of their timestamps, or unlink or correct event ${crossing}.`;
+    // the block is the only item, and the report shows it instead of figures or an export
+    for (const id of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"]) {
+      await expect(page.locator(`${id} .report-blocked li`), id).toHaveText([chainOrder]);
+      await expect(page.locator(`${id} .report-blocked h4`), id).toHaveText("This report is blocked");
+      await expect(page.locator(`${id} .report-export`), id).toHaveCount(0);
+    }
+    await expect(page.locator("#report-8949 .form8949-box")).toHaveCount(0);
 
     expect(await violations()).toEqual([]);
     expect(netFindings(app)).toEqual([]);
