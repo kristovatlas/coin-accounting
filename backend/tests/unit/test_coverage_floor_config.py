@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import tomllib
-from pathlib import Path
 
 from coverage.results import should_fail_under
 
-PYPROJECT = Path(__file__).resolve().parents[3] / "pyproject.toml"
+from tests.paths import repo_root
+
+PYPROJECT = repo_root() / "pyproject.toml"
 
 
 def test_a_total_just_under_a_floor_fails_it() -> None:

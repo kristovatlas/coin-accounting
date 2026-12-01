@@ -93,7 +93,10 @@ class AgentGuardTests(unittest.TestCase):
     def test_allows_repository_make_targets_and_normal_commands(self):
         for cmd in ("make bootstrap", "make propose-js PKG=react@19.0.0 WORKSPACE=frontend DEV=1",
                     "make check BASE=origin/main", "make propose-py PKG='a==1'", "git log --oneline", "make",
-                    "make test", "make lint", "make e2e-tools", "make frontend", "make e2e"):
+                    "make test", "make lint", "make e2e-tools", "make frontend", "make e2e",
+                    "make mutation", "make mutation MUTANTS=coinacct.tax.engine.*",
+                    "make mutation 'MUTANTS=coinacct.doxx.*'",
+                    "make mutation 'MUTANTS=coinacct.tax.engine.* coinacct.doxx.cospend.*'"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.bash(cmd), 0)
 
@@ -102,6 +105,11 @@ class AgentGuardTests(unittest.TestCase):
         for cmd in ("make -f /tmp/x.mk help", "make -C /other/repo help", "make --eval='x:' help",
                     "make propose-py SFW=/usr/bin/env PKG=x==1", "make toolchain TOOLBIN=/tmp",
                     "make -f x help | true", "make install",
+                    # #499: MUTANTS takes mutmut name patterns only, and only MUTANTS does.
+                    "make mutation 'MUTANTS=x;touch /tmp/p'", "make mutation MUTANTS=a/b",
+                    "make mutation MUTANTS=", "make mutation 'MUTANTS=$(shell id)'",
+                    "make mutation PKG=a*", "make mutation 'MUTANTS=a --max-children 4096'",
+                    "make mutation 'MUTANTS=a  b'", "make mutation 'MUTANTS= a'",
                     # Round 2: wrappers, environment prefixes and changing directory first.
                     "env make -f /tmp/x.mk help", "command make -f x help", "(make -f /tmp/x.mk help)",
                     "SYS_PYTHON=true make bootstrap", "MAKEFILES=/tmp/x.mk make help", "PATH=/tmp/evil:$PATH make help",
@@ -184,6 +192,66 @@ class MakefileOverrideTests(unittest.TestCase):
                 results[failing] = subprocess.run(["/bin/bash", "-c", script], cwd=d, capture_output=True).returncode
         self.assertNotEqual(results["chain"], 0)
         self.assertEqual(results["none"], 0)
+
+    def test_make_mutation_refuses_a_mutants_value_the_guard_would_refuse(self):
+        # PR #502 review: the guard sees only the make command line, so an exported MUTANTS
+        # reaches the recipe unchecked; the recipe checks each pattern itself.
+        out = self.dry_run("mutation")
+        lines = out.splitlines()
+        check = next(line for line in lines if line.startswith("set -f; for w in "))
+        codes = {}
+        # Run from the repository root, where `*` and `Makefil[e]` would match files if globbed:
+        # the check must see the raw words, as mutmut does.
+        for value in ("coinacct.tax.engine.*", "coinacct.tax.* coinacct.doxx.cospend.*", "", "*",
+                      "--max-children 4096", "a b/c", "a;id", "a=b", "Makefil[e]"):
+            env = {"PATH": "/usr/bin:/bin", "MUTANTS": value}
+            codes[value] = subprocess.run(["/bin/bash", "-c", check], env=env, cwd=HERE.parent,
+                                          capture_output=True).returncode
+        for good in ("coinacct.tax.engine.*", "coinacct.tax.* coinacct.doxx.cospend.*", "", "*"):
+            with self.subTest(good=good):
+                self.assertEqual(codes[good], 0)  # "": no patterns, the full run
+        for bad in ("--max-children 4096", "a b/c", "a;id", "a=b", "Makefil[e]"):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(codes[bad], 0)
+        # The order: check, clear the old results, then run mutmut with globbing off.
+        run = next(i for i, line in enumerate(lines) if "/.venv/bin/mutmut\" run" in line)
+        clear = next(i for i, line in enumerate(lines) if line.startswith("rm -rf ") and line.endswith("/mutants\""))
+        self.assertLess(lines.index(check), clear)
+        self.assertLess(clear, run)
+        self.assertTrue(lines[run].startswith("set -f; "))
+        self.assertIn("toolchain.py verify bitcoind", out)
+        # From backend/, so mutant names match the tests' imports, and with only e2e/ added to the path.
+        self.assertIn('/backend" && PYTHONPATH="', lines[run])
+        self.assertTrue(lines[clear].endswith('/backend/mutants"'))
+        self.assertNotIn("/backend:", lines[run])
+
+    def test_mutmut_mutates_only_tax_and_doxx_against_the_unit_and_integration_tests(self):
+        # PR #502 review: a lost setting left mutmut guessing what to mutate, with every test green.
+        # mutmut 3.7.0 reads [mutmut] from setup.cfg in the directory it runs in (backend/).
+        import configparser
+        backend = HERE.parent / "backend"
+        cfg = configparser.ConfigParser()
+        cfg.read(backend / "setup.cfg")
+        lines = lambda key: [x for x in cfg.get("mutmut", key).split("\n") if x]  # noqa: E731
+        self.assertEqual(lines("source_paths"), ["coinacct/", "tests/"])
+        self.assertEqual(lines("only_mutate"), ["coinacct/tax/*", "coinacct/tax/rules/*", "coinacct/doxx/*"])
+        self.assertEqual(lines("pytest_add_cli_args_test_selection"), ["tests/unit", "tests/integration"])
+        self.assertEqual(lines("pytest_add_cli_args"), ["-c", "mutation-pytest.ini"])
+        self.assertEqual(lines("also_copy"), ["mutation-pytest.ini"])
+        # The socket guard's conftest is under a source path, so it's copied into mutants/.
+        self.assertTrue((backend / "tests" / "conftest.py").is_file())
+        # pytest reads a setup.cfg only with [tool:pytest], so `make test` isn't affected by it.
+        self.assertFalse(cfg.has_section("tool:pytest"))
+        ini = configparser.ConfigParser()
+        ini.read(backend / "mutation-pytest.ini")
+        addopts = ini.get("pytest", "addopts").split()
+        for opt in ("no:pastebin", "no:cacheprovider", "--strict-markers", "hypothesis.extra.pytestplugin",
+                    "--hypothesis-seed=0"):
+            with self.subTest(opt=opt):
+                self.assertIn(opt, addopts)
+        self.assertFalse(ini.has_option("pytest", "pythonpath"))
+        # The root pyproject.toml no longer configures mutmut, so the two can't disagree.
+        self.assertNotIn("[tool.mutmut]", (HERE.parent / "pyproject.toml").read_text())
 
     def test_install_targets_are_wired_to_the_approval_gate_and_the_verifier(self):
         # Round 5: removing either prerequisite must fail a test (ENGINEERING §3.5).
