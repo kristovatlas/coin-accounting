@@ -1,12 +1,27 @@
-// M6's events (PLAN §2, §7): enter a purchase, a gift and a spend by hand, see refusals before
-// anything is sent, and choose a spend's lots in a custodial account whose lots are chosen by hand
-// (ADR 0021 §1). A self-custody wallet offers no picker: its lots follow the coins it spends (ADR 0041 §2).
+// M6's events (PLAN §2, §7): enter a purchase, a gift and a spend by hand (a spend with its txid and
+// valuation source, #319), see refusals before anything is sent, and choose a spend's lots in a custodial
+// account whose lots are chosen by hand (ADR 0021 §1). A self-custody wallet offers no picker: its lots
+// follow the coins it spends (ADR 0041 §2).
 // The production build under the real CSP. Synthetic data only.
 import { pathToFileURL } from "node:url";
 
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 
 import { startApp, stop, watchCsp } from "./app";
+
+/** Each stored event's kind, txid and valuation source, in id order, read through the API. */
+async function storedFields(page: Page): Promise<[string, string | null, string | null][]> {
+  return page.evaluate(async () => {
+    const response = await fetch("/api/events", {
+      headers: { Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}` },
+    });
+    type Stored = { id: number; kind: string; txid: string | null; valuation_source: string | null };
+    const { events } = (await response.json()) as { events: Stored[] };
+    return events
+      .sort((a, b) => a.id - b.id)
+      .map((e) => [e.kind, e.txid, e.valuation_source] as [string, string | null, string | null]);
+  });
+}
 
 test("events are entered, refused when malformed, a lot is chosen, and a chosen lot's purchase is kept", async ({
   page,
@@ -63,10 +78,43 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await page.locator("#event-at").fill("2025-03-01T09:00");
     await page.locator("#event-btc").fill("0.0004");
     await page.locator("#event-usd").fill("30.00");
+    // the on-chain transaction it was (#319): refused unless it is a txid, stored in lower case
+    await page.locator("#event-txid").fill("abc");
+    await page.locator("#event-add").click();
+    await expect(page.locator("#events-error")).toHaveText("A transaction id is 64 hex characters.");
+    await expect(rows).toHaveCount(1);
+    const spendTxid = "ab".repeat(32); // synthetic
+    await page.locator("#event-txid").fill(`  ${spendTxid.toUpperCase()} `); // trimmed, too
+    // the API's limit is 200 characters: 201 is refused before anything is sent
+    await page.locator("#event-valuation-source").fill("x".repeat(201));
+    await page.locator("#event-add").click();
+    await expect(page.locator("#events-error")).toHaveText("Keep the valuation source to 200 characters or fewer.");
+    await expect(rows).toHaveCount(1);
+    // counted in characters, as the API counts them: 200 outside the BMP (400 UTF-16 units) are taken
+    const astral = "\u{1D7D9}".repeat(200);
+    await page.locator("#event-valuation-source").fill(astral);
     await page.locator("#event-add").click();
     await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ hasText: "Spend" }).locator(".txid")).toHaveText(spendTxid);
+    // both are cleared for the next event
+    await expect(page.locator("#event-txid")).toHaveValue("");
+    await expect(page.locator("#event-valuation-source")).toHaveValue("");
+    // a source typed for a kind with a USD amount isn't sent, or checked, with one that has none (a gift
+    // given): even one over the limit
+    await page.locator("#event-valuation-source").fill("y".repeat(201));
+    await page.locator("#event-kind").selectOption("gift_out");
+    await expect(page.locator("#event-valuation-source")).toHaveCount(0);
+    await page.locator("#event-at").fill("2025-03-02T09:00");
+    await page.locator("#event-btc").fill("0.0001");
+    await page.locator("#event-add").click();
+    await expect(rows).toHaveCount(3);
+    expect(await storedFields(page)).toEqual([
+      ["buy", null, null],
+      ["spend", spendTxid, astral],
+      ["gift_out", null, null],
+    ]);
     await expect(rows.filter({ hasText: "Spend" }).locator(".choose")).toHaveCount(0);
-    for (const kind of ["Spend", "Buy (exchange)"]) {
+    for (const kind of ["Gift given", "Spend", "Buy (exchange)"]) {
       await rows.filter({ hasText: kind }).locator(".remove").click();
     }
     await expect(rows).toHaveCount(0);
@@ -140,6 +188,8 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await expect(rows).toHaveCount(3);
     await spend.locator(".remove").click();
     await expect(rows).toHaveCount(2);
+    // no later event inherited a txid or a source
+    expect((await storedFields(page)).filter(([, txid, source]) => txid !== null || source !== null)).toEqual([]);
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);
