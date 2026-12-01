@@ -90,7 +90,7 @@ def test_an_opening_allocation_is_entered_and_listed_with_its_lots(world: World)
         },  # each from before 2025
         {"lots": [{**LOTS[0], "acquired": 20200601}], "sats": 600, "usd": "4.00"},  # a date as ISO text only
         {"lots": [{**LOTS[0], "basis": "4.001"}], "sats": 600, "usd": "4.00"},  # in exact cents
-        {"lots": [{**LOTS[0], "colour": "red"}]},  # nothing else
+        {"lots": [{**LOTS[0], "colour": "red"}], "sats": 600, "usd": "4.00"},  # nothing else
     ],
 )
 def test_a_malformed_opening_allocation_is_refused(world: World, change: dict[str, Any]) -> None:
@@ -173,6 +173,64 @@ def test_an_allocation_made_after_the_first_2025_sale_is_late_t508(world: World)
     (late,) = world.get("/api/reports/audit-trail?year=2025").json()["opening_late"]
     assert (late["event"], late["recorded_at"], late["first"]) == (event, "2025-03-02T12:00:00+00:00", sale)
     assert late["deadline"].startswith("2025-03-01")
+    # every report carries it, as a stale choice's warning (T-508, #556); holdings before the sale too, as
+    # whether the allocation was late depends on the sale
+    for route in (*ROUTES, "/api/reports/holdings?as_of=2025-02-01"):
+        assert world.get(route).json()["opening_late"] == [late], route
+
+
+def test_a_timely_allocation_warns_on_no_report_t508(world: World) -> None:
+    world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    opening(world, "2025-01-03T12:00:00Z")
+    world.add("sell", world.exchange, "2025-03-01T12:00:00Z", 400, usd="30.00")
+    for route in ROUTES:
+        assert world.get(route).json()["opening_late"] == [], route
+
+
+def test_allocating_fewer_sats_than_the_account_held_blocks_every_report_on_its_placeholder_t509(
+    world: World,
+) -> None:
+    world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    event = opening(world, "2025-01-03T12:00:00Z", [{**LOTS[0], "basis": "10.00"}])  # 600 of the 1,000 sats
+    for route in ROUTES:
+        reply = world.get(route).json()
+        assert {"kind": "unknown_basis", "lot": f"{event}@@placeholder"} in reply["blocked"], route
+
+
+def test_an_allocation_is_corrected_and_removed_through_the_api(world: World) -> None:
+    world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    event = opening(world, "2025-01-03T12:00:00Z")
+    lots = [{**LOTS[0], "sats": 1_000, "basis": "10.00"}]
+    body = {
+        "kind": "opening_allocation_2025",
+        "account": world.exchange,
+        "at": "2025-01-04T12:00:00Z",
+        "sats": 1_000,
+        "usd": "10.00",
+        "method": "one lot",
+        "lots": lots,
+    }
+    reply = call(
+        world.app, "POST", "/api/events/update", headers=world.auth, json_body={"id": event, "event": body}
+    )
+    assert reply.status == 200, reply.body
+    (listed,) = [e for e in world.get("/api/events").json()["events"] if e["id"] == event]
+    assert (listed["method"], [p["lot"] for p in listed["lots"]]) == ("one lot", [f"{event}@1"])
+    trail = world.get("/api/reports/audit-trail?year=2025").json()
+    assert trail["opening_differs"][0]["allocated_sats"] == 1_000
+    reply = call(world.app, "POST", "/api/events/remove", headers=world.auth, json_body={"id": event})
+    assert reply.status == 200, reply.body
+    trail = world.get("/api/reports/audit-trail?year=2025").json()
+    assert [m["kind"] for m in trail["movements"]] == [] and trail["opening_differs"] == []
+
+
+def test_holdings_before_2025_leave_out_an_allocation_attested_in_2024(world: World) -> None:
+    world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    opening(world, "2024-12-30T12:00:00Z")  # attested before 2025, it applies on 2025-01-01
+    rows = world.get("/api/reports/holdings?as_of=2024-12-31").json()["rows"]
+    assert [(r["sats"], r["basis"], r["acquired"]) for r in rows] == [(1_000, "10.00", "2024-01-02")]
+    rows = world.get("/api/reports/holdings?as_of=2025-01-01").json()["rows"]
+    assert sorted(r["acquired"] for r in rows) == ["2020-06-01", "2022-06-01"]
 
 
 def test_allocating_more_sats_than_the_account_held_blocks_every_report_t509(world: World) -> None:

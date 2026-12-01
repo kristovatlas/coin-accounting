@@ -546,6 +546,7 @@ export type Late = { event: number; identified_at: string; replayed: boolean; st
 // the replay stopped at a stored event, or at a coin received from outside (ADR 0041 §4)
 export type Built = {
   late: Late[];
+  opening_late: LateOpening[]; // a 2025 opening allocation made after its deadline (T-508), on every report
   replay_stopped: number | { outpoint: string } | { transaction: string } | null;
 };
 export type Blocked = { blocked: Blocking[] };
@@ -668,7 +669,6 @@ export type AuditTrail = {
   movements: Movement[];
   pool: PoolLot[];
   not_recorded: string[];
-  opening_late: LateOpening[];
   opening_differs: OpeningDiffers[];
 };
 /** A report as a route returns it: the envelope, and either its figures or what blocks it. */

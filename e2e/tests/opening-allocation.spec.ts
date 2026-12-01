@@ -128,6 +128,7 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     const out = trail as { blocked?: unknown; movements: Move[]; opening_late: unknown[] };
     expect(out.blocked).toBeUndefined();
     expect(out.opening_late).toEqual([]); // made before the first 2025 spend
+    expect(JSON.stringify(trail)).not.toContain("by account"); // the stated method stays out of the trail (T-702)
     const [first, second] = out.movements;
     expect([first.kind, String(first.event), first.on]).toEqual(["opening_allocation", opening, "2025-01-01"]);
     expect(first.replaced.map((p) => [p.lot, p.basis])).toEqual([[buy, "10.00"]]);
@@ -148,7 +149,36 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     // a gift's loss basis is shown on both sides
     await expect(differs.filter({ hasText: "Acquired 2022-06-01" })).toContainText("basis 6.00, loss basis 5.00; replaced");
     await expect(page.locator("#report-audit-trail")).not.toContainText(method); // the method stays out of the trail
-    await expect(page.locator("#report-audit-trail .audit-opening-late")).toHaveCount(0);
+    await expect(page.locator(".report-opening-late")).toHaveCount(0); // on no report: made in time
+
+    // An allocation made after its account's first 2025 sale is late: every report warns of it (T-508).
+    const [, other] = await api(page, "POST", "/api/tax-accounts", {
+      name: "Second broker",
+      kind: "custodial",
+      entity_id: (exchange as { id: number }).id,
+    });
+    const second = (other as { id: number }).id;
+    const event = (body: object) => api(page, "POST", "/api/events", { account: second, ...body });
+    expect((await event({ kind: "buy", at: "2024-02-01T10:00:00Z", sats: 1_000, usd: "1.00" }))[0]).toBe(201);
+    const [, sold] = await event({ kind: "sell", at: "2025-02-01T10:00:00Z", sats: 100, usd: "1.00" });
+    const lateLots = [{ sats: 1_000, basis: "1.00", acquired: "2024-02-01" }];
+    const [lateStatus, late] = await event({
+      kind: "opening_allocation_2025",
+      at: "2025-03-01T10:00:00Z",
+      sats: 1_000,
+      usd: "1.00",
+      method: "one lot",
+      lots: lateLots,
+    });
+    expect(lateStatus).toBe(201);
+    await page.locator("#reports-refresh").click();
+    const warned = page.locator(".report-opening-late");
+    await expect(warned).toHaveCount(5); // Form 8949, income, the summary, holdings and the audit trail
+    await expect(warned.first()).toHaveText(
+      `Event ${(late as { id: number }).id}, the 2025 opening allocation, was made 2025-03-01T10:00:00+00:00, not before ` +
+        `your first 2025 sale, disposition or transfer (event ${(sold as { id: number }).id}, 2025-02-01T10:00:00+00:00). ` +
+        "It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).",
+    );
 
     // Last, as a wallet with no tracking start blocks the reports: the form warns of a coin-traced wallet's allocation.
     const [walletStatus] = await api(page, "POST", "/api/tax-accounts", { name: "Wallet", kind: "self_custody" });

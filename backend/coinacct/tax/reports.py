@@ -260,6 +260,9 @@ class Form8949:
     totals: tuple[Total, ...]
     replay_stopped: str | None  # the event the late-choice replay stopped at (ADR 0040), or None
     late: tuple[LateIdentification, ...] = ()  # every late warning of the run, any year's, a transfer's too
+    opening_late: tuple[
+        LateOpening, ...
+    ] = ()  # opening allocations recorded late, as on every report (T-508)
     broker_fees: tuple[BrokerFee, ...] = ()  # the year's fees the broker lists as sales: for review
     ruleset: str = RULESET
     positions: tuple[str, ...] = POSITIONS
@@ -307,7 +310,15 @@ def form_8949(
     if not isinstance(broker_fees, tuple | list) or not all(isinstance(f, BrokerFee) for f in broker_fees):
         raise EngineError("a broker's fee rows are a list or tuple of BrokerFees")
     fees = tuple(f for f in broker_fees if f.sold.year == tax_year)
-    return Form8949(tax_year, tuple(rows), _totals(rows), result.replay_stopped, tuple(result.late), fees)
+    return Form8949(
+        tax_year,
+        tuple(rows),
+        _totals(rows),
+        result.replay_stopped,
+        tuple(result.late),
+        result.opening_late,
+        fees,
+    )
 
 
 def describe(sats: int) -> str:
@@ -423,6 +434,9 @@ class IncomeSummary:
     total: Decimal
     replay_stopped: str | None = None
     late: tuple[LateIdentification, ...] = ()  # every late warning: the report shows them all
+    opening_late: tuple[
+        LateOpening, ...
+    ] = ()  # opening allocations recorded late, as on every report (T-508)
     ruleset: str = RULESET
     positions: tuple[str, ...] = POSITIONS
 
@@ -461,7 +475,12 @@ def income_summary(
     ]
     rows.sort(key=lambda r: (r.received, r.event))
     return IncomeSummary(
-        tax_year, tuple(rows), _sum(r.fmv for r in rows), result.replay_stopped, tuple(result.late)
+        tax_year,
+        tuple(rows),
+        _sum(r.fmv for r in rows),
+        result.replay_stopped,
+        tuple(result.late),
+        result.opening_late,
     )
 
 
@@ -480,6 +499,9 @@ class YearSummary:
     long: Term
     replay_stopped: str | None = None
     late: tuple[LateIdentification, ...] = ()  # every late warning, as on Form 8949
+    opening_late: tuple[
+        LateOpening, ...
+    ] = ()  # opening allocations recorded late, as on every report (T-508)
     ruleset: str = RULESET
     positions: tuple[str, ...] = POSITIONS
 
@@ -504,7 +526,9 @@ def year_summary(
             terms[a.long_term] = Term(
                 t.rows + 1, add(t.proceeds, a.proceeds), add(t.basis, a.basis), add(t.gain, gain)
             )
-    return YearSummary(tax_year, terms[False], terms[True], result.replay_stopped, tuple(result.late))
+    return YearSummary(
+        tax_year, terms[False], terms[True], result.replay_stopped, tuple(result.late), result.opening_late
+    )
 
 
 @dataclass(frozen=True)
@@ -528,6 +552,9 @@ class Holdings:
     rows: tuple[Holding, ...]
     replay_stopped: str | None = None
     late: tuple[LateIdentification, ...] = ()
+    # from the run of every event: whether an allocation was late depends on the first 2025 disposal,
+    # which may come after the holdings' date
+    opening_late: tuple[LateOpening, ...] = ()
     ruleset: str = RULESET
     positions: tuple[str, ...] = POSITIONS
 
@@ -579,7 +606,7 @@ def holdings(  # noqa: PLR0913 - the events, both runs, the date, the price and 
             )
         )
     rows.sort(key=lambda h: h.account)  # stable: each account's lots stay in the engine's order
-    return Holdings(as_of, tuple(rows), upto.replay_stopped, tuple(upto.late))
+    return Holdings(as_of, tuple(rows), upto.replay_stopped, tuple(upto.late), result.opening_late)
 
 
 def _unrealized(value: Decimal, basis: Decimal, loss_basis: Decimal | None) -> Decimal:
