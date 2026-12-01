@@ -5,14 +5,16 @@
 // show the earlier lot's basis and date, and no late choice. Each wallet gets its tracking start in the
 // Coin tracing view first, so coin tracing doesn't block the reports (ADR 0041). The production build under
 // the real CSP. Synthetic regtest data only: the harness mines to a public test address.
-// Not covered yet, for want of harness support (#494): expanding a graph edge (the harness's coinbases are
-// never spent), a deposit to the exchange-tagged address feeding the sale, and the socket-guard log.
+// The network guard's log must show no connection, name lookup or child process off loopback (F1–F3,
+// T-305): the flow needs none. Not covered yet, for want of harness support (#494): expanding a graph
+// edge (the harness's coinbases are never spent), and a deposit to the exchange-tagged address feeding
+// the sale.
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { MINED_TO, startApp, stop, watchCsp } from "./app";
+import { MINED_TO, netFindings, startApp, stop, watchCsp } from "./app";
 
 // A public BIP32 test vector's account key (no private key), as in import-addresses.spec.ts.
 const TPUB =
@@ -159,6 +161,7 @@ test("a descriptor is imported, a transaction opened and tagged, and a sale's Fo
     expect(envelope).toContain(`"input_hash","${hash}"`);
 
     expect(await violations()).toEqual([]);
+    expect(netFindings(app)).toEqual([]);
   } finally {
     await stop(app);
   }
