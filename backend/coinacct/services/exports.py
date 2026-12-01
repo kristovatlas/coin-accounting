@@ -373,7 +373,9 @@ def _head(m: Any) -> dict[str, object]:
 
 def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
     """One row per lot part an event moved: a disposal's allocation, a gift's lot, a transfer's moved
-    part, a lot it created, a received coin's draw or a replaced lot; and one row for an acquisition,
+    part, a lot it created, a received coin's draw, a replaced lot or a lot an opening allocation made
+    (`allocated`; its stated method, user text, is the events list's, not the trail's); and one row for
+    an acquisition,
     whose lot is the event itself. Each row carries what the JSON trail shows of its event and part."""
     names = [c.name for c in _PARTS]
     for m in trail.movements:
@@ -399,6 +401,13 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
             for lot in lots:
                 basis = None if lot.unknown_basis else lot.basis
                 rows.append(_part(kind, lot.id, lot.sats, basis, lot.acquired) | _created(lot))
+        for i, p in enumerate(getattr(e, "lots", ()), start=1):  # an opening allocation's (ADR 0008 §6)
+            allocated = {
+                "always_long": _yes(p.always_long),
+                "loss_basis": p.loss_basis,
+                "loss_from": p.received,
+            }
+            rows.append(_part("allocated", f"{e.id}@{i}", p.sats, p.basis, p.acquired) | allocated)
         for d in m.draws:  # onto that coin
             rows.append(_part("drawn", d.lot, d.sats, None, None) | {"into": d.outpoint})
         if not rows:

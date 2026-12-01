@@ -601,7 +601,6 @@ NOT_RECORDED: Final[tuple[str, ...]] = (
     "a wallet gift's fee basis, which isn't recovered (ADR 0043, #293)",
     "the basis a fee carry moved, apart from the row's or part's own basis, and, from a gift's lot, which"
     " of its two bases moved (ADR 0043)",
-    "the ids of the lots an opening allocation makes (ADR 0008 §6)",
     "a link edit made after its coin was spent, and a tracking start set after a coin it reclassifies"
     " arrived (ADR 0041 §5)",
 )

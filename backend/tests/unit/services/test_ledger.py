@@ -1826,3 +1826,55 @@ def test_a_cached_spend_with_no_block_time_refuses_the_run_t408(
     conn.execute("UPDATE tx_cache SET data = json_remove(data, '$._') WHERE txid = ?", (h(2),))
     with pytest.raises(ImportRefused, match=r"no block time \(T-408\): remove the user DB's cache"):
         ledger.run()
+
+
+def _opening(account: int, at: datetime) -> ev.Event:
+    lots = (
+        ev.OpeningPart(600, D("4.00"), date(2020, 6, 1)),
+        ev.OpeningPart(400, D("6.00"), date(2022, 6, 1), received=date(2023, 1, 1), loss_basis=D("5.00")),
+    )
+    return ev.Event("opening_allocation_2025", account, at, 1_000, D("10.00"), method="by wallet", lots=lots)
+
+
+def test_an_opening_allocation_runs_on_2025_01_01_before_every_2025_event_adr0008() -> None:
+    attested = datetime(2025, 2, 1, 12, tzinfo=UTC)
+    midnight = datetime(2025, 1, 1, tzinfo=NEW_YORK)
+    stored = [
+        ev.Stored(1, ev.Event("buy", 7, midnight - timedelta(microseconds=1), 1_000, D("10.00"))),
+        ev.Stored(2, ev.Event("buy", 7, midnight, 5, D("1.00"))),  # the first 2025 moment
+        ev.Stored(3, _opening(7, attested)),
+    ]
+    first, opening, second = engine_events(stored, {}, NEW_YORK)
+    assert (first.id, opening.id, second.id) == ("1", "3", "2")
+    assert isinstance(opening, engine.OpeningAllocation)
+    assert (opening.account, opening.on, opening.recorded_at, opening.method) == (
+        "7",
+        date(2025, 1, 1),
+        attested,  # when the user attests they made it, judged against the deadline (T-508)
+        "by wallet",
+    )
+    assert opening.lots == (
+        engine.OpeningLot(600, D("4.00"), date(2020, 6, 1)),
+        engine.OpeningLot(400, D("6.00"), date(2022, 6, 1), False, D("5.00"), date(2023, 1, 1)),
+    )
+
+
+def test_the_ledger_replaces_the_account_s_lots_with_the_allocated_ones(
+    db: tuple[sqlite3.Connection, Ledger],
+) -> None:
+    conn, ledger = db
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange, automatic=False)
+    bought = ev.add_event(
+        conn, ev.Event("buy", x, datetime(2024, 1, 2, tzinfo=UTC), 1_000, D("10.00")), at=AT
+    )
+    opening = ev.add_event(conn, _opening(x, datetime(2025, 1, 5, tzinfo=UTC)), at=AT)
+    when = datetime(2025, 3, 1, 12, tzinfo=UTC)
+    sale = ev.add_event(conn, ev.Event("sell", x, when, 400, D("30.00")), at=AT)
+    ev.identify(conn, sale, (ev.Choice(f"{opening}@2", 400),), when, at=AT)
+    result = ledger.run().result
+    assert [lot.id for lot in result.replaced] == [str(bought)]
+    (row,) = result.allocations
+    assert (row.lot, row.sats, row.basis, row.proceeds) == (f"{opening}@2", 400, D("6.00"), D("30.00"))
+    assert [lot.id for lot in result.holdings] == [f"{opening}@1"]
+    assert (result.blocking, result.opening_late, result.late) == ((), (), ())

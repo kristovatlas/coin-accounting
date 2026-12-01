@@ -28,6 +28,13 @@ a gift without its donor's date).
 - `events`, `identification` and `identifications` read them back, events in the order of their
   moments. A stored choice is checked on read by `identify`'s rules (T-408), so a damaged one is
   refused with the remedy, never half-used.
+- **The 2025 opening allocation** (`opening_allocation_2025`, m0021; ADR 0008 §6) is an event too: its
+  account, the moment the user attests they made it (`at`), the method they state (`method`) and its
+  lots (`lots`, `OpeningPart`s, stored in `opening_lot` and logged with the event), whose sats and bases
+  add up to the event's `sats` and `usd`. Each lot's checks are the engine's (`_checked_opening`): a date
+  before 2025, a gift's received date from its date to 2024-12-31, a loss basis below the donor's basis
+  and only with that date. One per account. Its lots are the engine's `<id>@<n>`, so choices name them,
+  and are guarded, like any event's.
 """
 
 from __future__ import annotations
@@ -59,13 +66,17 @@ type EventKind = Literal[
     "sell",
     "spend",
     "gift_out",
+    "opening_allocation_2025",
 ]
 ACQUISITIONS: Final = frozenset({"buy", "p2p_buy", "income", "gift_in", "inherit"})
 MOVEMENTS: Final = frozenset({"self_transfer", "deposit", "withdrawal"})
 DISPOSALS: Final = frozenset({"sell", "spend", "gift_out"})
 GENESIS: Final = date(2009, 1, 3)  # no bitcoin was acquired before the genesis block
 # PLAN §2's kinds the schema lists but the module refuses until their steps (migration 11)
-LATER_KINDS: Final = frozenset({"opening_allocation_2025", "fee"})
+OPENING: Final = "opening_allocation_2025"
+OPENING_DAY: Final = date(2025, 1, 1)
+LATER_KINDS: Final = frozenset({"fee"})
+MAX_OPENING_LOTS: Final = 1000
 MAX_LOT: Final = 400  # a lot id's length
 MAX_CHOICES: Final = 1000  # lots in one choice
 # the engine's lot ids: event ids and its separators (lot@transfer, lot@tx#vout, @@unrecorded, @@placeholder)
@@ -74,6 +85,7 @@ _COLUMNS: Final = (
     "kind, tax_account_id, to_account_id, at, sats, fee_sats, usd, valuation_source, txid, fmv,"
     " donor_acquired, donor_always_long, missing_basis, missing_acquired, note"
 )
+_LOT_COLUMNS: Final = "n, sats, basis, acquired, always_long, received, loss_basis"
 _NAMES: Final = tuple(c.strip() for c in _COLUMNS.split(","))
 # built once from the constant column list above, never from input
 _INSERT: Final = f"INSERT INTO event ({_COLUMNS}) VALUES ({', '.join('?' * len(_NAMES))})"  # noqa: S608
@@ -117,6 +129,22 @@ class Event:
     missing_basis: Decimal | None = None  # withdrawal: the basis of sats the account holds no lots for
     missing_acquired: date | None = None  # withdrawal: and their date
     note: str | None = None
+    method: str | None = None  # opening_allocation_2025: the method the user states they used
+    lots: tuple[OpeningPart, ...] = ()  # opening_allocation_2025: its lots, in the user's order
+
+
+@dataclass(frozen=True, slots=True)
+class OpeningPart:
+    """A lot of a 2025 opening allocation, as the engine's `OpeningLot`: its sats, basis and the date its
+    holding period runs from; `always_long` for an inheritance; for a gift, the date it was received and,
+    where the FMV at the gift was below the donor's basis, that FMV (`loss_basis`)."""
+
+    sats: int
+    basis: Decimal
+    acquired: date
+    always_long: bool = False
+    received: date | None = None
+    loss_basis: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +168,7 @@ def add_event(conn: sqlite3.Connection, event: Event, *, at: str, origin: Origin
         event_id = cur.lastrowid
         if event_id is None:  # pragma: no cover - SQLite always sets it for an INSERT
             raise EventError("the event wasn't stored")
+        _write_lots(conn, event_id, event)
         append(conn, at, ("event", str(event_id), None, _state(event)), origin)
     return event_id
 
@@ -171,7 +200,10 @@ def update_event(
         linked = _linked_sats(conn, event_id)
         if linked and (_arrives_as(event) != _arrives_as(before) or event.sats - event.fee_sats < linked):
             raise EventError(_LINKED)
+        if before.kind == OPENING:
+            _drop_lots(conn, event_id)
         conn.execute(_UPDATE, (*row, event_id))
+        _write_lots(conn, event_id, event)
         append(conn, at, ("event", str(event_id), _state(before), _state(event)), origin)
 
 
@@ -186,6 +218,8 @@ def remove_event(conn: sqlite3.Connection, event_id: int, *, at: str, origin: Or
         if _linked_sats(conn, event_id):
             raise EventError(_LINKED)
         _replace_choice(conn, event_id, (), None, at=at, origin=origin)
+        if before.kind == OPENING:
+            _drop_lots(conn, event_id)
         conn.execute("DELETE FROM event WHERE id = ?", (event_id,))
         append(conn, at, ("event", str(event_id), _state(before), None), origin)
 
@@ -286,8 +320,10 @@ def _arrives_as(e: Event) -> tuple[bool, int] | None:
 
 def _lot_shape(e: Event) -> tuple[object, ...]:
     """What an event's lots, or the parts it moves, depend on: which lots exist, where, from when, and how
-    many sats (a buy's fee comes off the sats credited, ADR 0043)."""
-    return (e.kind, e.account, e.to, e.at, e.sats, e.fee_sats, e.missing_basis, e.missing_acquired)
+    many sats (a buy's fee comes off the sats credited, ADR 0043); an opening allocation's, which lots it
+    makes (`<id>@<n>`), with what sats and from when."""
+    lots = tuple((p.sats, p.acquired, p.received, p.always_long) for p in e.lots)
+    return (e.kind, e.account, e.to, e.at, e.sats, e.fee_sats, e.missing_basis, e.missing_acquired, lots)
 
 
 def _check_choice(event: Event, choices: tuple[Choice, ...]) -> None:
@@ -335,7 +371,14 @@ def _events_named(lot: str) -> set[int]:
 def events(conn: sqlite3.Connection) -> list[Stored]:
     """Every stored event, in the order of their moments (then ids)."""
     rows = conn.execute(_SELECT_ALL).fetchall()
-    return [Stored(r[0], _event(r[1:])) for r in rows]
+    methods: dict[int, str] = {}
+    lots: dict[int, list[tuple[Any, ...]]] = {}
+    if any(r[1] == OPENING for r in rows):  # the tables are m0021's
+        methods = dict(conn.execute("SELECT event_id, method FROM opening_allocation").fetchall())
+        sql = f"SELECT event_id, {_LOT_COLUMNS} FROM opening_lot ORDER BY event_id, n"  # noqa: S608
+        for r in conn.execute(sql):
+            lots.setdefault(r[0], []).append(r[1:])
+    return [Stored(r[0], _event(r[1:], methods.get(r[0]), lots.get(r[0], []))) for r in rows]
 
 
 def identification(conn: sqlite3.Connection, event_id: int) -> tuple[tuple[Choice, ...], datetime | None]:
@@ -468,7 +511,11 @@ def _read(conn: sqlite3.Connection, event_id: int) -> Event:
     row = conn.execute(_SELECT_ONE, (event_id,)).fetchone()
     if row is None:
         raise EventNotFound("no such event")
-    return _event(row)
+    if row[0] != OPENING:
+        return _event(row)
+    method = conn.execute("SELECT method FROM opening_allocation WHERE event_id = ?", (event_id,)).fetchone()
+    sql = f"SELECT {_LOT_COLUMNS} FROM opening_lot WHERE event_id = ? ORDER BY n"  # noqa: S608
+    return _event(row, None if method is None else method[0], conn.execute(sql, (event_id,)).fetchall())
 
 
 def _check_fee(e: Event) -> None:
@@ -485,7 +532,7 @@ def _checked(e: Event) -> Event:  # noqa: PLR0912 - one check per field
         raise EventError("an event is an Event")
     if e.kind in LATER_KINDS:
         raise EventError("an opening allocation, or a fee on its own line, isn't supported yet")
-    if e.kind not in ACQUISITIONS | MOVEMENTS | DISPOSALS:
+    if e.kind not in ACQUISITIONS | MOVEMENTS | DISPOSALS | {OPENING}:
         raise EventError("unknown kind of event")
     if isinstance(e.account, bool) or not isinstance(e.account, int):
         raise EventError("the account is an account id")
@@ -530,12 +577,91 @@ def _checked(e: Event) -> Event:  # noqa: PLR0912 - one check per field
             raise EventError("the missing basis's date is a date from the genesis block to the withdrawal")
     if e.txid is not None and not is_hash(e.txid):
         raise EventError("a txid is 64 lowercase hex digits")
-    for name, text, limit in (("valuation source", e.valuation_source, 200), ("note", e.note, 2000)):
+    _check_opening(e)
+    for name, text, limit in (
+        ("valuation source", e.valuation_source, 200),
+        ("note", e.note, 2000),
+        ("method", e.method, 500),
+    ):
         if text is not None and (not isinstance(text, str) or not 1 <= len(text) <= limit):
             raise EventError(f"the {name} is text of 1 to {limit} characters")
         if text is not None:
             refuse_private(text)  # no key in free text, whoever calls (T-703)
     return e
+
+
+def _check_opening(e: Event) -> None:
+    """An opening allocation's own rules, as the engine's `_checked_opening`; and nothing else has lots or
+    a method."""
+    if e.kind != OPENING:
+        if e.method is not None or e.lots != ():
+            raise EventError("only an opening allocation states a method and has lots")
+        return
+    if e.method is None or not isinstance(e.method, str) or not e.method.strip():
+        raise EventError("an opening allocation states the method used")
+    if e.fee_sats or e.txid is not None or e.valuation_source is not None:
+        raise EventError("an opening allocation has no fee, txid or valuation source")
+    if (
+        not isinstance(e.lots, tuple)
+        or not 1 <= len(e.lots) <= MAX_OPENING_LOTS
+        or not all(isinstance(p, OpeningPart) for p in e.lots)
+    ):
+        raise EventError(f"an opening allocation has 1 to {MAX_OPENING_LOTS} lots")
+    for p in e.lots:
+        _check_opening_lot(e.at, p)
+    if sum(p.sats for p in e.lots) != e.sats:
+        raise EventError("an opening allocation's sats are its lots' sats")
+    if e.usd != sum((p.basis for p in e.lots), Decimal(0)):
+        raise EventError("an opening allocation's basis is its lots' basis")
+
+
+def _check_opening_lot(made: datetime, p: OpeningPart) -> None:
+    """One lot of an opening allocation made at `made`, as the engine checks it."""
+    _check_sats(p.sats, "a lot's sats")
+    _amount(p.basis, "a lot's basis", signed=False)
+    if type(p.acquired) is not date or not GENESIS <= p.acquired < OPENING_DAY:
+        raise EventError("a lot's date is from the genesis block to 2024-12-31")
+    if type(p.always_long) is not bool:
+        raise EventError("always_long is True or False")
+    if p.received is not None and (
+        type(p.received) is not date or not p.acquired <= p.received < OPENING_DAY
+    ):
+        raise EventError("a gift's received date is from the lot's date to 2024-12-31")
+    if p.loss_basis is not None:
+        if p.received is None:
+            raise EventError("a gift's loss basis comes with the date it was received")
+        _amount(p.loss_basis, "a loss basis", signed=False)
+        if p.loss_basis >= p.basis:
+            raise EventError("a loss basis is below the donor's basis")
+    if (made.astimezone(UTC).date() - (p.acquired if p.received is None else p.received)).days < -1:
+        raise EventError("an opening allocation is made after the lots it allocates were acquired")
+
+
+def _write_lots(conn: sqlite3.Connection, event_id: int, e: Event) -> None:
+    """An opening allocation's method and lots, for stored event `event_id` (none for another event)."""
+    if e.method is not None:
+        conn.execute("INSERT INTO opening_allocation (event_id, method) VALUES (?, ?)", (event_id, e.method))
+    for n, p in enumerate(e.lots, start=1):
+        conn.execute(
+            f"INSERT INTO opening_lot (event_id, {_LOT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",  # noqa: S608
+            (event_id, n, *_lot_row(p)),
+        )
+
+
+def _drop_lots(conn: sqlite3.Connection, event_id: int) -> None:
+    conn.execute("DELETE FROM opening_lot WHERE event_id = ?", (event_id,))
+    conn.execute("DELETE FROM opening_allocation WHERE event_id = ?", (event_id,))
+
+
+def _lot_row(p: OpeningPart) -> tuple[Any, ...]:
+    return (
+        p.sats,
+        str(usd(p.basis)),
+        p.acquired.isoformat(),
+        int(p.always_long),
+        None if p.received is None else p.received.isoformat(),
+        None if p.loss_basis is None else str(usd(p.loss_basis)),
+    )
 
 
 def _row(e: Event) -> tuple[Any, ...]:
@@ -567,17 +693,21 @@ def _damaged() -> Iterator[None]:
         raise EventError("a stored event is damaged (T-408): restore the user DB from a backup") from None
 
 
-def _event(r: tuple[Any, ...]) -> Event:
-    """A stored row as an `Event`, checked as a write would be: a sub-cent amount, a moment not in UTC or
-    any rule the schema doesn't hold is refused as damage (T-408)."""
+def _event(r: tuple[Any, ...], method: str | None = None, lots: Sequence[tuple[Any, ...]] = ()) -> Event:
+    """A stored row, with an opening allocation's method and its lots' rows (`n` first), as an `Event`,
+    checked as a write would be: a sub-cent amount, a moment not in UTC, an opening allocation without
+    its method or lots, a gap in the lots' numbers or any rule the schema doesn't hold is refused as
+    damage (T-408)."""
     with _damaged():
-        e = _decoded(r)
+        e = _decoded(r, method, lots)
         if e.at.utcoffset() != timedelta(0) or _row(_checked(e)) != tuple(r[: len(_row(e))]):
+            raise EventError("damaged")
+        if [tuple(x) for x in lots] != [(n, *_lot_row(p)) for n, p in enumerate(e.lots, start=1)]:
             raise EventError("damaged")
         return e
 
 
-def _decoded(r: tuple[Any, ...]) -> Event:
+def _decoded(r: tuple[Any, ...], method: str | None, lots: Sequence[tuple[Any, ...]]) -> Event:
     def money(v: str | None) -> Decimal | None:
         return None if v is None else Decimal(v)
 
@@ -600,13 +730,25 @@ def _decoded(r: tuple[Any, ...]) -> Event:
         missing_basis=money(r[12]),
         missing_acquired=day(r[13]),
         note=r[14],
+        method=method,
+        lots=tuple(
+            OpeningPart(x[1], Decimal(x[2]), date.fromisoformat(x[3]), bool(x[4]), day(x[5]), money(x[6]))
+            for x in lots
+        ),
     )
 
 
 def _state(e: Event) -> dict[str, Any]:
-    """What the change log records of an event: every field, as text where it isn't a number."""
+    """What the change log records of an event: every field, as text where it isn't a number, and an
+    opening allocation's lots."""
     row = _row(e)
-    return dict(zip(_NAMES, row, strict=True))
+    state = dict(zip(_NAMES, row, strict=True))
+    if e.method is not None:
+        state["method"] = e.method
+    if e.lots:
+        names = _LOT_COLUMNS.split(", ")[1:]
+        state["lots"] = [dict(zip(names, _lot_row(p), strict=True)) for p in e.lots]
+    return state
 
 
 def _amount(value: object, what: str, *, signed: bool) -> None:
@@ -644,11 +786,14 @@ __all__ = [
     "GENESIS",
     "MAX_LOT",
     "MOVEMENTS",
+    "OPENING",
+    "OPENING_DAY",
     "Choice",
     "Event",
     "EventError",
     "EventKind",
     "EventNotFound",
+    "OpeningPart",
     "Stored",
     "add_event",
     "events",

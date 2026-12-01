@@ -535,3 +535,54 @@ def test_a_withdrawals_created_lot_names_its_account_in_the_csv_adr0009(w: Expor
     )
     moved = rows[(str(withdrawal), "moved")]
     assert (moved["into"], moved["part_account"]) == (f"{lot}@{withdrawal}", str(w.wallet))
+
+
+def test_the_audit_trail_csv_lists_an_opening_allocation_s_lots_adr0008(w: Exporting) -> None:
+    """An opening allocation's rows: each lot it replaced and each it made (`<id>@<n>`), with no row
+    for its stated method, user text the events list shows (T-702)."""
+    bought = w.add("buy", w.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    lots = [
+        {"sats": 600, "basis": "4.00", "acquired": "2020-06-01"},
+        {
+            "sats": 400,
+            "basis": "6.00",
+            "acquired": "2022-06-01",
+            "received": "2023-01-01",
+            "loss_basis": "5.00",
+        },
+    ]
+    method = "=HYPERLINK(1)"  # escaped, were it exported; it isn't
+    body = {"usd": "10.00", "method": method, "lots": lots}
+    opening = w.add("opening_allocation_2025", w.exchange, "2025-01-03T12:00:00Z", 1_000, **body)
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    assert "HYPERLINK" not in reply.body.decode("utf-8")
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
+    assert [
+        (
+            r["kind"],
+            r["part"],
+            r["lot"],
+            r["sats"],
+            r["basis"],
+            r["acquired"],
+            r["loss_basis"],
+            r["loss_from"],
+        )
+        for r in rows
+        if r["event"] == str(opening)
+    ] == [
+        ("opening_allocation", "replaced", str(bought), "1000", "10.00", "2024-01-02", "", ""),
+        ("opening_allocation", "allocated", f"{opening}@1", "600", "4.00", "2020-06-01", "", ""),
+        (
+            "opening_allocation",
+            "allocated",
+            f"{opening}@2",
+            "400",
+            "6.00",
+            "2022-06-01",
+            "5.00",
+            "2023-01-01",
+        ),
+    ]
