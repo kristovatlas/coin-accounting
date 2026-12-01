@@ -496,8 +496,12 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world
         ),
     ],
 )
-def test_a_chain_order_block_names_the_other_event_adr0046(item: object, shown: dict[str, object]) -> None:
-    """The ledger's chain-order blocks name the stored event they'd cross (ADR 0046 §1); the others don't."""
+def test_each_coin_tracing_block_renders_its_fields_adr0041_adr0046(
+    item: object, shown: dict[str, object]
+) -> None:
+    """The ledger's chain-order blocks name the stored event they'd cross (ADR 0046 §1); the others don't.
+    The ledger's and the engine's link and confirmation blocks name the event, a wallet without a tracking
+    start its account, and none the engine's detail (ADR 0041, T-403, #372)."""
     assert _blocking(item) == shown
 
 

@@ -764,6 +764,24 @@ def test_a_transaction_below_the_confirmation_threshold_blocks_t207(
     assert run.blocking[-len(run.unchecked) :] == run.unchecked
 
 
+def test_an_unconfirmed_spend_with_a_stored_choice_still_takes_its_coins_lots_t207(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The ledger's own checks can block a spend it still passes to the engine (`unconfirmed`, T-207):
+    the report is blocked, but its lots are its coin's, not FIFO's or the stored choice's, so it is listed
+    in `traced` (#372)."""
+    conn, ledger = db
+    buy = chain.bought()
+    spend = chain.spend(height=Chain.TIP_HEIGHT)  # one confirmation
+    ev.identify(conn, spend, (ev.Choice(str(buy), 600),), SPENT, at=AT)
+    run = ledger.run()
+    assert Unchecked(spend, "unconfirmed") in run.unchecked
+    assert run.traced == (spend,)
+    (wtx,) = wallet_txs(run)
+    assert wtx.leaving is not None and wtx.leaving.picks is None
+    assert [(a.disposal, a.lot) for a in run.result.allocations] == [(str(spend), str(buy))]
+
+
 def test_a_spend_with_exactly_the_threshold_doesnt_block_t207(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
@@ -787,12 +805,11 @@ def test_a_lower_threshold_lets_a_shallower_transaction_through_t207(
     settings.set_confirmations(conn, 3)
     buy = chain.bought()
     three = Chain.TIP_HEIGHT - 2
-    if which == "link":
+    if which == "link":  # nothing spends the linked coin, so only the link can block
         conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (three, h(1)))
-        spend = chain.spend(height=Chain.TIP_HEIGHT)
+        named = buy
     else:
-        spend = chain.spend(height=three)
-    named = buy if which == "link" else spend
+        named = chain.spend(height=three)
     assert not _unconfirmed(ledger.run(), named)
     settings.set_confirmations(conn, 4)
     assert _unconfirmed(ledger.run(), named)
@@ -806,12 +823,11 @@ def test_a_higher_threshold_blocks_a_transaction_the_default_lets_through_t207(
     conn, ledger = db
     buy = chain.bought()
     six = Chain.TIP_HEIGHT - 5
-    if which == "link":
+    if which == "link":  # nothing spends the linked coin, so only the link can block
         conn.execute("UPDATE tx_cache SET height = ? WHERE txid = ?", (six, h(1)))
-        spend = chain.spend(height=Chain.TIP_HEIGHT)
+        named = buy
     else:
-        spend = chain.spend(height=six)
-    named = buy if which == "link" else spend
+        named = chain.spend(height=six)
     assert not _unconfirmed(ledger.run(), named)  # the default, 6
     settings.set_confirmations(conn, 10)
     assert _unconfirmed(ledger.run(), named)
@@ -821,9 +837,12 @@ def test_a_higher_threshold_blocks_a_transaction_the_default_lets_through_t207(
 
 
 def _unconfirmed(run: Run, event: int) -> bool:
-    """Whether the run blocks `event` as unconfirmed. A link's test spends the coin at the tip, so that
-    spend blocks too, whatever the threshold."""
+    """Whether the run blocks `event` as unconfirmed, and nothing else as unconfirmed: a link's test
+    spends nothing, so only the link can block."""
     blocked = Unchecked(event, "unconfirmed") in run.unchecked
+    assert [
+        u for u in run.unchecked if u.reason == "unconfirmed" and u != Unchecked(event, "unconfirmed")
+    ] == []
     assert blocked == (Unchecked(event, "unconfirmed") in run.blocking)
     return blocked
 
@@ -1221,6 +1240,13 @@ def test_a_self_transfer_whose_fee_isnt_its_transactions_blocks_adr0043(
     run = ledger.run()
     assert run.unchecked == (Unchecked(move, "fee_mismatch"),)
     assert wallet_txs(run) == []
+    (moved,) = run.result.moves  # by FIFO, provisionally
+    assert (moved.transfer, moved.to, moved.sats) == (str(move), str(chain.other), 600)
+    conn.execute("UPDATE event SET sats = 610, fee_sats = 10 WHERE id = ?", (move,))  # its real fee
+    run = ledger.run()
+    assert run.unchecked == ()
+    (wtx,) = wallet_txs(run)
+    assert wtx.txid == h(2)
 
 
 def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
@@ -1228,9 +1254,10 @@ def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
 ) -> None:
     """A self-transfer's transaction that also pays a stranger: the output no event records is nobody's
     the engine can classify, so the transaction blocks (`unclassified_output`), naming the self-transfer,
-    rather than the payment vanishing as fee or moving with the transfer (#372)."""
+    rather than the payment vanishing as fee or moving with the transfer (#372). Meanwhile the transfer is
+    figured by FIFO, provisionally, as any blocked wallet transaction is."""
     conn, ledger = db
-    chain.bought()
+    buy = chain.bought()
     _paying(
         chain,
         TxOut(600, OTHER_SCRIPT, "witness_v0_keyhash"),
@@ -1242,6 +1269,7 @@ def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
         ev.Event("self_transfer", chain.wallet, SPENT, 610, to=chain.other, fee_sats=10, txid=h(2)),
         at=AT,
     )
+    ev.identify(conn, move, (ev.Choice(str(buy), 610),), SPENT, at=AT)  # a stored choice, not used
     run = ledger.run()
     (wtx,) = wallet_txs(run)
     assert [(o.vout, o.value, o.account, o.event) for o in wtx.outputs] == [
@@ -1253,6 +1281,11 @@ def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
     assert [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)] == [
         (str(move), "unclassified_output")
     ]
+    # figured by FIFO meanwhile: the transfer moves its own 600 sats, not the stranger's 300 with them
+    (moved,) = run.result.moves
+    assert (moved.transfer, moved.to, moved.sats) == (str(move), str(chain.other), 600)
+    # passed to the engine, so listed as traced and its choice as not used, though the engine blocked it
+    assert (run.traced, run.ignored) == ((move,), (move,))
 
 
 THIRD_SCRIPT = "0014" + "55" * 20  # a third wallet of the user's
