@@ -33,12 +33,12 @@ Routes:
   set or cleared, is a 422 refusal, as is any other, with a fixed message that never repeats the input
   (T-403); a busy DB 503. A SQLite error is never a 500: busy is 503, anything else a fixed 422.
 - Ledger (bearer; PLAN §7, ADR 0021 §1, T-507, T-508), through `services.ledger.Ledger`:
-  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and
-  each move's, the lots held, the late choices with the standing method's figures, what blocks a
-  report (the ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which
-  stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
-  coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
-  busy DB 503.
+  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and each
+  move's, the lots held, the late choices with the standing method's figures, what blocks a report (the
+  ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which stored choices weren't
+  used (automatic mode's, stale ones, to warn about, and wallet spends', whose coins identify the lots, unless
+  the engine blocks the spend: then FIFO's, provisionally). A refusal is a 422 with a fixed message naming at
+  most the event's id, a busy DB 503.
 - Report exports (bearer; PLAN §8, M7, ADR 0045, T-702, T-108), through `services.exports`: `POST
   /api/exports/<report>` with `{"year": "YYYY"}` (or `{"as_of": "YYYY-MM-DD"}` for holdings) and
   `"format": "csv"` (any report) or `"json"` (the audit trail) writes the report under
@@ -1087,7 +1087,8 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
         "stale": list(run.stale),
         # wallet spends whose stored choice wasn't used: the coins decide, unless the engine blocked the
         # transaction (then it is in `blocking` too, and figured by FIFO provisionally); one the ledger's
-        # `unconfirmed` check blocks is in `blocking` too, its lots still the coins' (`Run.traced`)
+        # `unconfirmed` check blocks is in `blocking` too, its lots still the coins' unless the engine
+        # blocks it as well (`Run.traced`)
         "traced": list(run.traced),
         "allocations": [_part(a) for a in r.allocations],
         "gifts": [_part(g) for g in r.gifts],
