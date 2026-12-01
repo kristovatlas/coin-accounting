@@ -348,7 +348,21 @@ export type EventKind =
   | "gift_out"
   | "deposit"
   | "withdrawal"
-  | "self_transfer";
+  | "self_transfer"
+  | "opening_allocation_2025";
+
+/** A lot of the 2025 opening allocation (ADR 0008 §6): its sats, basis and date; an inheritance's
+ * `always_long`; a gift's `received` date, and its `loss_basis` where the FMV at the gift was below the
+ * donor's basis. Listed with its engine id, `<event>@<n>`, which a choice of lots names. */
+export type OpeningLotInput = {
+  sats: number;
+  basis: string;
+  acquired: string;
+  always_long?: boolean;
+  received?: string | null;
+  loss_basis?: string | null;
+};
+export type OpeningLot = Required<OpeningLotInput> & { lot: string };
 
 /** An event as the API takes it: USD amounts as exact-cent text, moments as ISO 8601 text with a zone. */
 export type EventInput = {
@@ -367,10 +381,17 @@ export type EventInput = {
   missing_basis?: string | null;
   missing_acquired?: string | null;
   note?: string | null;
+  method?: string | null; // the opening allocation's: the method the user states they used
+  lots?: OpeningLotInput[]; // and its lots
 };
 
 export type Choice = { lot: string; sats: number };
-export type StoredEvent = Required<EventInput> & { id: number; choices: Choice[]; identified_at: string | null };
+export type StoredEvent = Required<Omit<EventInput, "lots">> & {
+  id: number;
+  lots: OpeningLot[];
+  choices: Choice[];
+  identified_at: string | null;
+};
 
 export const getEvents = (session: string) => call<{ events: StoredEvent[] }>(session, "GET", "/api/events");
 
