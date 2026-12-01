@@ -134,12 +134,14 @@ export function Events({ session }: { session: string }) {
     if (!NO_USD.includes(kind) && kind !== "gift_in" && usd.trim() === "") return setError("Enter the USD amount.");
     if (kind === "gift_in" && (!USD.test(fmv.trim()) || donorDate === ""))
       return setError("Enter the gift's USD value and when the donor acquired it.");
-    // the on-chain transaction the event was, if any: a spend or a deposit from a coin-traced wallet must
-    // name it, so its lots follow the coins (ADR 0041)
+    // the on-chain transaction the event was, if any: every event leaving a coin-traced wallet (a sale, spend,
+    // gift given, deposit, withdrawal or self-transfer) must name it, so its lots follow the coins (ADR 0041)
     const tx = txid.trim().toLowerCase();
     if (tx !== "" && !TXID.test(tx)) return setError("A transaction id is 64 hex characters.");
-    const source = valuationSource.trim();
-    if (source.length > 200) return setError("Keep the valuation source under 200 characters.");
+    // sent only with a kind that has a USD amount; a hidden one left from another kind is ignored
+    const source = NO_USD.includes(kind) ? "" : valuationSource.trim();
+    // the API counts characters, not UTF-16 units
+    if ([...source].length > 200) return setError("Keep the valuation source to 200 characters or fewer.");
     const event: EventInput = {
       kind,
       account: Number(account),
@@ -150,7 +152,7 @@ export function Events({ session }: { session: string }) {
       fee_sats: feeSats,
       note: note.trim() === "" ? null : note.trim(),
       txid: tx === "" ? null : tx,
-      valuation_source: NO_USD.includes(kind) || source === "" ? null : source,
+      valuation_source: source === "" ? null : source,
       // a gift received's USD amount is the donor's basis; empty means unknown, which blocks reports
       ...(kind === "gift_in" ? { fmv: fmv.trim(), donor_acquired: donorDate, donor_always_long: alwaysLong } : {}),
       // a withdrawal of sats its account has no lots for names their basis and date (PLAN §7)
@@ -290,8 +292,9 @@ export function Events({ session }: { session: string }) {
           <input
             autoComplete="off"
             id="event-valuation-source"
-            aria-label="Where the USD value comes from (optional)"
-            placeholder="USD value's source (optional)"
+            spellCheck={false}
+            aria-label={kind === "gift_in" ? "Where the gift's USD value comes from (optional)" : "Where the USD value comes from (optional)"}
+            placeholder={kind === "gift_in" ? "Gift value's source (optional)" : "USD value's source (optional)"}
             value={valuationSource}
             onChange={(e) => setValuationSource(e.target.value)}
           />
