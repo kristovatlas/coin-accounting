@@ -41,7 +41,7 @@ async function post(page: Page, path: string, body: object): Promise<number> {
   );
 }
 
-test("a descriptor is imported, the graph expanded and a deposit address tagged, and a sale of the deposited lot exported on Form 8949, by FIFO in automatic mode", async ({
+test("a descriptor is imported, the graph expanded and a deposit address tagged, and a sale of the deposited lot exported on Form 8949, by FIFO in automatic mode, then every report blocked by a chain-order crossing (#461)", async ({
   page,
 }) => {
   test.setTimeout(240_000); // the two waits below take up to 150 s, on top of start-up and import
@@ -258,9 +258,13 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
       `Event ${deposit} can't run in chain order: its transaction would run after event ${crossing}, which is recorded ` +
       "at or after its block time (or your override of it), or brings a coin it spends. " +
       `Correct one of their timestamps, or unlink or correct event ${crossing}.`;
+    // the block is the only item, and the report shows it instead of figures or an export
     for (const id of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"]) {
-      await expect(page.locator(`${id} .report-blocked li`).filter({ hasText: `Event ${deposit} ` }), id).toHaveText([chainOrder]);
+      await expect(page.locator(`${id} .report-blocked li`), id).toHaveText([chainOrder]);
+      await expect(page.locator(`${id} .report-blocked h4`), id).toHaveText("This report is blocked");
+      await expect(page.locator(`${id} .report-export`), id).toHaveCount(0);
     }
+    await expect(page.locator("#report-8949 .form8949-box")).toHaveCount(0);
 
     expect(await violations()).toEqual([]);
     expect(netFindings(app)).toEqual([]);
