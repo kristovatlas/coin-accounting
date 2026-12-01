@@ -1066,6 +1066,33 @@ def test_a_link_to_a_zero_value_output_is_left_out_and_blocks_adr0041(
     assert bought.coins == ()
 
 
+def test_an_income_linked_to_a_coinbase_output_takes_its_coin_372(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A miner's reward has no spent outputs to fetch, so its cached copy is never whole: a link to one
+    reads only its outputs and place, and takes the coin (#372), where it used to block (`bad_link`)."""
+    conn, ledger = db
+    coinbase = Tx(
+        h(1),
+        h(10_100),
+        Chain.TIP_HEIGHT - 100 + 1,
+        int(BOUGHT.timestamp()),
+        (TxIn(None, 0xFFFFFFFF),),
+        (TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash"),),
+    )
+    assert coinbase.coinbase and not coinbase.whole
+    cc.put_tx(conn, coinbase, 100, chain.tip)
+    cc.put_position(conn, h(1), h(10_100), 0, chain.tip)
+    mined = ev.add_event(conn, ev.Event("income", chain.wallet, BOUGHT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, mined, tr.Link(h(1), 0, 1_000), at=AT)
+    chain.spend()  # 600 sats of the mined coin, with 390 sats of change
+    run = ledger.run()
+    assert run.unchecked == ()
+    (income,) = [e for e in run.inputs if isinstance(e, Acquisition)]
+    assert [c.outpoint for c in income.coins] == [f"{h(1)}:0"]
+    assert run.result.blocking == ()  # the spend draws on the mined coin's lot, not `uncovered`
+
+
 def test_a_link_to_a_traced_spends_output_is_left_out_and_blocks_adr0041(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
