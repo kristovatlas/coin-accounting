@@ -287,7 +287,9 @@ class Unchecked:
     `arrival_order` and `arrival_date` (ADR 0046 §3, `_moves`): a linked arrival recorded at or after its
     coin's block time can't be moved to just before its coin's transaction, since the move would reorder
     it against the stored event `other` of one of its accounts, recorded from the coin's block time to
-    the arrival's own, or its tax date is later than its coin's; its wallet isn't traced in this run.
+    the arrival's own, or its tax date isn't its coin's start's (a later one, §3; an earlier one, under a
+    later override across midnight, would run after the next date's events, out of date order, #486); its
+    wallet isn't traced in this run.
     `override_stale`: the user's override of its transaction's block time (ADR 0046 §6) was set against
     another block than the one the transaction is cached in now (a reorg moved it), or is no longer
     within two hours of its block's time, so it can't be applied, nor silently dropped: the user sets it
@@ -1146,12 +1148,14 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
     transaction's raw block time, within the two-hour allowance (ADR 0041 §1, §2; a later one is a bad
     link); it runs at the transaction's start (the block time, or the user's override, §6). A move blocks,
     and leaves the arrival's wallet out, where the user's override of its coin's block time no longer
-    holds (`override_stale`), the arrival's tax date in the user's zone is later than its coin's start's
-    (`arrival_date`), or it would reorder the arrival against another off-chain event of its accounts
-    recorded between the coin's start and the arrival's own time, both included, or against another move
-    from its source account (`_passes`; both `arrival_order`, naming the other event). Chain events are
-    checked once their moments are known (`_reordered`). An arrival whose transaction isn't cached once
-    and positioned, or whose link isn't allowed, isn't moved: it blocks as a link anyway, or as
+    holds (`override_stale`), the arrival's tax date in the user's zone isn't its coin's start's
+    (`arrival_date`: a later one, §3; an earlier one, under a later override across midnight, too, since it
+    would run at its coin's start after events dated the next day, which the engine refuses, #486), or it
+    would reorder the arrival against another off-chain event of its accounts recorded between the
+    coin's start and the arrival's own time, both included, or against another move from its source
+    account (`_passes`; both `arrival_order`, naming the other event). Chain events are checked once
+    their moments are known (`_reordered`). An arrival whose transaction isn't cached once and
+    positioned, or whose link isn't allowed, isn't moved: it blocks as a link anyway, or as
     `no_transaction`."""
     by_id = {s.id: s.event for s in stored}
     by_account: dict[int, list[tuple[datetime, int]]] = {}
@@ -1180,7 +1184,8 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
         if _stale_override(tx, chain):  # its coin's start would silently drop the user's override
             blocks.add(Unchecked(event_id, "override_stale"), wallet)
             continue
-        if e.at.astimezone(chain.zone).date() > place.start.astimezone(chain.zone).date():  # later only (§3)
+        # either way: an earlier date would put it after the next date's events (#486)
+        if e.at.astimezone(chain.zone).date() != place.start.astimezone(chain.zone).date():
             blocks.add(Unchecked(event_id, "arrival_date"), wallet)
             continue
         candidates[event_id] = (place, wallet, {e.account} if e.to is None else {e.account, e.to}, tx)
