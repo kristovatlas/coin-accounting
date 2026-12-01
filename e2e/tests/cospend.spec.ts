@@ -118,8 +118,11 @@ test("a co-spend suggestion is shown, withheld while flagged, rejected, undone a
     await expect(item.locator("span.graph-cospend-owner")).toHaveText("Perhaps You, in Hot wallet");
     await item.locator(".graph-cospend-undo").click();
     await expect(page.locator("#graph-cospend-result")).toHaveText(`Undid the rejection for ${chain.unknown_address}.`);
+    // read again: no pick carries over, so the owner just rejected isn't preselected (#413)
     await expect(item.locator(".graph-cospend-rejected")).toHaveCount(0);
     await expect(owner).toHaveValue("");
+    await expect(item.locator(".graph-cospend-accept")).toBeDisabled();
+    await expect(item.locator(".graph-cospend-reject")).toBeDisabled();
 
     // Accepted as the user's, in the wallet, with a label: recorded, scanned, and no longer suggested.
     await owner.selectOption({ label: "You, in Hot wallet" });
@@ -134,7 +137,7 @@ test("a co-spend suggestion is shown, withheld while flagged, rejected, undone a
     await expect(page.locator("#graph-panel-owner")).toHaveText("Owner: You (Change)");
     await expect(async () => {
       await page.locator("#holdings-refresh").click();
-      await expect(holding(chain.unknown_address)).toHaveCount(1, { timeout: 2_000 });
+      await expect(holding(chain.unknown_address).locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
 
     expect(await violations()).toEqual([]);

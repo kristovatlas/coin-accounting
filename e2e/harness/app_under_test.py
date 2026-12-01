@@ -42,6 +42,8 @@ CHAINS = ("--with-deposit", "--with-cospend")  # the optional chain, at most one
 
 
 def main(workdir: Path, *, chain: str | None = None) -> int:
+    if chain is not None and chain not in CHAINS:
+        raise ValueError(f"unknown chain {chain!r}: one of {', '.join(CHAINS)}, or none")
     workdir.mkdir(parents=True, exist_ok=True)
     data = workdir / "data"
     data.mkdir(mode=0o700)

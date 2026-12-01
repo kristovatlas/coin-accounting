@@ -91,3 +91,11 @@ def test_the_app_under_test_refuses_other_arguments_before_starting_anything_494
         "usage: python -m harness.app_under_test <workdir> [--with-deposit | --with-cospend]"
     )
     assert list(tmp_path.iterdir()) == []  # no workdir, no node
+
+
+def test_the_app_under_test_refuses_an_unknown_chain_before_starting_anything_411(tmp_path: Path) -> None:
+    from harness.app_under_test import main  # noqa: PLC0415 - the module, not its __main__ check
+
+    with pytest.raises(ValueError, match="unknown chain"):
+        main(tmp_path / "work", chain="--with-cospent")
+    assert list(tmp_path.iterdir()) == []  # no workdir, no node

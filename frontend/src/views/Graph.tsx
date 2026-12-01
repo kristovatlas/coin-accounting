@@ -18,7 +18,6 @@ import {
   getAccounts,
   type GraphOwner,
   getGraphTx,
-  type GraphTx,
   getRejections,
   getSpender,
   getTagHistory,
@@ -160,8 +159,12 @@ function CoSpendPanel(props: {
   useEffect(() => {
     const mine = ++loads.current;
     setError(null);
+    // Owner picks were made against the last answer: none carries over to the next, so with more than
+    // one choice the user always picks again (after a write, a flag save or a reload; #413, #411).
+    setChosen({});
     // The transaction was just read to open it: its answer is shown as it is, not read again. Only the
-    // first load can take it; a saved flag or a write reads again (`version`, `reloads`).
+    // first load can take it; a saved flag or a write reads again (`version`, `reloads`). (Under React's
+    // development StrictMode the effect runs twice, and the second run reads again: production doesn't.)
     const opened = version === 0 && reloads === 0 ? takeOpened(node.txid, node.blockhash) : undefined;
     if (opened !== undefined) {
       setCospend(opened ?? { withheld: null, candidates: [], suggestions: [] });
@@ -702,9 +705,11 @@ export function Graph({ session }: { session: string }) {
   const [selected, setSelected] = useState<string | null>(null);
   // The co-spend answer of the transaction just opened, for its panel to take once instead of reading it
   // again (#411). A selection the user makes drops it, so only the opening's own selection can take it.
-  const opened = useRef<GraphTx | null>(null);
+  // Held per transaction, so overlapping openings can't drop each other's answers.
+  const opened = useRef(new Map<string, CoSpend | null>());
+  const [opens, setOpens] = useState(0); // each opening remounts its panel, which takes the answer once
   const select = (id: string | null) => {
-    opened.current = null;
+    opened.current.clear();
     setSelected(id);
   };
   const [txidText, setTxidText] = useState("");
@@ -792,9 +797,10 @@ export function Graph({ session }: { session: string }) {
   }, [graph, selected]);
 
   const takeOpened = useCallback((txid: string, blockhash: string | null) => {
-    const tx = opened.current;
-    opened.current = null;
-    return tx !== null && tx.txid === txid && tx.blockhash === blockhash ? tx.cospend : undefined;
+    const key = `${txid}:${blockhash ?? ""}`;
+    const held = opened.current.get(key);
+    opened.current.delete(key); // only this transaction's: another opening's answer stays held
+    return held;
   }, []);
 
   const open = useCallback(
@@ -802,7 +808,8 @@ export function Graph({ session }: { session: string }) {
       setError(null);
       try {
         const tx = await getGraphTx(session, txid, blockhash);
-        opened.current = tx;
+        opened.current.set(`${tx.txid}:${tx.blockhash ?? ""}`, tx.cospend);
+        setOpens((n) => n + 1);
         setGraph((g) => addTx(g, tx));
         setSelected(txId(tx.txid));
       } catch (e) {
@@ -860,7 +867,7 @@ export function Graph({ session }: { session: string }) {
           {node === undefined && <p>Select a transaction or an output.</p>}
           {node?.kind === "tx" && (
             <TxPanel
-              key={node.id}
+              key={`${node.id}:${opens}`}
               node={node}
               session={session}
               accounts={accounts}
