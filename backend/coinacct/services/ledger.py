@@ -1663,11 +1663,11 @@ type Blocking = (
 
 @dataclass(frozen=True, slots=True)
 class AfterTheFact:
-    """A coin tracing record entered after the chain had settled what it changes (ADR 0041 §5, T-508).
-    `link`: change-log row `log` removed a link, or entered it again, at `at`, after transaction `txid` spent the
-    linked output (`subject`, `txid:vout`), at block time `coin_at`. `tracking_start`: row `log` set or
-    changed account `subject`'s tracking start after a coin it classifies arrived: `txid`, the first such,
-    at block time `coin_at`. The figures use the current records (§5); this marks them."""
+    """A coin tracing record changed after the chain had settled what it changes (ADR 0041 §5, ADR 0050,
+    T-508). `link`: change-log row `log` removed a link, or entered it again, at `at`, after transaction
+    `txid` spent the linked output (`subject`, `txid:vout`), at block time `coin_at`. `tracking_start`: row
+    `log` set or changed account `subject`'s tracking start after a coin it classifies arrived: `txid`, the
+    first such, at block time `coin_at`. The figures use the current records (§5); this marks them."""
 
     log: int
     at: str
