@@ -503,7 +503,7 @@ def test_an_arrival_dated_before_its_coins_overridden_start_blocks_486(
     settings.set_time_zone(conn, zone)
     block = datetime(2025, 3, 1, 23, 30, tzinfo=ZoneInfo(zone)).astimezone(UTC)
     _funded(chain, block)
-    bt.set_block_time(conn, h(1), block + timedelta(hours=1), made_at=AT)
+    override = bt.set_block_time(conn, h(1), block + timedelta(hours=1), made_at=AT)
     _, out, _ = _withdrawal(chain, block + timedelta(minutes=15))
     other = ac.add_tax_account(conn, "Other", "custodial", entity_id=ac.add_entity(conn, "Other", "exchange"))
     buy = ev.add_event(conn, ev.Event("buy", other, block + timedelta(minutes=45), 1_000, D("10.00")), at=AT)
@@ -511,3 +511,9 @@ def test_an_arrival_dated_before_its_coins_overridden_start_blocks_486(
     assert run.unchecked == (Unchecked(out, "arrival_date"),)
     assert wallet_txs(run) == []
     assert str(buy) in {e.id for e in run.inputs}
+    bt.withdraw_block_time(conn, override, at=AT)  # the text's remedy: the arrival moves, takes its coin
+    run = ledger.run()
+    assert (run.unchecked, run.blocking) == ((), ())
+    (moved,) = [e for e in run.inputs if isinstance(e, Transfer) and e.id == str(out)]
+    assert (moved.at, moved.raw_at) == (block, block)
+    assert [c.outpoint for c in run.result.coins] == [f"{h(1)}:0"]
