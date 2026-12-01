@@ -1174,6 +1174,17 @@ def test_a_link_to_a_coinbase_whose_position_isnt_known_yet_blocks_372(
     assert ledger.run().unchecked == (Unchecked(mined_id, "no_transaction"),)
 
 
+def test_a_late_income_linked_to_an_unplaced_coinbase_is_a_bad_link_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A coinbase's copy shows its block time before a sync places it: an income recorded more than two
+    hours later contradicts it now, so it is `bad_link`, not waiting for the sync (#527, ADR 0041 §1)."""
+    conn, ledger = db
+    mined(conn, chain, 100, BOUGHT, positioned=False)
+    mined_id = income(conn, chain, at=BOUGHT + ALLOWED + timedelta(seconds=1))
+    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
+
+
 @pytest.mark.parametrize("txid", sorted(BIP30_OVERWRITTEN))
 def test_a_link_to_a_bip30_duplicate_coinbase_blocks_t208(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, txid: str
@@ -1877,7 +1888,7 @@ def test_a_link_to_a_txid_cached_in_two_blocks_is_a_bad_link_527(
 
 
 @pytest.mark.parametrize("whole", [True, False])
-@pytest.mark.parametrize("fault", ["a_strangers_output", "late", "another_txid"])
+@pytest.mark.parametrize("fault", ["a_strangers_output", "late", "another_txid", "over_value"])
 def test_a_link_an_unplaced_copy_already_contradicts_is_a_bad_link_527(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, fault: str, whole: bool
 ) -> None:
@@ -1904,8 +1915,9 @@ def test_a_link_an_unplaced_copy_already_contradicts_is_a_bad_link_527(
         cc.put_tx(conn, partial, 140, chain.tip)
     at = SPENT + ALLOWED if fault == "late" else SPENT
     txid = h(7) if fault == "another_txid" else None
-    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, at, 1_000, D("10.00"), txid=txid), at=AT)
-    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    sats = 1_500 if fault == "over_value" else 1_000  # the output holds 1,000
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, at, sats, D("10.00"), txid=txid), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, sats), at=AT)
     assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
 
 
