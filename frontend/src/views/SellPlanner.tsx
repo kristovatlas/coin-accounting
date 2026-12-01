@@ -72,8 +72,9 @@ function Basis({ coin, held }: { coin: Point; held: Held | null }) {
   if (held === null) return <span className="planner-basis-loading">Loading…</span>;
   if (!("coins" in held)) return <span className="planner-basis-hidden">Not shown (see the notice above)</span>;
   const parts = held.coins.get(point(coin)) ?? [];
-  // the plan doesn't say which wallet holds a coin: only coin-traced wallets' coins carry lots (the
-  // holdings agree with the plan's snapshot, #551, so a traced coin's are here)
+  // the plan doesn't say which wallet holds a coin: only coin-traced wallets' coins carry lots. The
+  // holdings read before and after the plan carry one input hash (#551), but the hash doesn't cover all
+  // the chain data the plan reads (#460), so a traced coin too may be missing from these holdings
   if (parts.length === 0)
     return (
       <span className="planner-basis-none">No lots found on this coin (only coin-traced wallets&apos; coins have them)</span>
@@ -401,8 +402,10 @@ export function SellPlanner({ session }: { session: string }) {
     setHeld(null);
     // The bases come from the holdings report on the server's today, a run apart from the plan (#551):
     // the holdings are read before and after the plan, and shown only where both carry one input hash,
-    // so nothing the figures rest on changed around the plan's snapshot. Each request starts once the one
-    // before has answered. A refusal or a blocked run shows no figures, and leaves the plan shown.
+    // so nothing the hash covers changed around the plan's snapshot (T-503; it doesn't cover all chain
+    // data, #460). Each request starts once the one before has answered; the plan is shown when it
+    // arrives, its bases once the second read agrees. A refusal or a blocked run shows no figures, and
+    // leaves the plan shown.
     const holdings = () =>
       getHoldingsToday(session).then(
         (r) => ({ ok: r }),
@@ -421,6 +424,9 @@ export function SellPlanner({ session }: { session: string }) {
       }
       return;
     }
+    if (mine !== loads.current) return;
+    // shown now, with its bases still loading (held is null): never an older load's figures against it
+    setPlan(p);
     const after = "ok" in before ? await holdings() : before;
     if (mine !== loads.current) return;
     let next: Held;
@@ -435,8 +441,6 @@ export function SellPlanner({ session }: { session: string }) {
       const warned = r.stale.length > 0 || r.automatic.length > 0 || r.late.length > 0 || r.replay_stopped !== null;
       next = { on: r.as_of, coins, warned };
     }
-    // the plan and its bases land together, so new figures are never shown against an older plan
-    setPlan(p);
     setHeld(next);
     setBusy(false);
   }, [session]);
