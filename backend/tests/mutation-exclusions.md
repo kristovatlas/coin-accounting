@@ -3,7 +3,7 @@
 Equivalent mutants from `make mutation` (mutmut 3.7.0 on `coinacct/tax/` and `coinacct/doxx/`; ENGINEERING §3.4): changes no input the code accepts can tell apart from the original, with the reason for each. Every other mutant is killed by a test.
 
 - **Runs:** three full runs on 2026-12-01 (#499).
-  - **The first:** 5,490 mutants: 5,128 killed, 9 timed out, 353 survived. 262 of the survivors are now killed by new tests (`tests/unit/tax/test_engine_kills_*.py`, `test_tax_kills_*.py`, `tests/unit/doxx/test_doxx_kills_*.py`), and 91 are listed below as equivalent.
+  - **The first:** 5,490 mutants: 5,128 killed, 9 timed out, 353 survived. 264 of the survivors are now killed by new tests (`tests/unit/tax/test_engine_kills_*.py`, `test_tax_kills_*.py`, `tests/unit/doxx/test_doxx_kills_*.py`), and 89 are listed below as equivalent (91 before review: see "Review").
   - **The second,** with those tests: 5,372 killed, 9 timed out, 109 survived. 86 of the survivors are the equivalents below; 23 the first run had counted killed. 15 of those are now killed by new tests, and 8 are equivalent ("Found by the second run").
   - **The third,** with a temporary directory per test run: 5,372 killed, 9 timed out, 109 survived: the 99 equivalents listed by then, and 10 more that both earlier runs had counted killed. 7 are now killed by new tests, and 3 were listed as equivalent ("Found by the third run").
 - **Review (PR #529):** `_fee_onto_coins__mutmut_10`, `_11` and `_13`, listed as equivalent for the outpoints the ledger builds, aren't equivalent for every outpoint the engine accepts (any with a colon). `test_a_fragment_is_named_by_the_vout_after_its_outpoints_last_colon` kills all three, which leaves 99 equivalents.
