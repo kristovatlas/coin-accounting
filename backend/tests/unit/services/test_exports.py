@@ -28,16 +28,54 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
         (engine.Allocation("7", "1", 500, D("5.50"), D("30.00"), date(2024, 1, 2), date(2025, 3, 1), True),),
     )
     given = engine.LateIdentification(
-        "8", AT, (engine.GiftGiven("8", "2", 10, D("0.10"), date(2024, 2, 2), False),), replayed=False
+        "8", AT, (engine.GiftGiven("8", "2", 10, D("0.10"), date(2024, 2, 2), False, True),), replayed=False
     )
     unknown = engine.LateIdentification(
         "9", AT, (engine.GiftGiven("9", "3", 10, D("0"), date(2024, 2, 2), True),)
     )
     moved = engine.LateIdentification(
-        "10", AT, (engine.Moved("10", "1", "1@10", "4", 20, D("0.20"), date(2024, 1, 2)),)
+        "10", AT, (engine.Moved("10", "1", "1@10", "4", 20, D("0.20"), date(2024, 1, 2), 1, ("5", "6")),)
     )
-    header, *rows = _rows((sold, given, unknown, moved))
+    # an inherited gift lot sold, with each of its Form 8949 inputs and a fee carry set, so no column
+    # can stand in for another
+    donated = engine.LateIdentification(
+        "11",
+        AT,
+        (
+            engine.Allocation(
+                "11",
+                "5",
+                30,
+                D("6.00"),
+                D("2.00"),
+                date(2023, 5, 6),
+                date(2025, 4, 1),
+                True,
+                rule="donor",
+                lot_basis=D("7.00"),
+                lot_loss_basis=D("4.00"),
+                inherited=True,
+                bought=False,
+                carried_fee=2,
+                carried_from=("x", "y"),
+            ),
+            # and a lot bought in the sale's own account
+            engine.Allocation(
+                "11", "6", 10, D("1.00"), D("0.50"), date(2025, 1, 6), date(2025, 4, 1), False, bought=True
+            ),
+        ),
+    )
+    header, *rows = _rows((sold, given, unknown, moved, donated))
     assert header[:4] == ["late_event", "identified_at", "replayed", "standing_part"]
+    assert header[-7:] == [
+        "lot_basis",
+        "lot_loss_basis",
+        "inherited",
+        "bought",
+        "carried_fee",
+        "carried_from",
+        "always_long",
+    ]
     assert rows == [
         [
             "7",
@@ -54,8 +92,10 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
             "2025-03-01",
             "long",
             "cost",
+            *("", "", "no", "no", "0", "", ""),  # its lot bases, Form 8949 inputs and fee carry (#446)
         ],
-        ["8", AT.isoformat(), "no", "gift", "2", "", "10", "0.10", "2024-02-02", "", "", "", "", ""],
+        # an inherited lot given: always long-term
+        ["8", AT.isoformat(), "no", "gift", "2", "", "10", "0.10", "2024-02-02", *([""] * 11), "yes"],
         [
             "9",
             AT.isoformat(),
@@ -71,8 +111,22 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
             "",
             "",
             "",
+            *("", "", "", "", "", "", "no"),
         ],  # basis unknown
-        ["10", AT.isoformat(), "yes", "moved", "1", "1@10", "20", "0.20", "2024-01-02", "", "4", "", "", ""],
+        # a moved part carrying a fee's basis (ADR 0043)
+        [
+            *("10", AT.isoformat(), "yes", "moved", "1", "1@10", "20", "0.20", "2024-01-02", "", "4"),
+            *([""] * 7),
+            *("1", "5;6", ""),
+        ],
+        [
+            *("11", AT.isoformat(), "yes", "allocation", "5", "", "30", "6.00", "2023-05-06", "2.00", ""),
+            *("2025-04-01", "long", "donor", "7.00", "4.00", "yes", "no", "2", "x;y", ""),
+        ],
+        [
+            *("11", AT.isoformat(), "yes", "allocation", "6", "", "10", "1.00", "2025-01-06", "0.50", ""),
+            *("2025-04-01", "short", "cost", "", "", "no", "yes", "0", "", ""),
+        ],
     ]
 
 
