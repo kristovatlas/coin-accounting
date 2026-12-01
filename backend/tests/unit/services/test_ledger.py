@@ -2062,6 +2062,51 @@ def test_a_withdrawals_links_dont_count_toward_an_overfill_before_a_sync_534(
 
 
 @pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
+def test_an_overfilling_link_names_the_first_earlier_event_whose_links_count_534(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool
+) -> None:
+    """On a 600-sat output, in order: a withdrawal links 300, buy A 400, buy B 400. The withdrawal's
+    links count for nothing (its account's lots are unknown before the run), so B over-fills it with A,
+    and the block names A, not the withdrawal (#534)."""
+    conn, ledger = db
+    _waiting_copy(conn, chain, whole, TxOut(600, WALLET_SCRIPT, KEYHASH))
+    x = ac.add_tax_account(
+        conn, "Exchange", "custodial", entity_id=ac.add_entity(conn, "An exchange", "exchange")
+    )
+    ev.add_event(conn, ev.Event("buy", x, BOUGHT, 300, D("5.00")), at=AT)
+    w = ev.add_event(conn, ev.Event("withdrawal", x, SPENT, 300, to=chain.wallet), at=AT)
+    tr.add_link(conn, w, tr.Link(h(1), 0, 300), at=AT)
+    a = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 400, D("5.00")), at=AT)
+    tr.add_link(conn, a, tr.Link(h(1), 0, 400), at=AT)
+    b = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 400, D("5.00")), at=AT)
+    tr.add_link(conn, b, tr.Link(h(1), 0, 400), at=AT)
+    assert ledger.run().unchecked == (
+        Unchecked(w, "no_transaction"),
+        Unchecked(a, "no_transaction"),
+        Unchecked(b, "bad_link", a),
+    )
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
+def test_a_withdrawal_isnt_judged_against_an_output_before_a_sync_534(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool
+) -> None:
+    """A buy links 400 of a 600-sat output, then a withdrawal from an exchange account with no lots
+    links 300: the engine takes no lots for it, so never checks its link against the output (missing
+    lots block instead). Whether it would over-fill isn't known before the run, so it waits (#534)."""
+    conn, ledger = db
+    _waiting_copy(conn, chain, whole, TxOut(600, WALLET_SCRIPT, KEYHASH))
+    x = ac.add_tax_account(
+        conn, "Exchange", "custodial", entity_id=ac.add_entity(conn, "An exchange", "exchange")
+    )
+    a = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 400, D("5.00")), at=AT)
+    tr.add_link(conn, a, tr.Link(h(1), 0, 400), at=AT)
+    w = ev.add_event(conn, ev.Event("withdrawal", x, SPENT, 300, to=chain.wallet), at=AT)
+    tr.add_link(conn, w, tr.Link(h(1), 0, 300), at=AT)
+    assert ledger.run().unchecked == (Unchecked(a, "no_transaction"), Unchecked(w, "no_transaction"))
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
 @pytest.mark.parametrize("twin", ["fits", "late"])
 def test_links_that_fit_or_a_twin_already_left_out_still_wait_for_a_sync_534(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool, twin: str

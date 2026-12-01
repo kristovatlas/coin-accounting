@@ -300,8 +300,8 @@ class Unchecked:
 
     event: int
     reason: Check
-    # the other stored event a chain-order block names, or the first one linking an output that a
-    # `bad_link` over-fills with it (#534)
+    # the other stored event a chain-order block names, or, for a `bad_link` that over-fills an output
+    # with earlier events' links, the first of those events (#534): the wrong link may be another of them
     other: int | None = None
     other_txid: str | None = (
         None  # or the transaction no event names (received, or unnamed) that pushed a `chain_date` block
@@ -457,7 +457,8 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
     This judges one event's links. `traced_wallets` then judges a waiting link against every other
     link to the same copy, so what is known already contradicts it across events too (#534): a link that,
     with the links before it in the engine's order, claims more of an output than it holds is `bad_link`,
-    naming the first event before it (the earlier links still wait, as the engine takes them once the
+    naming the first earlier event whose links count (the wrong link may be another; the earlier links
+    still wait, as the engine takes them once the
     copy is placed; only an acquisition's earlier links count, none on identical outputs), and links to
     identical outputs are `identical_outputs` unless one acquisition links them all (`_overfilled`,
     `_identical`). A link to a coin already spent is the engine's, once the copy is placed, since only
@@ -1517,7 +1518,7 @@ def _waiting(
     known already contradicts them across events, or they still wait (`no_transaction`).
     `identical_outputs`: `_identical`, over `known`; such an arrival never reaches the engine, so it
     holds none of an output for the over-fill check. `bad_link`: with the links before it, it over-fills
-    an output (`_overfilled`), naming the first event before it that links that output. A usable copy
+    an output (`_overfilled`), naming the first earlier event whose links count toward it. A usable copy
     and a waiting one never share a txid, so only waiting links meet here: the usable ones' over-fill
     is the engine's."""
     # an arrival in `same` never reaches the engine, so it holds none of any output for the links after it
@@ -1541,13 +1542,21 @@ def _overfilled(
     arrival that over-fills one output takes none of its links' sats, so the links after it are judged
     without it: the engine blocks just those once the copy is placed, and the first, correct link isn't
     taken for a wrong one (#534, #527). A withdrawal or self-transfer holds only the lots its account
-    has, so its links count for nothing here: the sats held are a floor, and a link over-fills only when
-    the engine is sure to block it; one that might fit waits for the sync. The caller checked each vout
-    is its transaction's."""
+    has, and one from an account without lots never reaches the engine's link check, so it is neither
+    counted nor judged here: the sats held are a floor, and a link over-fills only when
+    the links certainly over-fill the output, so the engine blocks it once the copy is placed, if its
+    wallet is still traced then (a placed copy can leave it out for another reason); one that might fit
+    waits for the sync. The caller checked each vout is its transaction's."""
     held: dict[tuple[str, int], int] = {}
     first: dict[tuple[str, int], int] = {}
     out: dict[int, int | None] = {}
     for event_id in sorted(arrivals, key=lambda i: (by_id[i].at, i)):
+        # a move's links hold only the lots its account has (a shortfall leaves the rest unlinked,
+        # blocking), and a move from an account with no lots never reaches the engine's link check: what
+        # it holds, or whether it is judged at all, isn't known before the run, so only an acquisition
+        # counts toward an output, or is judged against it
+        if by_id[event_id].kind not in ACQUISITIONS:
+            continue
         tx, links = arrivals[event_id]
         keys = [(tx.txid, h.link.vout) for h in links]
         over = [
@@ -1559,10 +1568,8 @@ def _overfilled(
             out[event_id] = first.get(over[0])  # none: a link alone over its value (`_link_block`'s)
             continue
         for k, h in zip(keys, links, strict=True):
-            # a move's links hold only the lots its account has (a shortfall leaves the rest unlinked,
-            # blocking): what it holds isn't known before the run, so only an acquisition's count
-            held[k] = held.get(k, 0) + (h.link.sats if by_id[event_id].kind in ACQUISITIONS else 0)
-            first.setdefault(k, event_id)
+            held[k] = held.get(k, 0) + h.link.sats
+            first.setdefault(k, event_id)  # the first event whose links count toward it
     return out
 
 
