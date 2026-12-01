@@ -16,7 +16,7 @@ import pytest
 from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet
+from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet, run_upto
 from coinacct.storage import accounts as ac
 from coinacct.storage import block_times
 from coinacct.storage import chain_cache as cc
@@ -160,6 +160,32 @@ def test_a_spend_of_a_coin_that_drew_from_the_pool_is_traced_adr0041(
     assert run.blocking == ()
     assert [a.lot for a in run.result.allocations] == [str(buy)]
     assert coin == f"{h(50)}:0"
+
+
+def test_holdings_as_of_a_date_take_a_received_coins_draws_from_its_block_466(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """`run_upto`, which the holdings report runs: a cut-off before the coin's block leaves it out, with no
+    draws; from its block's date on, it has drawn the pool's lot; once a spend of it has run, the lot holds
+    what the spend left (the coin's 1,000 sats less the 600 spent and the 10-sat fee, with the change's
+    390 back on a coin, and the pool's other 4,000)."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    buy = pool(chain)
+    coin = receive(chain, sats=1_000)
+    chain.spend(prevout=Outpoint(h(50), 0))
+    run = ledger.run()
+    assert run.blocking == ()
+    before = run_upto(run, ARRIVED.date() - timedelta(days=1))
+    assert (received(run)[0].on, before.draws, before.coins) == (ARRIVED.date(), (), ())
+    assert [(lot.id, lot.sats) for lot in before.holdings] == [(str(buy), 5_000)]
+    on = run_upto(run, ARRIVED.date())
+    assert [(d.received, d.lot, d.sats) for d in on.draws] == [(f"rx{coin}", str(buy), 1_000)]
+    assert sum(lot.sats for lot in on.holdings) == 5_000  # drawn onto the coin, still held
+    after = run_upto(run, SPENT.date())
+    assert sum(lot.sats for lot in after.holdings) == 4_390
+    assert {lot.id.split("@")[0] for lot in after.holdings} == {str(buy)}
+    assert after.holdings == run.result.holdings  # the whole run, cut off after its last event
 
 
 def test_coins_the_wallet_doesnt_receive_from_outside_arent_passed_adr0041(
