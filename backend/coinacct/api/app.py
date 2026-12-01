@@ -1293,6 +1293,9 @@ def _opening_differs(d: report_service.OpeningDiffers) -> dict[str, Any]:
         "replaced_sats": d.replaced_sats,
         "replaced_basis": _usd(d.replaced_basis),
         "replaced_loss_basis": _usd(d.replaced_loss_basis),
+        "unknown": d.unknown,  # a replaced lot's basis was unknown: only the sats are compared
+        "fifo": None if d.fifo is None else d.fifo.isoformat(),  # the date the lots reached the user
+        "gift": d.gift,
     }
 
 

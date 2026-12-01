@@ -323,7 +323,8 @@ def _lot_shape(e: Event) -> tuple[object, ...]:
     many sats (a buy's fee comes off the sats credited, ADR 0043); an opening allocation's, which lots it
     makes (`<id>@<n>`), with what sats and from when."""
     lots = tuple((p.sats, p.acquired, p.received, p.always_long) for p in e.lots)
-    return (e.kind, e.account, e.to, e.at, e.sats, e.fee_sats, e.missing_basis, e.missing_acquired, lots)
+    at = None if e.kind == OPENING else e.at  # an opening's lots don't depend on when it was attested
+    return (e.kind, e.account, e.to, at, e.sats, e.fee_sats, e.missing_basis, e.missing_acquired, lots)
 
 
 def _check_choice(event: Event, choices: tuple[Choice, ...]) -> None:
@@ -341,8 +342,9 @@ def _check_choice(event: Event, choices: tuple[Choice, ...]) -> None:
 def _named_by_others(conn: sqlite3.Connection, event_id: int) -> bool:
     """Whether another event's choice names a lot `event_id` made or moved: its id as any segment of the
     engine's lot id (`<id>`, `<id>@…`, `…@<id>`, `…@<id>@…`, `…@<id>#<vout>`), as `services/` names lots."""
+    openings = {i for (i,) in conn.execute("SELECT id FROM event WHERE kind = ?", (OPENING,))}
     lots = conn.execute("SELECT lot FROM identification WHERE event_id != ?", (event_id,))
-    return any(event_id in _events_named(lot) for (lot,) in lots)
+    return any(event_id in _events_named(lot, openings) for (lot,) in lots)
 
 
 _EVENT_ID: Final = re.compile(r"[1-9][0-9]{0,18}")
@@ -360,12 +362,16 @@ def _origin(lot: str) -> int | None:
     return int(first)
 
 
-def _events_named(lot: str) -> set[int]:
+def _events_named(lot: str, openings: frozenset[int] | set[int] = frozenset()) -> set[int]:
     """Every event id a lot id may name, as any `@` segment before a `#<vout>`: the lot's origin and the
-    movements it went through (`<id>@<move>…`). A later all-digit segment can also be a part's index (an
-    opening allocation's `<id>@<n>`), so this errs towards protecting an event, never away from it."""
+    movements it went through (`<id>@<move>…`). After an opening allocation's id (one of `openings`) the
+    next segment is its part's number (`<id>@<n>`), not an event; any other all-digit segment may be a
+    movement, so this errs towards protecting an event, never away from it."""
     parts = lot.split("#", 1)[0].split("@")
-    return {int(p) for p in parts if _EVENT_ID.fullmatch(p) and int(p) <= 2**63 - 1}
+    ids = [int(p) if _EVENT_ID.fullmatch(p) and int(p) <= 2**63 - 1 else None for p in parts]
+    if len(ids) > 1 and ids[0] is not None and ids[0] in openings:
+        ids[1] = None
+    return {i for i in ids if i is not None}
 
 
 def events(conn: sqlite3.Connection) -> list[Stored]:
@@ -373,11 +379,14 @@ def events(conn: sqlite3.Connection) -> list[Stored]:
     rows = conn.execute(_SELECT_ALL).fetchall()
     methods: dict[int, str] = {}
     lots: dict[int, list[tuple[Any, ...]]] = {}
-    if any(r[1] == OPENING for r in rows):  # the tables are m0021's
+    if _has_openings(conn):  # every event, so rows left on another kind are refused (T-408)
         methods = dict(conn.execute("SELECT event_id, method FROM opening_allocation").fetchall())
         sql = f"SELECT event_id, {_LOT_COLUMNS} FROM opening_lot ORDER BY event_id, n"  # noqa: S608
         for r in conn.execute(sql):
             lots.setdefault(r[0], []).append(r[1:])
+        if not (methods.keys() | lots.keys()) <= {r[0] for r in rows}:  # rows of no stored event
+            with _damaged():
+                raise EventError("damaged")
     return [Stored(r[0], _event(r[1:], methods.get(r[0]), lots.get(r[0], []))) for r in rows]
 
 
@@ -511,11 +520,17 @@ def _read(conn: sqlite3.Connection, event_id: int) -> Event:
     row = conn.execute(_SELECT_ONE, (event_id,)).fetchone()
     if row is None:
         raise EventNotFound("no such event")
-    if row[0] != OPENING:
+    if not _has_openings(conn):  # a schema before m0021's, as some upgrades write through
         return _event(row)
     method = conn.execute("SELECT method FROM opening_allocation WHERE event_id = ?", (event_id,)).fetchone()
     sql = f"SELECT {_LOT_COLUMNS} FROM opening_lot WHERE event_id = ? ORDER BY n"  # noqa: S608
     return _event(row, None if method is None else method[0], conn.execute(sql, (event_id,)).fetchall())
+
+
+def _has_openings(conn: sqlite3.Connection) -> bool:
+    """Whether the user DB has m0021's opening allocation tables: always, once migrated."""
+    sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'opening_lot'"
+    return conn.execute(sql).fetchone() is not None
 
 
 def _check_fee(e: Event) -> None:

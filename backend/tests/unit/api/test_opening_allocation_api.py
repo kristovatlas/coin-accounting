@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from .asgi import call
-from .test_reports_api import ROUTES, World
+from .test_reports_api import EXCHANGE_SCRIPT, ROUTES, World
 
 LOTS: list[dict[str, Any]] = [
     {"sats": 600, "basis": "4.00", "acquired": "2020-06-01"},
@@ -153,6 +153,11 @@ def test_the_audit_trail_shows_the_lots_it_replaced_and_made_adr0008(world: Worl
         ("2022-06-01", 400, 0),
         ("2024-01-02", 0, 1_000),
     }
+    assert {(d["gift"], d["unknown"], d["fifo"]) for d in out["opening_differs"]} == {
+        (False, False, "2020-06-01"),
+        (True, False, "2023-01-01"),  # a gift reaches the user when received
+        (False, False, "2024-01-02"),
+    }
     form = world.get("/api/reports/8949?year=2025").json()
     assert "blocked" not in form
 
@@ -180,11 +185,39 @@ def test_allocating_more_sats_than_the_account_held_blocks_every_report_t509(wor
 def test_allocating_more_basis_than_was_replaced_blocks_every_report(world: World) -> None:
     world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="9.00")
     opening(world, "2025-01-03T12:00:00Z")
-    blocked = world.get(ROUTES[0]).json()["blocked"]
-    assert {
-        "kind": "opening_basis_added",
-        "allocated": "10.00",
-        "replaced": "9.00",
-        "allocated_loss_side": "9.00",
-        "replaced_loss_side": "9.00",
-    } in blocked
+    for route in ROUTES:
+        assert {
+            "kind": "opening_basis_added",
+            "allocated": "10.00",
+            "replaced": "9.00",
+            "allocated_loss_side": "9.00",
+            "replaced_loss_side": "9.00",
+        } in world.get(route).json()["blocked"], route
+
+
+def test_a_coin_traced_wallet_s_allocation_blocks_as_not_supported_yet_adr0041(world: World) -> None:
+    """Not as a spend without a txid, whose remedy (enter the txid) storage would refuse."""
+    world.buy("2024-01-02T12:00:00+00:00", 1_000, "10.00")
+    lots = [{"sats": 1_000, "basis": "10.00", "acquired": "2024-01-02"}]
+    body = {"usd": "10.00", "method": "by wallet", "lots": lots}
+    event = world.add("opening_allocation_2025", world.wallet, "2025-01-03T12:00:00Z", 1_000, **body)
+    for route in ROUTES:
+        blocked = world.get(route).json()["blocked"]
+        assert {"kind": "untraced", "event": event, "reason": "opening_allocation"} in blocked, route
+        assert not any(b.get("reason") in ("no_txid", "no_transaction") for b in blocked), (route, blocked)
+
+
+def test_a_chain_event_at_its_attested_moment_doesn_t_cross_it_adr0046(world: World) -> None:
+    """It runs on 2025-01-01, so a deposit into its account at the moment the user attests to (or a
+    moment pushed past it) passes no event of that account."""
+    world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    _, coin = world.buy("2024-03-01T12:00:00+00:00", 500, "5.00")
+    sent = world.spend_tx("2025-02-01T12:00:00+00:00", [coin], 500, to=EXCHANGE_SCRIPT)
+    world.add("deposit", world.wallet, "2025-02-01T12:00:00Z", 500, to=world.exchange, txid=sent)
+    lots = [{"sats": 1_000, "basis": "10.00", "acquired": "2024-01-02"}]
+    body = {"usd": "10.00", "method": "by account", "lots": lots}
+    event = world.add("opening_allocation_2025", world.exchange, "2025-02-01T12:00:00Z", 1_000, **body)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert "blocked" not in out, out.get("blocked")
+    (late,) = out["opening_late"]  # made at the deposit's moment, not before it (T-508)
+    assert late["event"] == event
