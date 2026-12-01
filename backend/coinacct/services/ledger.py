@@ -424,13 +424,13 @@ def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
 
 
 def _usable(chain: Chain, txid: str) -> Tx | None:
-    """The one cached copy of a transaction read only for its outputs, block time and place, or None. A
-    coinbase counts as it is cached: a miner's reward has no spent outputs to fetch, so its copy is never
-    whole (#372). It counts only once its position is known, which is checked to be its block's first
-    (`chain_cache.place`): the inputs a whole copy shows aren't there to vouch for it, and the next sync
-    fetches the position."""
+    """The one cached copy of a transaction, once its position in its block is known, or None. Until the
+    next sync fetches the position, a copy can't be ordered against the wallet's other transactions, so
+    whatever relies on it blocks (ADR 0046 §5, #524). It must be whole, or a coinbase: a miner's reward
+    has no spent outputs to fetch, so its copy is never whole (#372), and its position is checked to be
+    its block's first (`chain_cache.place`), since there are no inputs to vouch for it."""
     copies = chain.txs.get(txid, ())
-    if len(copies) != 1 or not (copies[0].whole or (copies[0].coinbase and txid in chain.places)):
+    if len(copies) != 1 or txid not in chain.places or not (copies[0].whole or copies[0].coinbase):
         return None
     return copies[0]
 
