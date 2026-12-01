@@ -341,31 +341,75 @@ _DIFFERS_COLUMNS: dict[str, str] = {
     "replaced_loss_basis": "replaced_loss_basis",
 }
 _POOL_COLUMNS: dict[str, str] = {"account": "pool_account", "lot": "pool_lot", "sats": "sats"}
+# the trail's top-level keys: each list has its own CSV part, compared above and below; the rest are
+# the envelope's, compared row by row with the envelope part (`_envelope_rows`)
 _TRAIL_KEYS = {
-    "movements": 0,  # the lot parts
-    "opening_differs": 1,
-    "pool": 2,
-    "not_recorded": 3,
-    "late": 4,
-    # the envelope's part (its own tests compare it): the year is the export's parameter
-    **dict.fromkeys(
-        (
-            "tax_year",
-            "replay_stopped",
-            "positions",
-            "stale",
-            "automatic",
-            "opening_late",
-            "app_version",
-            "ruleset",
-            "settings",
-            "input_hash",
-            "input_hash_format",
-            "unsupported",
-        ),
-        5,
-    ),
+    "movements",
+    "opening_differs",
+    "pool",
+    "not_recorded",
+    "late",
+    "tax_year",
+    "replay_stopped",
+    "positions",
+    "stale",
+    "automatic",
+    "opening_late",
+    "app_version",
+    "ruleset",
+    "settings",
+    "input_hash",
+    "input_hash_format",
+    "unsupported",
 }
+
+
+def _stopped_at(stopped: int | dict[str, str]) -> str:
+    """The JSON's name for where a replay stopped, or what set a deadline, as the CSV writes it."""
+    if isinstance(stopped, int):
+        return f"event {stopped}"
+    if "outpoint" in stopped:
+        return f"received coin {stopped['outpoint']}"
+    return f"transaction {stopped['transaction']}"
+
+
+def _envelope_rows(trail: dict[str, Any]) -> list[list[str]]:
+    """The envelope part the JSON trail's envelope keys make, in the CSV's order."""
+    yes = {True: "yes", False: "no"}
+    settings = trail["settings"]
+    rows = [
+        ["tax_year", str(trail["tax_year"])],
+        ["app_version", trail["app_version"]],
+        ["ruleset", trail["ruleset"]],
+        ["input_hash", trail["input_hash"]],
+        ["input_hash_format", str(trail["input_hash_format"])],
+        ["time_zone", settings["time_zone"]],
+        ["confirmations", str(settings["confirmations"])],
+    ]
+    rows += [
+        [
+            f"account {a['id']}",
+            f"kind={a['kind']}; standing_method={a['standing_method'] or 'none'};"
+            f" automatic={yes[a['automatic']]}; issues_1099da={yes[a['issues_1099da']]}",
+        ]
+        for a in settings["accounts"]
+    ]
+    rows += [["position", p] for p in trail["positions"]]
+    rows += [["stale_choice", f"event {s['event']}: {s['warning']}"] for s in trail["stale"]]
+    if trail["replay_stopped"] is not None:
+        rows.append(["late_choice_replay_stopped_at", _stopped_at(trail["replay_stopped"])])
+    rows += [["late_choice", f"event {late['event']}"] for late in trail["late"]]
+    for w in trail["opening_late"]:
+        first = "the 2025 return's due date" if w["first"] is None else _stopped_at(w["first"])
+        rows.append(
+            [
+                "opening_late",
+                f"event {w['event']}: recorded {w['recorded_at']}, deadline {w['deadline']} ({first})",
+            ]
+        )
+    rows += [["automatic_unused_choice", f"event {i}"] for i in trail["automatic"]]
+    rows += [["unsupported", u] for u in trail["unsupported"]]
+    return rows
 
 
 def _same_list(items: list[dict[str, Any]], part: list[list[str]], columns: dict[str, str]) -> None:
@@ -445,10 +489,12 @@ def _every_json_field_has_a_column(trail: dict[str, Any], parts: list[list[list[
                 assert row[_LATE_COLUMNS[key]] == _cell(key, warning[key]), (key, warning, row)
             _same_part(_STANDING_COLUMNS, part, row)
     assert next(late_rows, None) is None
-    assert set(trail) == set(_TRAIL_KEYS), set(trail) ^ set(_TRAIL_KEYS)  # each top-level key has a home
+    assert set(trail) == _TRAIL_KEYS, set(trail) ^ _TRAIL_KEYS  # a new top-level key fails here
     _same_list(trail["opening_differs"], parts[1], _DIFFERS_COLUMNS)
     _same_list(trail["pool"], parts[2], _POOL_COLUMNS)
-    assert [row[0] for row in parts[3][1:]] == trail["not_recorded"]
+    assert parts[3] == [["not_recorded"], *([line] for line in trail["not_recorded"])]
+    assert parts[5] == [["field", "value"], *_envelope_rows(trail)]  # every row, in order
+    assert len(parts) == 6
 
 
 _LATE = [
