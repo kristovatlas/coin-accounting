@@ -135,7 +135,7 @@ export function Events({ session }: { session: string }) {
     if (kind === "gift_in" && (!USD.test(fmv.trim()) || donorDate === ""))
       return setError("Enter the gift's USD value and when the donor acquired it.");
     // the on-chain transaction the event was, if any: every event leaving a coin-traced wallet (a sale, spend,
-    // gift given, deposit, withdrawal or self-transfer) must name it, so its lots follow the coins (ADR 0041)
+    // gift given, deposit or self-transfer) must name it, so its lots follow the coins (ADR 0041)
     const tx = txid.trim().toLowerCase();
     if (tx !== "" && !TXID.test(tx)) return setError("A transaction id is 64 hex characters.");
     // sent only with a kind that has a USD amount; a hidden one left from another kind is ignored
@@ -293,8 +293,8 @@ export function Events({ session }: { session: string }) {
             autoComplete="off"
             id="event-valuation-source"
             spellCheck={false}
-            aria-label={kind === "gift_in" ? "Where the gift's USD value comes from (optional)" : "Where the USD value comes from (optional)"}
-            placeholder={kind === "gift_in" ? "Gift value's source (optional)" : "USD value's source (optional)"}
+            aria-label={kind === "gift_in" ? "Source of the USD value at the gift (optional)" : "Where the USD value comes from (optional)"}
+            placeholder={kind === "gift_in" ? "Source of the value at the gift (optional)" : "USD value's source (optional)"}
             value={valuationSource}
             onChange={(e) => setValuationSource(e.target.value)}
           />

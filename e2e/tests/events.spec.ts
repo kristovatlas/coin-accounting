@@ -84,13 +84,15 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await expect(page.locator("#events-error")).toHaveText("A transaction id is 64 hex characters.");
     await expect(rows).toHaveCount(1);
     const spendTxid = "ab".repeat(32); // synthetic
-    await page.locator("#event-txid").fill(spendTxid.toUpperCase());
+    await page.locator("#event-txid").fill(`  ${spendTxid.toUpperCase()} `); // trimmed, too
     // the API's limit is 200 characters: 201 is refused before anything is sent
     await page.locator("#event-valuation-source").fill("x".repeat(201));
     await page.locator("#event-add").click();
     await expect(page.locator("#events-error")).toHaveText("Keep the valuation source to 200 characters or fewer.");
     await expect(rows).toHaveCount(1);
-    await page.locator("#event-valuation-source").fill("Coin Metrics daily close");
+    // counted in characters, as the API counts them: 200 outside the BMP (400 UTF-16 units) are taken
+    const astral = "\u{1D7D9}".repeat(200);
+    await page.locator("#event-valuation-source").fill(astral);
     await page.locator("#event-add").click();
     await expect(rows).toHaveCount(2);
     await expect(rows.filter({ hasText: "Spend" }).locator(".txid")).toHaveText(spendTxid);
@@ -108,7 +110,7 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await expect(rows).toHaveCount(3);
     expect(await storedFields(page)).toEqual([
       ["buy", null, null],
-      ["spend", spendTxid, "Coin Metrics daily close"],
+      ["spend", spendTxid, astral],
       ["gift_out", null, null],
     ]);
     await expect(rows.filter({ hasText: "Spend" }).locator(".choose")).toHaveCount(0);
