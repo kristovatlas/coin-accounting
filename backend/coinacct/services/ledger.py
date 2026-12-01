@@ -1150,7 +1150,8 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
     and leaves the arrival's wallet out, where the user's override of its coin's block time no longer
     holds (`override_stale`), the arrival's tax date in the user's zone isn't its coin's start's
     (`arrival_date`: a later one, §3; an earlier one, under a later override across midnight, too, since it
-    would run at its coin's start after events dated the next day, which the engine refuses, #486), or it
+    would run at its coin's start after events dated the next day, which the engine refuses, #486; 2b
+    moves an arrival "only where nothing else is reordered and no date changes"), or it
     would reorder the arrival against another off-chain event of its accounts recorded between the
     coin's start and the arrival's own time, both included, or against another move from its source
     account (`_passes`; both `arrival_order`, naming the other event). Chain events are checked once
@@ -1184,7 +1185,8 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
         if _stale_override(tx, chain):  # its coin's start would silently drop the user's override
             blocks.add(Unchecked(event_id, "override_stale"), wallet)
             continue
-        # either way: an earlier date would put it after the next date's events (#486)
+        # a later date (§3), or an earlier one (#486: under a later override across midnight it would
+        # run after events dated the next day, which the engine refuses)
         if e.at.astimezone(chain.zone).date() != place.start.astimezone(chain.zone).date():
             blocks.add(Unchecked(event_id, "arrival_date"), wallet)
             continue

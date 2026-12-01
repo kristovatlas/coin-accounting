@@ -1,7 +1,8 @@
 """ADR 0046 §3's move: an allowed linked arrival recorded after its coin's block time runs just before
 its coin's transaction, with its own tax date and the earlier of its two times as its recorded time;
-it blocks where its tax date is later than its coin's, or the move would reorder it against another
-event of its accounts (THREAT_MODEL T-508, T-501)."""
+it blocks where its tax date isn't its coin's start's (a later one, §3; an earlier one under a later
+override across midnight, #486), or the move would reorder it against another event of its accounts
+(THREAT_MODEL T-508, T-501)."""
 
 from __future__ import annotations
 
