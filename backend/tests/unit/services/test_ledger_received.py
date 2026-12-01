@@ -711,6 +711,28 @@ def test_an_override_sets_a_received_coins_tax_date_not_its_tracking_test_adr004
     assert (r.on, r.at, r.place) == (override.date(), override, ChainPlace(120, 1, ARRIVED, override))
 
 
+def test_the_run_carries_coin_tracings_change_log_from_its_snapshot_t503(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §5: a link added and removed again leaves no link, but its two log rows are in the run,
+    for the report's input hash."""
+    conn, ledger = db
+    before = ledger.run().tracing_log
+    receive(chain, sats=3_000)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), 2_000, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+    tr.remove_link(conn, buy, h(50), 0, at=AT)
+    after = ledger.run().tracing_log
+    assert after[: len(before)] == before
+    assert [(r.kind, r.subject.startswith(f"{buy}:")) for r in after[len(before) :]] == [
+        ("lot_link", True),
+        ("lot_link", True),
+    ]
+    assert after[-1].after == "null"
+
+
 def test_the_part_of_a_coin_its_link_doesnt_cover_draws_from_the_pool_before_the_tracking_start_293(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
