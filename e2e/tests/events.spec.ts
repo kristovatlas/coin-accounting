@@ -83,6 +83,18 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await page.locator("#event-add").click();
     await expect(page.locator("#events-error")).toHaveText("A transaction id is 64 hex characters.");
     await expect(rows).toHaveCount(1);
+    // the form's own check, not only the API's: 64 characters that aren't hex, and 63 or 65 hex ones (#515).
+    // Before each, a good txid with an over-long source shows another refusal, so each is seen afresh.
+    for (const bad of ["g".repeat(64), "a".repeat(63), "a".repeat(65)]) {
+      await page.locator("#event-txid").fill("ef".repeat(32));
+      await page.locator("#event-valuation-source").fill("x".repeat(201));
+      await page.locator("#event-add").click();
+      await expect(page.locator("#events-error")).toHaveText("Keep the valuation source to 200 characters or fewer.");
+      await page.locator("#event-txid").fill(bad);
+      await page.locator("#event-add").click();
+      await expect(page.locator("#events-error"), bad).toHaveText("A transaction id is 64 hex characters.");
+      await expect(rows).toHaveCount(1);
+    }
     const spendTxid = "ab".repeat(32); // synthetic
     await page.locator("#event-txid").fill(`  ${spendTxid.toUpperCase()} `); // trimmed, too
     // the API's limit is 200 characters: 201 is refused before anything is sent
@@ -106,12 +118,15 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await expect(page.locator("#event-valuation-source")).toHaveCount(0);
     await page.locator("#event-at").fill("2025-03-02T09:00");
     await page.locator("#event-btc").fill("0.0001");
+    // a leaving event with no USD amount still names its transaction (ADR 0041; #515)
+    const giftTxid = "cd".repeat(32); // synthetic
+    await page.locator("#event-txid").fill(giftTxid);
     await page.locator("#event-add").click();
     await expect(rows).toHaveCount(3);
     expect(await storedFields(page)).toEqual([
       ["buy", null, null],
       ["spend", spendTxid, astral],
-      ["gift_out", null, null],
+      ["gift_out", giftTxid, null],
     ]);
     await expect(rows.filter({ hasText: "Spend" }).locator(".choose")).toHaveCount(0);
     for (const kind of ["Gift given", "Spend", "Buy (exchange)"]) {
