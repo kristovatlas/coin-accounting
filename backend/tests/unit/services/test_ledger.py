@@ -2749,9 +2749,9 @@ def _identical_twins(conn: sqlite3.Connection, chain: Chain, txid: str = h(1)) -
 def test_a_self_transfer_into_an_untraced_wallet_isnt_a_reason_its_source_is_left_out_545(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """A self-transfer into a `specific` wallet blocks (`other_method`) but leaves its source traced: when
-    a spend the sync hasn't cached then leaves the source out, that is the only reason, so its links
-    are judged (#545)."""
+    """A self-transfer into a `specific` wallet blocks (`other_method`) but leaves its source traced. Its
+    transaction, and a spend's, aren't cached yet, so the source is left out only until a sync
+    (`no_transaction`): `other_method` isn't among the reasons, so its links are judged (#545)."""
     conn, ledger = db
     judged = _identical_twins(conn, chain)
     conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (chain.other,))
@@ -2770,18 +2770,29 @@ def test_a_self_transfer_into_an_untraced_wallet_isnt_a_reason_its_source_is_lef
     }
 
 
+@pytest.mark.parametrize("case", ["named_coinbase", "bip30_uncached", "unnamed_coinbase"])
 def test_a_spend_no_sync_can_settle_isnt_left_out_until_a_sync_545(
-    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, case: str
 ) -> None:
-    """A spend naming a cached coinbase: a coinbase's copy is never whole, so no sync settles it, and the
-    wallet's links aren't judged (#545)."""
+    """A spend in a coinbase: a coinbase's copy is never whole, so no sync settles it, and the wallet's
+    links aren't judged (#545). A spend event naming a cached coinbase, or one of BIP30's duplicate
+    txids (each a coinbase's) before any copy is cached, or a spend no event records whose transaction
+    the cache holds as a coinbase."""
     conn, ledger = db
     judged = _identical_twins(conn, chain)
-    mined(conn, chain, 50, SPENT - timedelta(days=30), txid=h(8))
+    txid = sorted(BIP30_OVERWRITTEN)[0] if case == "bip30_uncached" else h(8)
+    if case != "bip30_uncached":
+        mined(conn, chain, 50, SPENT - timedelta(days=30), txid=txid)
     later = SPENT + timedelta(hours=1)
-    spend = ev.add_event(conn, ev.Event("spend", chain.wallet, later, 100, D("1.00"), txid=h(8)), at=AT)
+    if case == "unnamed_coinbase":
+        row = cc.Activity("spend", WALLET_SCRIPT, txid, 0, 1_000, h(10_050), 50, Outpoint(h(97), 0))
+        cc.put_activity(conn, [row], chain.tip)
+        named: Unchecked | UncheckedCoin = UncheckedCoin(chain.wallet, txid, "no_transaction", spends=True)
+    else:
+        spend = ev.add_event(conn, ev.Event("spend", chain.wallet, later, 100, D("1.00"), txid=txid), at=AT)
+        named = Unchecked(spend, "no_transaction")
     unchecked = ledger.run().unchecked
-    assert Unchecked(spend, "no_transaction") in unchecked
+    assert named in unchecked  # what leaves the wallet out
     assert not judged & set(unchecked)
 
 
@@ -2833,7 +2844,7 @@ def test_a_wallet_left_out_for_a_spend_and_a_reason_the_user_fixes_isnt_judged_5
     assert not judged & set(unchecked)
 
 
-@pytest.mark.parametrize("named_by", ["spend", "receipt"])
+@pytest.mark.parametrize("named_by", ["spend", "receipt", "unnamed"])
 def test_a_transaction_cached_twice_isnt_left_out_until_a_sync_545(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, named_by: str
 ) -> None:
@@ -2849,14 +2860,17 @@ def test_a_transaction_cached_twice_isnt_left_out_until_a_sync_545(
     spend = 0
     if named_by == "spend":
         spend = ev.add_event(conn, ev.Event("spend", chain.wallet, later, 100, D("1.00"), txid=h(8)), at=AT)
-    else:
+    elif named_by == "receipt":
         row = cc.Activity("receive", WALLET_SCRIPT, h(8), 0, 1_900, h(10_150), 150)
+        cc.put_activity(conn, [row], chain.tip)
+    else:  # a spend of the wallet's coin no event records
+        row = cc.Activity("spend", WALLET_SCRIPT, h(8), 0, 2_000, h(10_150), 150, Outpoint(h(97), 0))
         cc.put_activity(conn, [row], chain.tip)
     unchecked = ledger.run().unchecked
     named = (
         Unchecked(spend, "no_transaction")
         if named_by == "spend"
-        else UncheckedCoin(chain.wallet, h(8), "no_transaction")
+        else UncheckedCoin(chain.wallet, h(8), "no_transaction", spends=named_by == "unnamed")
     )
     assert named in unchecked  # what leaves the wallet out
     assert not judged & set(unchecked)

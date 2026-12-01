@@ -445,36 +445,36 @@ def _link_check(
     chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int
 ) -> Check | Literal["over_value"]:
     """Why an arrival's links were left out (#527): `bad_link` when the cache contradicts them already, or
-    no sync can settle them; `no_transaction` while the next sync still can, as for a spend. - `bad_link`:
-    one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in more than one
-    block (only BIP30's duplicates are, so the cache is damaged); a copy, whole or not, whose outputs or
-    block time contradict the links (`_coins`), or whose output a link claims more sats of than it holds;
-    a placed whole copy or coinbase (a traced spend's, `_place`, since its outputs hold that spend's
-    lots). - `no_transaction`: the transaction isn't cached yet, or its copy isn't whole (nor a coinbase)
-    yet, or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or
-    the node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
-    wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend is
-    traced: if its wallet stays out of tracing, the link may stand, so it waits. This judges one event's
-    links. `traced_wallets` then judges a waiting link against every other link to the same copy, so what
-    is known already contradicts it across events too (#534): a link that, with the links before it in the
-    engine's order, claims more of an output than it holds is `bad_link`, naming the first earlier event
-    whose links count (the wrong link may be another), while the earlier links still wait, as the engine
-    takes them once the copy is placed; and links to identical outputs are `identical_outputs` unless one
-    acquisition links them all (`_identical`). The over-fill check (`_overfilled`) runs only on a wallet's
-    arrivals on a transaction no withdrawal into that wallet links, and leaves out the links on identical
-    outputs and those over an output's value, which hold none of it in the engine; such a link
-    (`over_value` here, `bad_link` in `_arrivals`) is judged with the waiting ones, so that one of
-    identical outputs is `identical_outputs`, as once placed (#539). Not when a wallet may spend in its
-    transaction (a stored leaving event of a self-custody wallet names it, or the sync saw it spend a
-    wallet's coin; `_arrivals`): its outputs' links are `bad_link` once it is placed if that spend is
-    traced, so the link stays `bad_link`, its twin waiting. That errs to the old verdict: if the spend
-    isn't traced then, both are `identical_outputs`; and a spend the sync hasn't seen yet (a wallet's scan
-    short of the block) can turn them `bad_link` once it is. Only the reason shown changes; every one
-    blocks. A link to a coin already spent is the engine's, once the copy is placed, since only then is it
-    known which came first. These verdicts are the cached copy's: a reorg that moves the transaction
-    before it is placed may change them, and it puts the txid in the review queue, which blocks reports
-    while it is there (`Run.reorged` for a stored event's txid, `Run.reorged_txids` for another's;
-    clearing it is #359; #540)."""
+    no sync can settle them; `no_transaction` while the next sync still can, as for a spend.
+    - `bad_link`: one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in
+      more than one block (only BIP30's duplicates are, so the cache is damaged); a copy, whole or not,
+      whose outputs or block time contradict the links (`_coins`), or whose output a link claims more
+      sats of than it holds; a placed whole copy or coinbase
+      (a traced spend's, `_place`, since its outputs hold that spend's lots).
+    - `no_transaction`: the transaction isn't cached yet, or its copy isn't whole (nor a coinbase) yet,
+      or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or the
+      node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
+      wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
+      is traced: if its wallet stays out of tracing, the link may stand, so it waits.
+    This judges one event's links. `traced_wallets` then judges a waiting link against every other link to the
+    same copy, so what is known already contradicts it across events too (#534): a link that, with the links
+    before it in the engine's order, claims more of an output than it holds is `bad_link`, naming the first
+    earlier event whose links count (the wrong link may be another), while the earlier links still wait, as
+    the engine takes them once the copy is placed; and links to identical outputs are `identical_outputs`
+    unless one acquisition links them all (`_identical`). The over-fill check (`_overfilled`) runs only on a
+    wallet's arrivals on a transaction no withdrawal into that wallet links, and leaves out the links on
+    identical outputs and those over an output's value, which hold none of it in the engine; such a link
+    (`over_value` here, `bad_link` in `_arrivals`) is judged with the waiting ones, so that one of identical
+    outputs is `identical_outputs`, as once placed (#539). Not when a wallet may spend in its transaction (a
+    stored leaving event of a self-custody wallet names it, or the sync saw it spend a wallet's coin;
+    `_arrivals`): its outputs' links are `bad_link` once it is placed if that spend is traced, so the link
+    stays `bad_link`, its twin waiting. That errs to the old verdict: if the spend isn't traced then, both are
+    `identical_outputs`; and a spend the sync hasn't seen yet (a wallet's scan short of the block) can turn
+    them `bad_link` once it is. Only the reason shown changes; every one blocks. A link to a coin already
+    spent is the engine's, once the copy is placed, since only then is it known which came first. These
+    verdicts are the cached copy's: a reorg that moves the transaction before it is placed may change them,
+    and it puts the txid in the review queue, which blocks reports while it is there (`Run.reorged` for a
+    stored event's txid, `Run.reorged_txids` for another's; clearing it is #359; #540)."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -539,7 +539,8 @@ def traced_wallets(
     causes: dict[int, set[str]] = {a: {"other_method"} for a in chain.other_method & chain.self_custody}
     spends, left_out = _spends(stored, chain, unchecked, causes)
     several = frozenset(t for t, copies in chain.txs.items() if len(copies) > 1)
-    blocks = _Blocks(unchecked, left_out, causes, several)
+    coinbases = frozenset(t for t, copies in chain.txs.items() if any(c.coinbase for c in copies))
+    blocks = _Blocks(unchecked, left_out, causes, several, coinbases | frozenset(BIP30_OVERWRITTEN))
     by_id = {s.id: s.event for s in stored}
     _unscanned(chain, frozenset(starts), blocks)
     _unconfirmed(chain, frozenset(starts), blocks)
@@ -689,24 +690,28 @@ class _Blocks:
     causes: dict[int, set[str]] = field(default_factory=dict)
     # txids the cache holds several copies of (BIP30's duplicates, or damage): no sync settles them
     several: frozenset[str] = frozenset()
+    # coinbases' txids (cached, or BIP30's duplicates): never whole, so no sync settles a spend in one
+    coinbases: frozenset[str] = frozenset()
 
     def add(self, found: Blocked, account: int) -> None:
         self.unchecked.append(found)
         self.left_out.add(account)
-        stuck = isinstance(found, UncheckedCoin) and found.txid in self.several
+        stuck = isinstance(found, UncheckedCoin) and (
+            found.txid in self.several or (found.spends and found.txid in self.coinbases)
+        )
         self.causes.setdefault(account, set()).add("unsettled" if stuck else found.reason)
 
     def settling(self) -> set[int]:
-        """The wallets every reason found for leaving out is a transaction the next sync can cache,
-        complete or place (`no_transaction`; not one the cache holds several copies of, BIP30's or damage,
-        nor a spend naming a coinbase, which is never whole: `unsettled`): their arrivals' links are
-        judged all the same, for what already contradicts them (#538, #545). The causes are recorded where
-        an account is left out, never inferred from other blocks: a self-transfer into a wallet tracing
-        can't follow blocks but leaves its source traced. Only the reasons found: most checks after
-        `_spends` (receipts, unnamed transactions, moves, chain order) skip a wallet already left out, so
-        one may hide a reason the user must act on, which leaves the wallet out once the sync settles the
-        first; its links are then no longer judged, and the verdicts shown before go. It fails closed
-        either way: the wallet blocks, and each verdict shown is one the cached copy bears out."""
+        """The wallets every reason found for leaving out is a transaction the next sync can cache, complete
+        or place (`no_transaction`; not one the cache holds several copies of, BIP30's or damage, nor a spend
+        in a coinbase, cached or one of BIP30's duplicate txids, which is never whole: `unsettled`): their
+        arrivals' links are judged all the same, for what already contradicts them (#538, #545). The causes
+        are recorded where an account is left out, never inferred from other blocks: a self-transfer into a
+        wallet tracing can't follow blocks but leaves its source traced. Only the reasons found: most checks
+        after `_spends` (receipts, unnamed transactions, moves, chain order) skip a wallet already left out,
+        so one may hide a reason the user must act on, which leaves the wallet out once the sync settles the
+        first; its links are then no longer judged, and the verdicts shown before go. It fails closed either
+        way: the wallet blocks, and each verdict shown is one the cached copy bears out."""
         # every account left out has a recorded cause; one without isn't settling, to fail closed
         return {a for a in self.left_out if self.causes.get(a, {"other"}) <= {"no_transaction"}}
 
@@ -1033,8 +1038,11 @@ def _spends(
             reason: Check = "no_txid" if e.txid is None else "no_transaction"
             copies = () if e.txid is None else chain.txs.get(e.txid, ())
             # a sync settles it unless the cache holds several copies (BIP30's duplicates, or damage) or a
-            # coinbase, which is never whole: no spend's transaction (`_settles`)
-            settles = len(copies) == 0 or (len(copies) == 1 and not copies[0].coinbase)
+            # coinbase, which is never whole: no spend's transaction; nor one of BIP30's duplicate txids,
+            # each a coinbase's, even before a copy is cached
+            settles = e.txid not in BIP30_OVERWRITTEN and (
+                len(copies) == 0 or (len(copies) == 1 and not copies[0].coinbase)
+            )
             causes.setdefault(e.account, set()).add(reason if settles else "unsettled")
             unchecked.append(Unchecked(s.id, reason))
         else:
