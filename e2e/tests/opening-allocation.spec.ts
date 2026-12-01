@@ -146,6 +146,16 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await expect(differs.filter({ hasText: "Acquired 2022-06-01" })).toContainText("basis 6.00, loss basis 5.00; replaced");
     await expect(page.locator("#report-audit-trail")).not.toContainText(method); // the method stays out of the trail
     await expect(page.locator("#report-audit-trail .audit-opening-late")).toHaveCount(0);
+
+    // Last, as a wallet with no tracking start blocks the reports: the form warns of a coin-traced wallet's allocation.
+    const [walletStatus] = await api(page, "POST", "/api/tax-accounts", { name: "Wallet", kind: "self_custody" });
+    expect(walletStatus).toBe(201);
+    await page.locator("#events-refresh").click();
+    await page.locator("#event-kind").selectOption("opening_allocation_2025");
+    await page.locator("#event-account").selectOption({ label: "Wallet" });
+    await expect(page.locator("#opening-traced")).toContainText("coin-traced wallet");
+    await page.locator("#event-account").selectOption({ label: "Broker" });
+    await expect(page.locator("#opening-traced")).toHaveCount(0);
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);

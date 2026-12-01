@@ -197,9 +197,9 @@ function placeholder(lot: string): string | null {
   if (m)
     return `Coin ${m[1]}, received before its wallet's tracking start, holds more than the wallet's unlinked lots cover. Link a purchase to it, or enter one.`;
   // a 2025 opening allocation of fewer sats than its account held: the rest is left with no basis (ADR 0008 §6)
-  const o = /^(\d+)@@placeholder$/.exec(lot);
+  const o = /^(\d+)@@placeholder(@.*)?$/.exec(lot); // also once moved to another account
   return o
-    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. Add lots for the remaining sats.`
+    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. Allocations can't be edited yet: remove it under Events and enter it again with lots covering every sat the account held.`
     : null;
 }
 

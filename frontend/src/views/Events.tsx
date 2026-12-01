@@ -186,7 +186,9 @@ export function Events({ session }: { session: string }) {
   /** The 2025 opening allocation: its account, when the user made it, the method they state and its lots;
    * its sats and basis are its lots' (ADR 0008 §6). */
   async function onAddOpening() {
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(at)) return setError("Enter when you made the allocation, in UTC.");
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(at) || at.slice(0, 10) < GENESIS)
+      return setError("Enter when you made the allocation, in UTC.");
+    if ([...note.trim()].length > 2000) return setError("Keep the note to 2000 characters or fewer.");
     if (method.trim() === "") return setError("Say how you allocated the basis: the method you used.");
     if ([...method.trim()].length > 500) return setError("Keep the method to 500 characters or fewer.");
     if (lotRows.length > MAX_LOTS) return setError(`Enter at most ${MAX_LOTS} lots in one allocation.`);
