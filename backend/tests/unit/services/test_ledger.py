@@ -2258,6 +2258,41 @@ def test_a_link_over_one_of_identical_outputs_is_identical_outputs_before_a_sync
 
 
 @pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
+@pytest.mark.parametrize(
+    "why", ["a_spend_names_it", "the_sync_saw_it_spend", "another_txid", "another_script"]
+)
+def test_an_over_value_link_that_wont_be_identical_outputs_stays_a_bad_link_539(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool, why: str
+) -> None:
+    """As above, but A's link is left out for more than its value: its transaction is one a wallet may
+    spend in (a stored spend names it, or the sync saw it spend a wallet's coin), whose outputs' links
+    are `bad_link` once it is placed and traced (ADR 0041 §2.6); or A names another txid; or the output
+    pays another script than the wallet's. A stays `bad_link`, and isn't judged with the waiting links,
+    so B waits as before (#539)."""
+    conn, ledger = db
+    script = OTHER_SCRIPT if why == "another_script" else WALLET_SCRIPT
+    _waiting_copy(conn, chain, whole, TxOut(500, script, KEYHASH), TxOut(500, script, KEYHASH))
+    if why == "a_spend_names_it":
+        ev.add_event(conn, ev.Event("spend", chain.other, SPENT, 100, D("1.00"), txid=h(1)), at=AT)
+    elif why == "the_sync_saw_it_spend":
+        spent = cc.Activity("spend", OTHER_SCRIPT, h(1), 0, 5_000, h(10_140), 140, Outpoint(h(99), 0))
+        cc.put_activity(conn, [spent], chain.tip)
+    a = ev.add_event(
+        conn,
+        ev.Event("buy", chain.wallet, SPENT, 600, D("10.00"), txid=h(7) if why == "another_txid" else None),
+        at=AT,
+    )
+    tr.add_link(conn, a, tr.Link(h(1), 0, 600), at=AT)
+    b = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 500, D("10.00")), at=AT)
+    tr.add_link(conn, b, tr.Link(h(1), 1, 500), at=AT)
+    twin: Check = (
+        "bad_link" if why == "another_script" else "no_transaction"
+    )  # B's own output isn't the wallet's
+    found = [u for u in ledger.run().unchecked if isinstance(u, Unchecked) and u.event in {a, b}]
+    assert found == [Unchecked(a, "bad_link"), Unchecked(b, twin)]
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
 def test_a_link_over_its_outputs_value_holds_none_of_it_before_a_sync_539(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool
 ) -> None:
