@@ -41,11 +41,13 @@ from coinacct.services.ledger import RECEIVED, UNNAMED
 from coinacct.services.reports import (
     AuditTrail,
     Blocked,
+    Disposal,
     Form8949,
     Holdings,
     IncomeSummary,
     Received,
     Report,
+    Transfer,
     WalletTx,
     YearSummary,
 )
@@ -243,6 +245,8 @@ _PARTS: Final = [
     # ran it (a chain event's ordering moment, ADR 0046 §1, not always the time a late choice is judged
     # against), its total sats (a transfer's with its fee) and a disposal's proceeds
     Column("event_at", T, optional=True),
+    # the time a choice of its lots is judged against (ADR 0046 §2), which `event_at` need not be (#561)
+    Column("event_recorded_time", T, optional=True),
     Column("event_sats", INT),
     Column("event_proceeds", D, optional=True),
     Column("txid", T, optional=True),
@@ -361,6 +365,7 @@ def _head(m: Any) -> dict[str, object]:
         "on": e.on,
         # a received coin and an unnamed transaction show no moment of their own, as in the JSON trail
         "event_at": None if outpoint is not None or unnamed else _at(getattr(shown, "at", None)),
+        "event_recorded_time": None if outpoint is not None or unnamed else _recorded_time(shown),
         "event_sats": shown.sats,
         "event_proceeds": getattr(shown, "proceeds", None),
         "txid": outpoint.rsplit(":", 1)[0] if outpoint is not None else e.txid if unnamed else m.txid,
@@ -551,6 +556,14 @@ def _late(report: Any) -> Rendered:
         ],
         rows,
     )
+
+
+def _recorded_time(e: Any) -> str | None:
+    """A disposal's or transfer's recorded time (ADR 0046 §2), as the JSON trail shows it; None for an
+    acquisition or an allocation, which no choice of lots is judged against."""
+    if not isinstance(e, Disposal | Transfer):
+        return None
+    return _at(e.at if e.raw_at is None else e.raw_at)
 
 
 def _stopped_at(stopped: str) -> str:

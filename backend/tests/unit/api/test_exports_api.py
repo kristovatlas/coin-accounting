@@ -25,7 +25,7 @@ from coinacct.services.lifecycle import Shutdown
 from coinacct.services.reports import Reports
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
-from coinacct.storage import chain_cache, tracing
+from coinacct.storage import block_times, chain_cache, tracing
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
@@ -222,6 +222,22 @@ def test_the_audit_trail_csv_names_a_wallet_transactions_leaving_kind_adr0041(w:
     ] == [("wallet_tx", "spend", sent, "allocation")]
 
 
+def test_the_audit_trail_csv_shows_the_time_a_late_choice_is_judged_against_561(w: Exporting) -> None:
+    """A traced spend runs at its override but a choice of its lots is judged against its block time
+    (ADR 0046 §2, §6): its row carries both, as the JSON trail does (`trail_csv` compares them)."""
+    _, coin = w.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")
+    sent = w.spend_tx("2025-02-01T12:00:00+00:00", [coin], 1_000)
+    spend = w.add("spend", w.wallet, "2025-02-01T09:00:00Z", 1_000, usd="9.00", txid=sent)
+    block_times.set_block_time(w.db, sent, datetime(2025, 2, 1, 10, 30, tzinfo=UTC), made_at=NOW)
+    reply = w.trail_csv()
+    assert reply.status == 200, reply.body
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
+    assert {(r["event_at"], r["event_recorded_time"]) for r in rows if r["event"] == str(spend)} == {
+        ("2025-02-01T10:30:00+00:00", "2025-02-01T12:00:00+00:00")
+    }
+
+
 def test_the_audit_trail_csv_names_a_received_coin_by_its_outpoint_adr0041(w: Exporting) -> None:
     """A coin from outside names no stored event: its rows leave `event` empty and give its outpoint,
     as the JSON trail does, with its draws from the pool (T-503)."""
@@ -266,6 +282,7 @@ _MOVEMENT_COLUMNS: dict[str, str] = {
     "account": "account",
     "on": "on",
     "at": "event_at",
+    "recorded_time": "event_recorded_time",
     "sats": "event_sats",
     "proceeds": "event_proceeds",
     "basis": "basis",  # an acquisition's: its own row's
