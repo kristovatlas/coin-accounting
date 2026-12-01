@@ -50,7 +50,7 @@ from typing import Any, Final, Literal
 
 from coinacct.domain.chain import MAX_SATS, is_hash
 from coinacct.domain.keys import refuse_private
-from coinacct.domain.money import signed_usd, usd
+from coinacct.domain.money import add, signed_usd, usd
 from coinacct.storage.change_log import Origin, append
 from coinacct.storage.db import transaction
 
@@ -164,6 +164,7 @@ def add_event(conn: sqlite3.Connection, event: Event, *, at: str, origin: Origin
     row = _row(_checked(event))
     log_time(at)
     with _refusals(), transaction(conn):
+        _check_one_opening(conn, event, None)
         cur = conn.execute(_INSERT, row)
         event_id = cur.lastrowid
         if event_id is None:  # pragma: no cover - SQLite always sets it for an INSERT
@@ -200,6 +201,7 @@ def update_event(
         linked = _linked_sats(conn, event_id)
         if linked and (_arrives_as(event) != _arrives_as(before) or event.sats - event.fee_sats < linked):
             raise EventError(_LINKED)
+        _check_one_opening(conn, event, event_id)
         if before.kind == OPENING:
             _drop_lots(conn, event_id)
         conn.execute(_UPDATE, (*row, event_id))
@@ -518,13 +520,30 @@ def _read(conn: sqlite3.Connection, event_id: int) -> Event:
     if isinstance(event_id, bool) or not isinstance(event_id, int):
         raise EventError("an event id is an integer")
     row = conn.execute(_SELECT_ONE, (event_id,)).fetchone()
+    has_openings = _has_openings(conn)
     if row is None:
+        orphan = (
+            "SELECT 1 FROM opening_lot WHERE event_id = ?"
+            " UNION ALL SELECT 1 FROM opening_allocation WHERE event_id = ?"
+        )
+        if has_openings and conn.execute(orphan, (event_id, event_id)).fetchone() is not None:
+            with _damaged():  # an allocation's rows left behind its event (T-408)
+                raise EventError("damaged")
         raise EventNotFound("no such event")
-    if not _has_openings(conn):  # a schema before m0021's, as some upgrades write through
+    if not has_openings:  # a schema before m0021's, as some upgrades write through
         return _event(row)
     method = conn.execute("SELECT method FROM opening_allocation WHERE event_id = ?", (event_id,)).fetchone()
     sql = f"SELECT {_LOT_COLUMNS} FROM opening_lot WHERE event_id = ? ORDER BY n"  # noqa: S608
     return _event(row, None if method is None else method[0], conn.execute(sql, (event_id,)).fetchall())
+
+
+def _check_one_opening(conn: sqlite3.Connection, e: Event, event_id: int | None) -> None:
+    """An account has one opening allocation (m0021's index holds it too, with the generic refusal)."""
+    if e.kind != OPENING:
+        return
+    sql = "SELECT 1 FROM event WHERE kind = ? AND tax_account_id = ? AND id IS NOT ?"
+    if conn.execute(sql, (OPENING, e.account, event_id)).fetchone() is not None:
+        raise EventError("an account has one opening allocation: edit the one it has")
 
 
 def _has_openings(conn: sqlite3.Connection) -> bool:
@@ -546,7 +565,7 @@ def _checked(e: Event) -> Event:  # noqa: PLR0912 - one check per field
     if not isinstance(e, Event):
         raise EventError("an event is an Event")
     if e.kind in LATER_KINDS:
-        raise EventError("an opening allocation, or a fee on its own line, isn't supported yet")
+        raise EventError("a fee on its own line isn't supported yet")
     if e.kind not in ACQUISITIONS | MOVEMENTS | DISPOSALS | {OPENING}:
         raise EventError("unknown kind of event")
     if isinstance(e.account, bool) or not isinstance(e.account, int):
@@ -626,7 +645,10 @@ def _check_opening(e: Event) -> None:
         _check_opening_lot(e.at, p)
     if sum(p.sats for p in e.lots) != e.sats:
         raise EventError("an opening allocation's sats are its lots' sats")
-    if e.usd != sum((p.basis for p in e.lots), Decimal(0)):
+    total = Decimal("0.00")
+    for p in e.lots:  # in the fixed money context, never the caller's (T-502)
+        total = add(total, p.basis)
+    if e.usd != total:
         raise EventError("an opening allocation's basis is its lots' basis")
 
 
