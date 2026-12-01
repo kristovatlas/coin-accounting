@@ -116,6 +116,7 @@ from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
 from coinacct.chain.mempool import MempoolView
+from coinacct.chain.spenders import BIP30_OVERWRITTEN
 from coinacct.domain.chain import Outpoint, Tx, TxOut
 from coinacct.services.imports import ImportRefused, db_errors, scanned_scripts
 from coinacct.storage import accounts, block_times, chain_cache, events, settings, tracing
@@ -422,16 +423,23 @@ def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
     return copies[0]
 
 
-def _linked(chain: Chain, txid: str) -> Tx | None:
-    """The one cached copy of a link's transaction, or None. A link reads only its outputs, block time
-    and place, so a coinbase counts as it is cached: a miner's reward has no spent outputs to fetch, and
-    its copy is never whole (#372). A received transaction is taken the same way (`_vouched`). A coinbase
-    counts only once its position is known, which is checked to be its block's first (`chain_cache.place`):
-    the inputs a whole copy shows aren't there to vouch for it, and the next sync fetches the position."""
+def _usable(chain: Chain, txid: str) -> Tx | None:
+    """The one cached copy of a transaction read only for its outputs, block time and place, or None. A
+    coinbase counts as it is cached: a miner's reward has no spent outputs to fetch, so its copy is never
+    whole (#372). It counts only once its position is known, which is checked to be its block's first
+    (`chain_cache.place`): the inputs a whole copy shows aren't there to vouch for it, and the next sync
+    fetches the position."""
     copies = chain.txs.get(txid, ())
     if len(copies) != 1 or not (copies[0].whole or (copies[0].coinbase and txid in chain.places)):
         return None
     return copies[0]
+
+
+def _linked(chain: Chain, txid: str) -> Tx | None:
+    """A link's transaction (`_usable`), or None. A link names a txid, not a block, so it can't tell
+    BIP30's duplicate coinbases apart: a link to either txid blocks, whichever copy is cached (T-208)."""
+    tx = _usable(chain, txid)
+    return None if tx is None or (tx.coinbase and txid in BIP30_OVERWRITTEN) else tx
 
 
 @dataclass(frozen=True, slots=True)
@@ -847,7 +855,7 @@ def _vouched(
     pays the wallet an output no row records (`unscanned_output`: a script added after the scan passed
     that block, or one not scanned yet; the next sync, or an earlier start height, records it). A cached copy
     never changes, so no sync mends that: the remedy is removing the cache (T-207, T-408)."""
-    tx = _linked(chain, txid)  # a coinbase is taken as it is, as a link takes one
+    tx = _usable(chain, txid)  # a coinbase is taken as it is; the rows name its block (BIP30)
     if tx is None or txid not in chain.places:
         return "no_transaction"
     height = chain.places[txid][0]

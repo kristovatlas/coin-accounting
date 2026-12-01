@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from coinacct.chain.spenders import BIP30_OVERWRITTEN
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services import chain_sync, imports
 from coinacct.services.imports import ImportRefused
@@ -1074,13 +1075,15 @@ def mined(  # noqa: PLR0913 - a coinbase's block, time and how its cache is dama
     *,
     blockhash: str | None = None,
     positioned: bool = True,
+    txid: str = h(1),
 ) -> Tx:
     """Cache a coinbase paying the wallet 1,000 sats as tx 1, at position 0 of block `height` (or of
-    `blockhash`, to contradict the cache), its position left unknown unless `positioned`: a miner's reward
-    has no spent outputs, so it is never whole."""
+    `blockhash`, to contradict the cache), its position left unknown unless `positioned`, as tx 1 unless
+    `txid` is given: a miner's reward has no spent outputs, so it is never whole. Spending it needs 100
+    confirmations, so a spend comes at least 100 blocks later."""
     block = blockhash or h(10_000 + height)
     coinbase = Tx(
-        h(1),
+        txid,
         block,
         Chain.TIP_HEIGHT - height + 1,
         int(when.timestamp()),
@@ -1090,14 +1093,14 @@ def mined(  # noqa: PLR0913 - a coinbase's block, time and how its cache is dama
     assert coinbase.coinbase and not coinbase.whole
     cc.put_tx(conn, coinbase, height, chain.tip)
     if positioned:
-        cc.put_position(conn, h(1), block, 0, chain.tip)
+        cc.put_position(conn, txid, block, 0, chain.tip)
     return coinbase
 
 
-def income(conn: sqlite3.Connection, chain: Chain, at: datetime = BOUGHT) -> int:
-    """An income of 1,000 sats into the wallet at `at`, linked to output 0 of tx 1."""
+def income(conn: sqlite3.Connection, chain: Chain, at: datetime = BOUGHT, txid: str = h(1)) -> int:
+    """An income of 1,000 sats into the wallet at `at`, linked to output 0 of tx 1 (or `txid`)."""
     mined_id = ev.add_event(conn, ev.Event("income", chain.wallet, at, 1_000, D("10.00")), at=AT)
-    tr.add_link(conn, mined_id, tr.Link(h(1), 0, 1_000), at=AT)
+    tr.add_link(conn, mined_id, tr.Link(txid, 0, 1_000), at=AT)
     return mined_id
 
 
@@ -1107,7 +1110,7 @@ def test_an_income_linked_to_a_coinbase_output_takes_its_coin_372(
     """A miner's reward has no spent outputs to fetch, so its cached copy is never whole: a link to one
     reads only its outputs and place, and takes the coin (#372), where it used to block (`bad_link`)."""
     conn, ledger = db
-    mined(conn, chain, 100, BOUGHT)
+    mined(conn, chain, 40, BOUGHT)
     income(conn, chain)
     chain.spend()  # 600 sats of the mined coin, with 390 sats of change
     run = ledger.run()
@@ -1124,7 +1127,7 @@ def test_an_income_recorded_after_the_spend_of_its_mined_coin_moves_before_it_37
     block that spends its coin (within the two-hour allowance), runs just before the coinbase, so the
     spend draws on its lot."""
     conn, ledger = db
-    mined(conn, chain, 140, SPENT - timedelta(minutes=30))
+    mined(conn, chain, 40, SPENT - timedelta(minutes=30))
     mined_id = income(conn, chain, SPENT + timedelta(minutes=30))
     chain.spend()
     run = ledger.run()
@@ -1141,7 +1144,7 @@ def test_a_moved_incomes_coinbase_is_checked_against_the_cache_372(
     """A moved arrival's coin is ordered by its place, so that place is checked against the others' (T-207)
     for a coinbase too (#372): here the coinbase is cached in the spend's block at another height."""
     conn, ledger = db
-    mined(conn, chain, 140, SPENT - timedelta(minutes=30), blockhash=h(10_150))
+    mined(conn, chain, 40, SPENT - timedelta(minutes=30), blockhash=h(10_150))
     income(conn, chain, SPENT + timedelta(minutes=30))
     chain.spend()
     with pytest.raises(ImportRefused, match="disagrees with itself about a block"):
@@ -1166,6 +1169,18 @@ def test_a_link_to_a_coinbase_whose_position_isnt_known_yet_blocks_372(
     conn, ledger = db
     mined(conn, chain, 100, BOUGHT, positioned=False)
     mined_id = income(conn, chain)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
+
+
+@pytest.mark.parametrize("txid", sorted(BIP30_OVERWRITTEN))
+def test_a_link_to_a_bip30_duplicate_coinbase_blocks_t208(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, txid: str
+) -> None:
+    """Two early coinbases share their txids with later ones (BIP30), and a link names a txid, not a
+    block: whichever copy is cached, the link can't say which coin it means, so it blocks (T-208, #372)."""
+    conn, ledger = db
+    mined(conn, chain, 100, BOUGHT, txid=txid)
+    mined_id = income(conn, chain, txid=txid)
     assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
 
 
