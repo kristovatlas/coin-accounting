@@ -235,7 +235,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "4845fe107218dde2eac4c73b49f36340b2fa21773486e426d76093872a6bdb3d"
+PINNED = "72492472c29e0deb886ef550699320c44e79fcb0f3201033852bfda65606e3d3"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -668,7 +668,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 8  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 9  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -704,7 +704,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            8,
+            9,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,
@@ -781,3 +781,28 @@ def test_the_input_hash_covers_every_holding_overrides_record_adr0046() -> None:
         dataclasses.replace(one, made_at="2026-11-30T12:00:00+00:00"),
     ):
         assert service.input_hash(_run(overrides=(changed,))) != base
+
+
+def test_the_input_hash_covers_coin_tracings_change_log_adr0041() -> None:
+    """T-503, ADR 0041 §5: each logged set, replacement or removal of a tracking start or link is in the
+    hash with its id, time, kind, subject, before, after and origin. So a link removed and added again,
+    which leaves the current links the same, still changes it."""
+    from coinacct.storage.tracing import Logged  # noqa: PLC0415 - this test only
+
+    added = Logged(
+        1, "2026-11-29T12:00:00+00:00", "lot_link", "3:" + "ab" * 32 + ":0", None, '{"sats": 1}', "user"
+    )
+    base = service.input_hash(_run(tracing_log=(added,)))
+    assert base != service.input_hash(_run())
+    removed = Logged(2, "2026-11-29T13:00:00+00:00", "lot_link", added.subject, added.after, "null", "user")
+    assert service.input_hash(_run(tracing_log=(added, removed))) != base
+    for changed in (
+        dataclasses.replace(added, id=3),
+        dataclasses.replace(added, at="2026-11-30T12:00:00+00:00"),
+        dataclasses.replace(added, kind="tracking_start"),
+        dataclasses.replace(added, subject="4:" + "ab" * 32 + ":0"),
+        dataclasses.replace(added, before='{"sats": 2}'),
+        dataclasses.replace(added, after='{"sats": 2}'),
+        dataclasses.replace(added, origin="import"),
+    ):
+        assert service.input_hash(_run(tracing_log=(changed,))) != base
