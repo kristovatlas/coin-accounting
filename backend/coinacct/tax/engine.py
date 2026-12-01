@@ -1075,7 +1075,7 @@ class _Engine:
             return picks, missing, None
         if self._replay:  # the replay disregards a late choice, and an on-time one it can't follow
             given = self._given.pop(e.id, None)  # the real run's whole identification, fee lots included
-            if e.identified_at is not None and e.identified_at <= _recorded(e):
+            if e.identified_at is not None and e.identified_at <= recorded_time(e):
                 try:
                     if given is None:
                         return self._checked_picks(e, e.picks), 0, None
@@ -1090,7 +1090,7 @@ class _Engine:
             raise EngineError(f"event {e.id!r}: a chosen set of lots needs the time it was chosen")
         _check_moment(e.identified_at, f"event {e.id!r}: its identification time")
         picks = self._checked_picks(e, e.picks)
-        if e.identified_at > _recorded(e):  # against the recorded time (ADR 0046 §2)
+        if e.identified_at > recorded_time(e):  # against the recorded time (ADR 0046 §2)
             judge = self._shadow if self._shadow is not None else self  # these lots once it has stopped
             # the same sats as the real run (_follow checks it), so never short: valid picks cover them
             standing, _ = judge._standing(e.account, e.sats)
@@ -2090,8 +2090,9 @@ def _checked_opening(e: OpeningAllocation) -> list[Decimal]:
     return bases
 
 
-def _recorded(e: Disposal | Transfer) -> datetime:
-    """The recorded time a choice of `e`'s lots is judged against (ADR 0046 §2)."""
+def recorded_time(e: Disposal | Transfer) -> datetime:
+    """The recorded time a choice of `e`'s lots is judged against (ADR 0046 §2); the audit trail shows
+    it (#561)."""
     return e.at if e.raw_at is None else e.raw_at
 
 
@@ -2099,7 +2100,7 @@ def _raw(event: Disposal | Transfer | WalletTx | Received) -> datetime:
     """An event's raw time (ADR 0046 §2): a chain event's block time, else its recorded time."""
     if isinstance(event, WalletTx | Received):
         return event.at if event.place is None else event.place.block_time
-    return _recorded(event)
+    return recorded_time(event)
 
 
 def _deadline_time(event: Disposal | Transfer | WalletTx | Received) -> datetime:

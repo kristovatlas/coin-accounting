@@ -484,6 +484,44 @@ def test_the_audit_trail_shows_an_override_beside_its_block_time_adr0046(world: 
     )
 
 
+def test_the_audit_trail_shows_the_time_a_late_choice_is_judged_against_561(world: World) -> None:
+    """A traced spend's choice of lots is judged against its block time, whatever its stored time or an
+    override says (ADR 0046 §2, §6): the trail shows that recorded time beside the moment it ran at."""
+    _, coin = world.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")
+    sent = world.spend_tx("2025-02-01T12:00:00+00:00", [coin], 1_000)
+    world.add("spend", world.wallet, "2025-02-01T09:00:00Z", 1_000, usd="9.00", txid=sent)
+    block_times.set_block_time(world.db, sent, datetime(2025, 2, 1, 10, 30, tzinfo=UTC), made_at=NOW)
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    [moved] = [m for m in out["movements"] if m["kind"] == "wallet_tx"]
+    # it ran at the override, but a choice is judged against the block time (and never the stored 09:00)
+    assert (moved["at"], moved["recorded_time"]) == ("2025-02-01T10:30:00+00:00", "2025-02-01T12:00:00+00:00")
+
+
+def test_a_moved_arrivals_recorded_time_is_the_earlier_of_its_own_and_its_coins_561(world: World) -> None:
+    """A withdrawal recorded after its coin's block runs at its coin's start (here the coin's override),
+    and a choice of its lots is judged against the earlier of its stored and block times (ADR 0046 §2,
+    §3, §6); an off-chain sale's recorded time is its own moment."""
+    world.add("buy", world.exchange, "2025-01-02T12:00:00Z", 2_000, usd="20.00")
+    out_of_x = world.add("withdrawal", world.exchange, "2025-02-01T12:30:00Z", 1_000, to=world.wallet)
+    coin = world.coin(out_of_x, "2025-02-01T12:00:00+00:00", 1_000)
+    world.spend_tx("2025-02-01T12:10:00+00:00", [coin], 1_000)
+    assert coin.prevout is not None
+    override = datetime(2025, 2, 1, 11, 30, tzinfo=UTC)
+    block_times.set_block_time(world.db, coin.prevout.txid, override, made_at=NOW)
+    sale = world.add("sell", world.exchange, "2025-03-01T12:00:00Z", 1_000, usd="30.00")
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    assert "blocked" not in out, out
+    shown = {
+        m["event"]: (m["at"], m["recorded_time"])
+        for m in out["movements"]
+        if m.get("event") in (out_of_x, sale)
+    }
+    assert shown == {
+        out_of_x: ("2025-02-01T11:30:00+00:00", "2025-02-01T12:00:00+00:00"),
+        sale: ("2025-03-01T12:00:00+00:00", "2025-03-01T12:00:00+00:00"),
+    }
+
+
 @pytest.mark.parametrize(("kind", "usd"), [("sell", "9.00"), ("spend", "9.00"), ("gift_out", "0.00")])
 def test_the_audit_trail_names_a_wallet_transactions_leaving_kind_adr0041(
     world: World, kind: str, usd: str
