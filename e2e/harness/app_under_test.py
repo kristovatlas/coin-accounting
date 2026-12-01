@@ -3,10 +3,10 @@ and the real launcher against it, exactly as a user starts it but with `--no-bro
 network guard (`harness.net_guard`), which logs any non-loopback traffic to `<workdir>/net-guard.log`.
 
 Run as `python -m harness.app_under_test <workdir>` (with `e2e/` and `backend/` on PYTHONPATH). It
-prints one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `--with-spend`,
-also `"spend": {"funding": "txid:vout", "spending_txid": "..."}`: a confirmed spend on the chain for
-the graph to expand, from `harness.spend`), then waits until the launcher exits (the spec quits it
-through the UI) and exits with the launcher's status. On SIGTERM it stops the launcher and the node.
+prints one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `--with-deposit`,
+also `"deposit"`: a wallet's coin and its deposit to an exchange, on a chain with fixed block times, from
+`harness.deposit`), then waits until the launcher exits (the spec quits it through the UI) and exits
+with the launcher's status. On SIGTERM it stops the launcher and the node.
 Synthetic regtest data only.
 """
 
@@ -20,8 +20,8 @@ import sys
 from pathlib import Path
 from types import FrameType
 
+from harness.deposit import mine_with_deposit
 from harness.regtest import regtest_node
-from harness.spend import mine_with_spend
 
 E2E = Path(__file__).resolve().parents[1]
 BACKEND = E2E.parent / "backend"
@@ -36,13 +36,13 @@ def announce(info: dict[str, object]) -> None:
     sys.stdout.flush()
 
 
-def main(workdir: Path, *, with_spend: bool = False) -> int:
+def main(workdir: Path, *, with_deposit: bool = False) -> int:
     workdir.mkdir(parents=True, exist_ok=True)
     data = workdir / "data"
     data.mkdir(mode=0o700)
     with regtest_node(workdir / "regtest") as node:
-        spend = mine_with_spend(node, 101) if with_spend else None
-        if spend is None:
+        deposit = mine_with_deposit(node) if with_deposit else None
+        if deposit is None:
             node.mine(101)
         config = data / "config.toml"
         config.write_text(
@@ -87,16 +87,21 @@ def main(workdir: Path, *, with_spend: bool = False) -> int:
             "launch_file": str(launch_file),
             "port": int(port.group(1)) if port else None,
         }
-        if spend is not None:
-            info["spend"] = {
-                "funding": f"{spend.funding_txid}:{spend.funding_vout}",
-                "spending_txid": spend.spending_txid,
+        if deposit is not None:
+            info["deposit"] = {
+                "coinbase_txid": deposit.coinbase_txid,
+                "funding_txid": deposit.funding_txid,
+                "deposit_txid": deposit.deposit_txid,
+                "funded_at": deposit.funded_at.isoformat(),
+                "deposited_at": deposit.deposited_at.isoformat(),
+                "wallet_address": deposit.wallet_address,
+                "exchange_address": deposit.exchange_address,
             }
         announce(info)
         return launcher.wait()
 
 
 if __name__ == "__main__":
-    if sys.argv[2:] not in ([], ["--with-spend"]):
-        sys.exit("usage: python -m harness.app_under_test <workdir> [--with-spend]")
-    sys.exit(main(Path(sys.argv[1]), with_spend=sys.argv[2:] == ["--with-spend"]))
+    if sys.argv[2:] not in ([], ["--with-deposit"]):
+        sys.exit("usage: python -m harness.app_under_test <workdir> [--with-deposit]")
+    sys.exit(main(Path(sys.argv[1]), with_deposit=sys.argv[2:] == ["--with-deposit"]))
