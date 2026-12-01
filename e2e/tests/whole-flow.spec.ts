@@ -108,7 +108,8 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     await node(`out:${chain.deposit_txid}:0`).click();
     await page.locator("#tag-owner").selectOption({ label: "An exchange" });
     await page.locator("#tag-save").click();
-    await expect(page.locator("#tag-result")).toHaveText("Tag saved.");
+    // an address the app didn't know yet: tagging it starts a scan of its history
+    await expect(page.locator("#tag-result")).toHaveText("Tagged. The app is scanning this address's history.");
     await expect(page.locator("#graph-panel-owner")).toContainText("An exchange");
 
     // 4. Each wallet's tracking start, in the Coin tracing view: before the wallet's coin arrived, so
