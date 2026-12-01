@@ -212,15 +212,15 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 10  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+_HASH_FORMAT: Final = 11  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
 # 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
 # and the reorged txids no event names; 6: the unnamed wallet transactions' blocks (`spends`); 7: the
 # wallets whose unconfirmed transactions the last mempool pass couldn't check; 8: each chain place's block
 # time override (ADR 0046 §6), the overrides that no longer hold (`override_stale`), and every holding
 # override's stored record (`Run.overrides`: id, txid, block, time and when it was made); 9: coin
 # tracing's change-log rows (`Run.tracing_log`: tracking starts, links and the whole-wallet FIFO setting);
-# 10: the after-the-fact marks (`Run.after_the_fact`), which also rest on chain data a blocked run's
-# other inputs may not carry
+# 10: a wallet's `scan_incomplete` block (ADR 0048, #465); 11: the after-the-fact marks
+# (`Run.after_the_fact`, ADR 0050), which also rest on chain data a blocked run's other inputs may not carry
 
 
 @dataclass(frozen=True, slots=True)

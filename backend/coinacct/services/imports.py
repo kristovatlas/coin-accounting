@@ -47,7 +47,7 @@ from coinacct.chain.txs import ChainRpc, NodeError
 from coinacct.domain.addresses import AddressError, parse_address
 from coinacct.domain.keys import refuse_private
 from coinacct.domain.secret import Secret
-from coinacct.storage import accounts
+from coinacct.storage import accounts, chain_cache
 from coinacct.storage.accounts import AccountsError, Source
 from coinacct.storage.chain_state import recorded_chain
 from coinacct.storage.db import Connection, DbBusy, DbError, transaction
@@ -322,6 +322,48 @@ def covered_scripts(
                 return None
             out.add(o[4:-1])
     return None if names else frozenset(out - set(busy))
+
+
+def scanned_scripts(conn: Connection) -> frozenset[str]:
+    """The scripts the chain sync has scanned through the reference tip (#465, T-210). A scan subject
+    (`subjects`) is scanned once its coverage starts no later than the subject's history and stops at
+    the reference tip, by height and hash, or when its history starts above the tip (nothing to scan
+    yet). A script counts only when every subject holding it is scanned: an address imported with an
+    earlier start than a descriptor deriving it keeps its own subject for that earlier history. A
+    descriptor's derived scripts count over its current window only, whose subject a grown window
+    renames. Empty without a reference tip: no sync has caught up yet."""
+    tip = chain_cache.reference_tip(conn)
+    if tip is None:
+        return frozenset()
+    by_subject = {descriptor_subject(d): d for d in accounts.descriptors(conn)}
+    scanned: set[str] = set()
+    unscanned: set[str] = set()
+    for scan in subjects(conn):
+        d = by_subject.get(scan.subject)
+        if d is not None:  # its derived scripts, all within its window
+            scripts = {script for _, script in accounts.descriptor_scripts(conn, d.id)}
+        else:  # an address bucket: its `raw(script)` members
+            scripts = {
+                o[4:-1]
+                for o in scan.scanobjects
+                if isinstance(o, str) and o.startswith("raw(") and o.endswith(")")
+            }
+            if len(scripts) != len(scan.scanobjects):
+                return frozenset()  # anything else: count nothing scanned
+        done = scan.start_height > tip.height
+        if not done:
+            covered = chain_cache.coverage(conn, scan.subject)
+            done = (
+                covered is not None
+                and covered.start_height <= scan.start_height
+                and (
+                    covered.stop_height,
+                    covered.stop_hash,
+                )
+                == (tip.height, tip.blockhash)
+            )
+        (scanned if done else unscanned).update(scripts)
+    return frozenset(scanned - unscanned)
 
 
 def subjects(conn: Connection) -> list[Scan]:

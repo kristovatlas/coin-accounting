@@ -37,6 +37,7 @@ from coinacct.tax import engine
 from coinacct.tax import reports as builders
 from coinacct.tax.rules import RULESET
 from coinacct.tax.tracing import Output
+from tests.paths import repo_root
 
 AT = "2026-10-14T12:00:00+00:00"
 D = Decimal
@@ -235,7 +236,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "71d7eb58240addadb14679b775767213ccd53a9191213c2aa57457e0d705dfd7"
+PINNED = "c0f8c6f9263317c542ca8ef039305cc67f3f7ee275f86e3752444a8e32e5179b"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -668,7 +669,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 10  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 11  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -704,7 +705,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            10,
+            11,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,
@@ -734,7 +735,7 @@ def test_the_input_hash_holds_no_path_t503(tmp_path: Path) -> None:
 
 
 def test_the_app_version_is_the_projects() -> None:
-    pyproject = Path(__file__).resolve().parents[4] / "pyproject.toml"
+    pyproject = repo_root() / "pyproject.toml"
     assert APP_VERSION == tomllib.loads(pyproject.read_text())["project"]["version"]
 
 
@@ -751,7 +752,7 @@ _OUT_OF_SCOPE = re.compile(r"- \*\*Out of scope for v1\*\* \([^)]*\): (?P<items>
 def test_the_unsupported_list_is_plans_out_of_scope_list_t507() -> None:
     """#393: both ways. Every item PLAN lists maps to exactly one entry, and every entry citing PLAN maps
     back to one of its items, so an item added to PLAN, or an entry added here, fails until mapped."""
-    plan = (Path(__file__).resolve().parents[4] / "PLAN.md").read_text()
+    plan = (repo_root() / "PLAN.md").read_text()
     (line,) = [x for x in plan.splitlines() if x.startswith("- **Out of scope for v1**")]
     match = _OUT_OF_SCOPE.match(line)
     assert match is not None, line

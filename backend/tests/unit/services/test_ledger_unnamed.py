@@ -33,6 +33,7 @@ from tests.unit.services.test_ledger import (
     STRANGER,
     WALLET_SCRIPT,
     Chain,
+    cover,
     h,
 )
 
@@ -273,6 +274,7 @@ def test_a_burned_output_on_the_wallets_script_is_no_coin_adr0041(
     _conn, ledger = db
     burn = "6a" + "55" * 20
     ac.add_addresses(chain.conn, [(burn, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(chain.conn)
     chain.bought()
     unnamed(chain, (TxOut(980, WALLET_SCRIPT, KEYHASH), TxOut(10, burn, "nulldata")))
     run = ledger.run()
@@ -364,6 +366,7 @@ def test_one_whose_recorded_coin_differs_from_the_cached_input_blocks_as_cache_d
     conn, ledger = db
     second = "0014" + "55" * 20
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     chain.bought()
     unnamed(chain, (TxOut(990, WALLET_SCRIPT, KEYHASH),))
     rows = cc.activity_for(conn, WALLET_SCRIPT)
