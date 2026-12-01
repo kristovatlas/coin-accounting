@@ -1180,7 +1180,7 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
         if _stale_override(tx, chain):  # its coin's start would silently drop the user's override
             blocks.add(Unchecked(event_id, "override_stale"), wallet)
             continue
-        if e.at.astimezone(chain.zone).date() != place.start.astimezone(chain.zone).date():
+        if e.at.astimezone(chain.zone).date() > place.start.astimezone(chain.zone).date():  # later only (§3)
             blocks.add(Unchecked(event_id, "arrival_date"), wallet)
             continue
         candidates[event_id] = (place, wallet, {e.account} if e.to is None else {e.account, e.to}, tx)

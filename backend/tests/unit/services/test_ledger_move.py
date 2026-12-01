@@ -486,3 +486,23 @@ def test_a_bad_link_across_midnight_blocks_as_a_bad_link_not_a_date(
     unchecked = ledger.run().unchecked
     assert Unchecked(out, "bad_link") in unchecked
     assert Unchecked(out, "arrival_date") not in unchecked
+
+
+def test_a_move_onto_a_later_date_by_an_override_doesnt_block_486(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0046 §3 blocks only an arrival whose tax date is later than its coin's. The coin's block is at
+    23:30, the user's override at 00:30 the next day, the withdrawal recorded at 23:45: its date is the
+    earlier one, so it moves to its coin's start, keeps its own tax date (the block's), and takes the
+    coin. (`!=` blocked it as `arrival_date`, whose text says the opposite.)"""
+    conn, ledger = db
+    block = datetime(2025, 3, 1, 23, 30, tzinfo=UTC)
+    _funded(chain, block)
+    bt.set_block_time(conn, h(1), block + timedelta(hours=1), made_at=AT)
+    _, out, _ = _withdrawal(chain, block + timedelta(minutes=15))
+    buy = out - 1  # the exchange's buy, added just before it
+    run = ledger.run()
+    assert (run.unchecked, run.blocking) == ((), ())
+    (moved,) = [e for e in run.inputs if isinstance(e, Transfer) and e.id == str(out)]
+    assert (moved.on, moved.at, moved.raw_at) == (block.date(), block + timedelta(hours=1), block)
+    assert [(c.outpoint, c.lot, c.sats) for c in run.result.coins] == [(f"{h(1)}:0", f"{buy}@{out}", 1_000)]
