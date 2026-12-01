@@ -2,10 +2,10 @@
 
 Equivalent mutants from `make mutation` (mutmut 3.7.0 on `coinacct/tax/` and `coinacct/doxx/`; ENGINEERING §3.4): changes no input the code accepts can tell apart from the original, with the reason for each. Every other mutant is killed by a test.
 
-- **Run:** 2026-12-01, the first full run (#499).
-- **The numbers:** 5,490 mutants: 5,128 killed, 9 timed out, 353 survived.
-  - 262 of the survivors are now killed by new tests (`tests/unit/tax/test_engine_kills_*.py`, `test_tax_kills_*.py`, `tests/unit/doxx/test_doxx_kills_*.py`).
-  - The 91 below are equivalent.
+- **Runs:** two full runs on 2026-12-01 (#499).
+  - **The first:** 5,490 mutants: 5,128 killed, 9 timed out, 353 survived. 262 of the survivors are now killed by new tests (`tests/unit/tax/test_engine_kills_*.py`, `test_tax_kills_*.py`, `tests/unit/doxx/test_doxx_kills_*.py`), and 91 are listed below as equivalent.
+  - **The second,** with those tests: 5,372 killed, 9 timed out, 109 survived. 86 of the survivors are the equivalents below; 23 the first run had counted killed. 15 of those are now killed by new tests, and 8 are equivalent (the last section).
+- **Spurious kills, and their fix:** each run counted some mutants killed that no test catches when its tests are run on their own: 23 in the first run, and 5 of the equivalents below in the second. mutmut counts any failing test run as a kill, so a test that fails intermittently during the run hides a survivor. **The cause:** mutmut's children ran pytest at once in the user's shared numbered temp root, where each run deletes the oldest directories, so one run could delete another's mid-test (reproduced with ten parallel runs: `FileNotFoundError`s and a failing test). `tests/mutation_basetemp.py`, which `mutation-pytest.ini` loads, now gives each run a directory of its own.
 - **Names:** mutmut's mutant names (`<function>__mutmut_<n>`). They change when the code changes, so the next run's survivors are compared again by their diffs, not their numbers.
 - **Equivalent under the input contract** (not under every input): `tax/engine.py`'s `_fee_onto_coins__mutmut_10` and `_13`. They change `rsplit(':', 1)` on an outpoint. The engine checks only that an outpoint contains a `:`, so an outpoint like `a:b:1` would tell them apart. The ledger only ever builds `<64-hex txid>:<vout>`, which has one colon.
 
@@ -115,3 +115,16 @@ Those marked (*) were also run against the new tests, which they survive, as exp
 - `reports.x__of__mutmut_6`: `sort(key=lambda e: e[0])` -> `sort(key=None)`. The entries are
   `(position, record)` with positions unique (enumerate), so tuple comparison is decided by the position and
   never compares records: same order.
+
+## Found by the second run (2026-12-01 #2)
+
+The first run counted these as killed, but the unit tests don't catch them: its kill was spurious (see "Spurious kills" above). The second run found 23 such mutants: 15 are now killed by `tests/unit/tax/test_engine_kills_d_*.py` and `test_tax_kills_d_*.py`, and these 8 are equivalent.
+
+- engine.xǁ_Engineǁ_apply_traced__mutmut_26 (`account == c.account and v not in paid` -> `or`): every traced output is either paid (event == leaving.id), and then owned by the leaving's other account or by nobody (`tracing._owner_fits`; never c.account), or is change, which tracing lets through only when owned by tx.account (any other unpaid output blocks as `unclassified_output`, an event other than the leaving's raises). So `account == c.account` holds exactly when `v not in paid`, and `and`/`or` agree.
+- engine.xǁ_Engineǁ_checked_picks__mutmut_30 (`else 0` -> `else 1` for a Disposal's fee): the fee is read only in `isinstance(d, Transfer) and ...`, which is False for a Disposal whatever the fee.
+- engine.xǁ_Engineǁ_consolidated__mutmut_67 (`same and loss is not None` -> `same or loss is not None`): differs only (a) when `same` and loss is None, but then the entry is the fee's own lot (or its split-off), whose loss basis is None, so the `if entry.loss_basis is not None` branch isn't reached; and (b) when not `same` with a loss, where the mutant adds `loss` instead of `_lower(basis, loss) = min(basis, loss)`, which is `loss` because a loss share never exceeds the gain share (the invariant loss_basis <= basis, as in the existing `_consolidated__mutmut_68` entry).
+- engine.xǁ_Engineǁ_fee_onto_coins__mutmut_47 (`held.get(op, {})` -> `held.get(op)`): same as the listed `_45`: every `op` in `order` was `setdefault` into `held` by `_link` before `_fee_onto_coins` runs, so the default is never used.
+- engine.xǁ_Engineǁ_fifo_consolidation__mutmut_21 (`self._open.get(account, [])` -> `.get(account, None)`): same as the listed `_23`: the loop body runs only for picks `_standing` found in `self._open[account]`, so the account is a key.
+- engine.xǁ_Engineǁrun__mutmut_16 (`in_2025 = False` -> `None`): only read for truth (`... and in_2025`) and in `in_2025 = in_2025 or (...)`, where `None or x` is `x` and `False or x` is `x`; it never leaves `run`.
+- engine.xǁ_Engineǁ_traced_transfer__mutmut_18 (`Pick(lot, 0)` -> `Pick(lot, 1)`): like the listed `_15`: `_in_fifo_order` sorts by the lot's place only, and the loop reads only `pick.lot`.
+- tracing.x__unsupported_outputs__mutmut_69 (`_owner_fits(o, tx.leaving, tx.account)` -> `..., None)`): `account` is read only in `leaving.account != account` for a deposit or transfer, and `_check` has already required such a leaving's account to be a non-empty name different from tx.account. So both `!= tx.account` and `!= None` are True.
