@@ -167,7 +167,7 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     // 0.00001 is the network fee, whose basis stays with the lot (ADR 0043). The Events form has no
     // transaction field yet (#319), so it is recorded through the API, with the deposit's txid.
     const wallet = await page.locator("#event-account option", { hasText: "Hot wallet" }).getAttribute("value");
-    await post(page, "/api/events", {
+    const deposit = await post(page, "/api/events", {
       kind: "deposit",
       account: Number(wallet),
       to: account,
@@ -197,6 +197,14 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
       await expect(report.locator(".form8949-box tbody tr")).toHaveCount(1, { timeout: 2_000 });
     }).toPass({ timeout: 90_000 });
     await expect(report.locator(".report-blocked")).toHaveCount(0);
+    // The audit trail shows the deposit's recorded time, the one a choice of its lots would be judged
+    // against (ADR 0046 §2): its block's time, which is also the moment it runs at here (#567).
+    const recorded = page.locator(`#report-audit-trail .audit-entry[data-event="${deposit}"] dt`, { hasText: "Recorded time" });
+    await expect(recorded).toHaveCount(1);
+    const blockTime = new Date(chain.deposited_at).getTime();
+    const shown = (await recorded.locator("xpath=following-sibling::dd[1]").innerText()).trim();
+    expect(new Date(shown).getTime()).toBe(blockTime);
+    expect(shown).not.toContain("runs at"); // no override: it runs at its block's time
     const hash = await report.locator(".envelope-input-hash").innerText();
     await report.locator(".export-download").click();
     await expect(report.locator(".export-confirm")).toContainText("outside the encrypted data volume");

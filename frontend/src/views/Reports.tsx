@@ -558,6 +558,10 @@ function MovementEntry({ m }: { m: Movement }) {
   if (m.to !== undefined) lines.push(["To account", `#${m.to}${m.fee_sats ? `, fee ${btc(m.fee_sats)} BTC` : ""}`]);
   if (m.method !== null)
     lines.push(["Lots chosen by", `${method(m.method)}${m.method === "fifo" ? (m.standing_order ? " (the account's standing order)" : " (the fallback)") : ""}`]);
+  // the time a stored choice of its lots is judged against (ADR 0046 §2), beside the moment it ran at
+  // when they differ (a chain event's ordering moment, a moved arrival's coin start; #561, #567)
+  if (m.recorded_time !== undefined)
+    lines.push(["Recorded time", `${m.recorded_time}${m.at !== undefined && m.at !== m.recorded_time ? ` (it runs at ${m.at})` : ""}`]);
   if (m.picks) lines.push(["Your choice", `${picks(m.picks)}${m.identified_at ? `, made ${m.identified_at}` : ""}`]);
   const fee = (p: Part) => (p.carried_fee ? `, carries a ${p.carried_fee}-sat fee from ${(p.carried_from ?? []).join(", ")}` : "");
   if (m.allocations.length > 0) lines.push(["Lots sold", m.allocations.map((a) => `${a.lot}: ${figures(a)}${fee(a)}`).join("; ")]);
