@@ -143,7 +143,9 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
       await page.locator("#event-add").click();
       await expect(rows).toHaveCount(count);
     };
-    const utc = (iso: string) => iso.slice(0, 19); // the harness's "...+00:00", as the form's UTC time
+    // the harness's "...+00:00" as the form's UTC time; Chrome writes whole minutes without seconds, and
+    // Playwright refuses a value the input would rewrite
+    const utc = (iso: string) => iso.slice(0, 19).replace(/:00$/, "");
     // the wallet's coin, bought at its block's time: 0.001 BTC for $49.50
     await record("p2p_buy", "Hot wallet", utc(chain.funded_at), "0.001", "49.50", 1);
     const bought = (await rows.filter({ hasText: "Buy (peer to peer)" }).locator(".id").innerText()).trim();
