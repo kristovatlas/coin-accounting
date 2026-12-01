@@ -1713,7 +1713,8 @@ def _coin_times(
     if chain is not None:
         for txid in sorted(chain.txs):
             tx = _one(chain.txs, txid)
-            if tx is None or tx.block_time is None:
+            # below the threshold it blocks as `unconfirmed` (T-207): not known spent yet
+            if tx is None or tx.block_time is None or tx.confirmations < chain.confirmations:
                 continue
             at = datetime.fromtimestamp(tx.block_time, UTC)
             for i in tx.inputs:
@@ -1722,24 +1723,39 @@ def _coin_times(
                 key = _outpoint(i.prevout)  # a coin two transactions spend stops the run (T-207): the first
                 if key not in spent or (at, txid) < spent[key]:
                     spent[key] = (at, txid)
+        groups: dict[tuple[str, int], list[Receipt]] = {}
         for r in chain.receipts:
-            copies = chain.txs.get(r.txid, ())  # as `_vouched` takes it: whole, or a coinbase
-            tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
-            if tx is None or tx.block_time is None or not 0 <= r.vout < len(tx.outputs):
-                continue
-            if tx.confirmations < chain.confirmations:  # it blocks as `unconfirmed`, classified by no start
-                continue
-            if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
-                continue  # change or a self-transfer: its coins trace from the user's own (§2)
-            if (
-                r.sats <= 0  # no coin (§3)
-                or tx.outputs[r.vout].unspendable  # burned, never a coin (§3)
-                or f"{r.txid}:{r.vout}" in covered  # its links' (§4): it never enters the pool
-                or r.account in chain.other_method  # blocks whatever its start (§3)
-            ):
-                continue
-            arrived.setdefault(r.account, []).append((datetime.fromtimestamp(tx.block_time, UTC), r.txid))
+            groups.setdefault((r.txid, r.account), []).append(r)
+        for (txid, account), every in sorted(groups.items()):
+            when = _classified(txid, account, every, chain, covered)
+            if when is not None:
+                arrived.setdefault(account, []).append((when, txid))
     return spent, arrived
+
+
+def _classified(
+    txid: str, account: int, every: Sequence[Receipt], chain: Chain, covered: Set[str]
+) -> datetime | None:
+    """The raw block time of `txid`'s coins from outside into `account` that a tracking start classifies,
+    judged as `_receipts` judges them, or None if it classifies none. Not: an output of no value (§3)
+    or linked whole (§4); a wallet whose method tracing doesn't support (it blocks whatever its start,
+    §3); a transaction the cache can't vouch for (`_vouched`: not cached whole or in a block, or
+    contradicting the sync's rows), below the confirmation threshold, spending the user's own coins (its
+    coins trace from them, §2), or with outputs it can't tell apart; a burned output (§3). Each of those
+    blocks the run, or isn't the start's to classify."""
+    rs = [r for r in every if r.sats > 0 and f"{txid}:{r.vout}" not in covered]
+    if not rs or account in chain.other_method:
+        return None
+    tx = _vouched(txid, rs, account, chain, covered)
+    if isinstance(tx, str) or tx.block_time is None or tx.confirmations < chain.confirmations:
+        return None
+    if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
+        return None
+    ranks = _ranks(tx)
+    coins = [ranks[r.vout] for r in rs if not tx.outputs[r.vout].unspendable]
+    if not coins or any(rank is None for rank in coins):
+        return None
+    return datetime.fromtimestamp(tx.block_time, UTC)
 
 
 @dataclass(frozen=True, slots=True)

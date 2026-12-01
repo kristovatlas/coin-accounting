@@ -1,10 +1,11 @@
 """After-the-fact coin tracing records (ADR 0041 §5; THREAT_MODEL T-508): the audit trail and the report
 mark a link edit made after its coin was spent, and a tracking start set or changed after a coin it
-reclassifies arrived. The figures use the current records; these only mark them."""
+classifies arrived. The figures use the current records; these only mark them."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -43,6 +44,7 @@ def chain(*txs: Tx, receipts: tuple[Receipt, ...] = ()) -> Chain:
         {MINE: WALLET},
         receipts=receipts,
         zone=ZoneInfo("UTC"),
+        places={t.txid: (120, 1) for t in txs},  # each in block 120, as the receipts' rows say
     )
 
 
@@ -265,12 +267,8 @@ def test_a_burned_or_empty_output_isnt_classified_by_a_tracking_start_adr0041() 
 def test_an_other_method_wallets_coin_isnt_classified_by_a_tracking_start_adr0041() -> None:
     """Its coins from outside block whatever its start (§3)."""
     base = chain(coin(), receipts=(receipt(),))
-    other = Chain(
-        base.self_custody,
-        base.txs,
-        base.owners,
-        receipts=base.receipts,
-        zone=base.zone,
+    other = replace(
+        base,
         other_method=frozenset({WALLET}),
     )
     assert after_the_fact([moved_start()], other) == ()
@@ -318,14 +316,7 @@ def test_a_coin_below_the_confirmation_threshold_isnt_classified_by_a_tracking_s
     base = chain(coin(), receipts=(receipt(),))
     assert coin().confirmations == 6
     for threshold, marked in ((6, 1), (7, 0)):
-        c = Chain(
-            base.self_custody,
-            base.txs,
-            base.owners,
-            receipts=base.receipts,
-            zone=base.zone,
-            confirmations=threshold,
-        )
+        c = replace(base, confirmations=threshold)
         assert len(after_the_fact([moved_start()], c)) == marked
 
 
@@ -349,3 +340,68 @@ def test_the_audit_trail_doesnt_call_the_marks_it_lists_unrecorded_adr0041() -> 
     assert len(mine) == 1
     assert "`after_the_fact`" in mine[0]
     assert "which of the trail's entries" in mine[0]
+
+
+def test_a_spend_below_the_confirmation_threshold_doesnt_mark_a_link_adr0041() -> None:
+    """It blocks as `unconfirmed` (T-207): not known spent until it reaches the threshold."""
+    at = SPENT + timedelta(days=1)
+    base = chain(coin(), spend())
+    for threshold, marked in ((6, 1), (7, 0)):
+        c = replace(base, confirmations=threshold)
+        assert len(after_the_fact([link_row(at)], c)) == marked
+
+
+def _skipped_receipts() -> list[tuple[str, Chain]]:
+    whole = coin()
+    partial = Tx(
+        whole.txid, whole.blockhash, 6, whole.block_time, (TxIn(Outpoint("dd" * 32, 0), 0),), whole.outputs
+    )
+    unplaced = Tx(whole.txid, None, 0, None, whole.inputs, whole.outputs)
+    twice = Chain(
+        frozenset({WALLET}),
+        {COIN: (whole, whole)},
+        {MINE: WALLET},
+        receipts=(receipt(),),
+        zone=ZoneInfo("UTC"),
+    )
+    beyond = Receipt(WALLET, COIN, 5, 2_000, "cc" * 32, 120, MINE)
+    return [
+        ("not cached", chain(receipts=(receipt(),))),
+        ("two copies", twice),
+        ("not whole", chain(partial, receipts=(receipt(),))),
+        ("no block time", chain(unplaced, receipts=(receipt(),))),
+        ("no such output", chain(whole, receipts=(beyond,))),
+        # the sync's row names another block, or other sats, than the cached copy: `cache_mismatch`
+        ("another block", chain(whole, receipts=(Receipt(WALLET, COIN, 0, 2_000, "ee" * 32, 120, MINE),))),
+        ("other sats", chain(whole, receipts=(Receipt(WALLET, COIN, 0, 1_999, "cc" * 32, 120, MINE),))),
+    ]
+
+
+@pytest.mark.parametrize(("case", "c"), _skipped_receipts(), ids=[k for k, _ in _skipped_receipts()])
+def test_a_receipt_the_cache_cant_vouch_for_isnt_classified_by_a_tracking_start_adr0041(
+    case: str, c: Chain
+) -> None:
+    """As `_vouched` takes a receipt: one cached copy, whole or a coinbase, in a block, with the output;
+    else the run blocks on it already, and no mark is made (never a crash)."""
+    assert after_the_fact([moved_start()], c) == (), case
+
+
+@pytest.mark.parametrize(
+    "at",
+    [
+        "2025-01-01T00:00:00+01:00",
+        "2025-01-01T00:00:00.000+00:00",
+        "2025-01-01 00:00:00+00:00",
+        "2008-01-01T00:00:00+00:00",
+    ],
+)
+def test_a_change_log_time_not_written_as_the_app_writes_one_is_refused_t408(at: str) -> None:
+    """Another offset or form, or a time before the genesis block, is damage, as `_stored_moment` judges."""
+    with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
+        after_the_fact(
+            [tr.Logged(1, at, "lot_link", f"3:{COIN}:0", None, "null", "user")], chain(coin(), spend())
+        )
+    state = json.dumps({"start": at, "entered_at": "2025-01-01T00:00:00+00:00"})
+    row = tr.Logged(1, "2025-01-01T00:00:00+00:00", "tracking_start", str(WALLET), None, state, "user")
+    with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
+        after_the_fact([row], chain(coin(), receipts=(receipt(),)))

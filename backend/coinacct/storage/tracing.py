@@ -270,14 +270,17 @@ def history(conn: sqlite3.Connection) -> tuple[Logged, ...]:
 
 
 def logged_at(row: Logged) -> datetime:
-    """When `row` was entered: its app-set time (T-408). Damage is refused."""
+    """When `row` was entered: its app-set time (T-408), in UTC as `change_log.now()` writes it. Damage
+    is refused: another offset or form, or a time before the genesis block."""
+    return _logged_moment(row.at)
+
+
+def _logged_moment(text: object) -> datetime:
+    """A logged UTC moment, as the app writes one (`_stored_moment`'s rule), from the genesis block on."""
     try:
-        at = datetime.fromisoformat(row.at)
+        return _stored_moment(text)
     except ValueError:
         raise TracingError(_DAMAGED) from None
-    if at.utcoffset() is None:
-        raise TracingError(_DAMAGED)
-    return at
 
 
 def logged_outpoint(row: Logged) -> str:
@@ -312,12 +315,10 @@ def _logged_start(text: str | None) -> datetime | None:
         state = None if text is None else json.loads(text)
         if state is None:
             return None
-        start = datetime.fromisoformat(state["start"])
+        start = state["start"]
     except (ValueError, TypeError, KeyError, RecursionError):  # RecursionError: JSON nested too deep
         raise TracingError(_DAMAGED) from None
-    if start.utcoffset() is None:
-        raise TracingError(_DAMAGED)
-    return start
+    return _logged_moment(start)
 
 
 def _arrival_wallet(event: ev.Event) -> int | None:
