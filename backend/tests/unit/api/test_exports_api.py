@@ -324,6 +324,58 @@ _LATE_COLUMNS: dict[str, str] = {
     "replayed": "replayed",
 }
 _STANDING_COLUMNS = _PART_COLUMNS | {"event": "late_event", "to": "to_account"}
+# The trail's other lists, each its own CSV part (#563), and its keys and the parts that carry them:
+# a key the JSON trail gains that isn't named here fails every audit-trail export test.
+_DIFFERS_COLUMNS: dict[str, str] = {
+    "acquired": "differs_acquired",
+    "always_long": "always_long",
+    "loss_from": "loss_from",
+    "fifo": "fifo_place",
+    "gift": "gift",
+    "unknown": "unknown_basis_replaced",
+    "allocated_sats": "allocated_sats",
+    "allocated_basis": "allocated_basis",
+    "allocated_loss_basis": "allocated_loss_basis",
+    "replaced_sats": "replaced_sats",
+    "replaced_basis": "replaced_basis",
+    "replaced_loss_basis": "replaced_loss_basis",
+}
+_POOL_COLUMNS: dict[str, str] = {"account": "pool_account", "lot": "pool_lot", "sats": "sats"}
+_TRAIL_KEYS = {
+    "movements": 0,  # the lot parts
+    "opening_differs": 1,
+    "pool": 2,
+    "not_recorded": 3,
+    "late": 4,
+    # the envelope's part (its own tests compare it): the year is the export's parameter
+    **dict.fromkeys(
+        (
+            "tax_year",
+            "replay_stopped",
+            "positions",
+            "stale",
+            "automatic",
+            "opening_late",
+            "app_version",
+            "ruleset",
+            "settings",
+            "input_hash",
+            "input_hash_format",
+            "unsupported",
+        ),
+        5,
+    ),
+}
+
+
+def _same_list(items: list[dict[str, Any]], part: list[list[str]], columns: dict[str, str]) -> None:
+    """A JSON list's items are a CSV part's rows, in order, each value in the column the map names
+    (an unnamed key fails), and nothing else in that part."""
+    header, *values = part
+    rows = [dict(zip(header, v, strict=True)) for v in values]
+    assert len(rows) == len(items), (items, rows)
+    for item, row in zip(items, rows, strict=True):
+        assert {columns[k]: _cell(k, v) for k, v in item.items()} == row, (item, row)
 
 
 def _cell(key: str, value: Any) -> str:
@@ -393,6 +445,10 @@ def _every_json_field_has_a_column(trail: dict[str, Any], parts: list[list[list[
                 assert row[_LATE_COLUMNS[key]] == _cell(key, warning[key]), (key, warning, row)
             _same_part(_STANDING_COLUMNS, part, row)
     assert next(late_rows, None) is None
+    assert set(trail) == set(_TRAIL_KEYS), set(trail) ^ set(_TRAIL_KEYS)  # each top-level key has a home
+    _same_list(trail["opening_differs"], parts[1], _DIFFERS_COLUMNS)
+    _same_list(trail["pool"], parts[2], _POOL_COLUMNS)
+    assert [row[0] for row in parts[3][1:]] == trail["not_recorded"]
 
 
 _LATE = [
@@ -544,6 +600,16 @@ def test_the_audit_trail_csv_carries_a_gifts_parts_and_its_late_standing_lots_44
         "yes",
         "40.00",
     )
+
+
+def test_the_audit_trail_csv_lists_a_wallets_lots_on_no_coin_adr0041(w: Exporting) -> None:
+    """A wallet buy linked to no coin stays in the pool: the CSV's pool part lists it as the JSON
+    trail's `pool` does (`trail_csv` compares the two, #563)."""
+    unlinked = w.add("buy", w.wallet, "2025-01-02T12:00:00Z", 700, usd="7.00")
+    reply = w.trail_csv()
+    assert reply.status == 200, reply.body
+    pool = _parts(reply.body.decode("utf-8"))[2]
+    assert pool == [["pool_account", "pool_lot", "sats"], [str(w.wallet), str(unlinked), "700"]]
 
 
 def _same_allocation(row: dict[str, str], part: dict[str, Any]) -> None:
