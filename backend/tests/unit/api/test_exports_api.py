@@ -222,7 +222,7 @@ def test_the_audit_trail_csv_names_a_wallet_transactions_leaving_kind_adr0041(w:
     ] == [("wallet_tx", "spend", sent, "allocation")]
 
 
-def test_the_audit_trail_csv_shows_the_time_a_late_choice_is_judged_against_561(w: Exporting) -> None:
+def test_the_audit_trail_csv_shows_a_traced_spends_recorded_time_561(w: Exporting) -> None:
     """A traced spend runs at its override, and its recorded time is its block time (ADR 0046 §2, §6;
     its coins choose its lots): its row carries both, as the JSON trail does (`trail_csv` compares them)."""
     _, coin = w.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")

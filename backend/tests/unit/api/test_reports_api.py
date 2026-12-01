@@ -484,7 +484,7 @@ def test_the_audit_trail_shows_an_override_beside_its_block_time_adr0046(world: 
     )
 
 
-def test_the_audit_trail_shows_the_time_a_late_choice_is_judged_against_561(world: World) -> None:
+def test_the_audit_trail_shows_a_traced_spends_recorded_time_561(world: World) -> None:
     """A traced spend's recorded time is its block time, whatever its stored time or an override says
     (ADR 0046 §2, §6): the trail shows it beside the moment it ran at. (Its coins choose its lots, so no
     stored choice is judged against it, ADR 0041 §2; a withdrawal's would be, as below.)"""

@@ -68,6 +68,10 @@ test("the reports view shows a year's sale, its audit trail and every report's e
     const trail = page.locator("#report-audit-trail .audit-entry");
     await expect(trail).toHaveCount(2);
     await expect(page.locator(`#report-audit-trail .audit-entry[data-event="${sale}"]`)).toContainText("FIFO");
+    // the time a choice of its lots would be judged against: an off-chain sale's own moment (#567)
+    const recorded = page.locator(`#report-audit-trail .audit-entry[data-event="${sale}"] dt`, { hasText: "Recorded time" });
+    await expect(recorded).toHaveCount(1);
+    await expect(recorded.locator("xpath=following-sibling::dd[1]")).toHaveText(/^2025-03-01T10:00:00(\+00:00|Z)$/);
     await expect(page.locator("#report-audit-trail .audit-not-recorded li").first()).toBeVisible();
     await expect(page.locator("#report-audit-trail .audit-pool")).toHaveCount(0); // no lot left on no coin
 
