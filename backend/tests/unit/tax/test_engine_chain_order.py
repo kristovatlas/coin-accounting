@@ -14,6 +14,8 @@ import pytest
 from coinacct.tax.engine import (
     Acquisition,
     ChainPlace,
+    Coin,
+    CoinLot,
     Disposal,
     EngineError,
     Event,
@@ -367,3 +369,97 @@ def test_a_wallet_transactions_recorded_time_is_its_block_time_before_an_earlier
             [*COIN, placed(spend("s", early, raw_at=late), early, ChainPlace(100, 3, NOON, early))],
             wallets=WALLETS,
         )
+
+
+def _moved_withdrawal(raw_at: datetime, chosen: datetime) -> list[Event]:
+    """A withdrawal moved to its coin (ADR 0046 §3): it runs an hour before the block time, at the coin's
+    earlier override (§6), recorded at the block time; the user chose the later lot before that."""
+    early = NOON - timedelta(hours=1)
+    return [
+        Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")),
+        Acquisition("e2", "x", date(2024, 2, 1), "buy", 1_000, D("30.00")),
+        Transfer(
+            "wd",
+            "x",
+            "w",
+            DAY,
+            early,
+            "withdrawal",
+            1_000,
+            100,
+            (Pick("e2", 1_000),),
+            chosen,
+            coins=(Coin("c:0", 900, 900),),
+            raw_at=raw_at,
+        ),
+    ]
+
+
+def test_a_moved_withdrawals_choice_between_an_earlier_override_and_the_block_time_is_on_time_adr0046() -> (
+    None
+):
+    """#485: the moved withdrawal is recorded at the earlier of its own time and its coin's block time,
+    whatever the override; a choice made after the override but before the block time isn't late (§6: an
+    override never makes an on-time choice late)."""
+    chosen = NOON - timedelta(minutes=30)
+    assert run(_moved_withdrawal(NOON, chosen), wallets=WALLETS).late == ()
+    # judged against the override instead, the same choice would be late
+    early = NOON - timedelta(hours=1)
+    assert [w.disposal for w in run(_moved_withdrawal(early, chosen), wallets=WALLETS).late] == ["wd"]
+
+
+def test_a_moved_withdrawals_recorded_time_more_than_the_override_range_after_its_moment_is_refused() -> None:
+    """The allowance is the override's range (two hours), never more."""
+    early = NOON - timedelta(hours=1)
+    ok = early + timedelta(hours=2)
+    assert run(_moved_withdrawal(ok, early), wallets=WALLETS).allocations is not None
+    with pytest.raises(EngineError, match="recorded time is after its moment"):
+        run(_moved_withdrawal(ok + timedelta(seconds=1), early), wallets=WALLETS)
+
+
+def test_only_a_linked_arrival_may_be_recorded_after_its_moment_adr0046() -> None:
+    """The allowance is a moved arrival's (one with linked coins): any other transfer recorded after its
+    moment is still refused, however little."""
+    early = NOON - timedelta(hours=1)
+    plain = Transfer(
+        "wd", "x", "w", DAY, early, "withdrawal", 1_000, 100, raw_at=early + timedelta(minutes=1)
+    )
+    with pytest.raises(EngineError, match="recorded time is after its moment"):
+        run([Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")), plain], wallets=WALLETS)
+
+
+def test_a_moved_withdrawal_under_an_earlier_override_sets_the_opening_deadline_at_it_adr0046() -> None:
+    """§6: the opening deadline takes the earlier of the override and the block time, for a moved arrival
+    as for a chain event; its recorded time stays the block time for its own choice (#485)."""
+    early = NOON - timedelta(hours=1)
+    allocation = opening(
+        OpeningLot(1_000, D("12.00"), date(2023, 1, 1)), account="x", recorded_at=NOON - timedelta(minutes=30)
+    )
+    moved = Transfer(
+        "wd", "x", "w", DAY, early, "withdrawal", 1_000, 100, coins=(Coin("c:0", 900, 900),), raw_at=NOON
+    )
+    result = run([HELD[0], HELD[1], allocation, moved], wallets=WALLETS)
+    assert result.opening_late == (LateOpening("open", NOON - timedelta(minutes=30), early, "wd"),)
+
+
+def test_a_moved_withdrawal_near_the_calendars_end_is_checked_without_overflow() -> None:
+    """The range check compares differences, so a moment within two hours of the last representable
+    time is refused with the engine's own error, never an overflow."""
+    end = datetime.max.replace(tzinfo=UTC) - timedelta(hours=1)
+    moved = Transfer(
+        "wd",
+        "x",
+        "w",
+        end.date(),
+        end,
+        "withdrawal",
+        1_000,
+        100,
+        coins=(Coin("c:0", 900, 900),),
+        raw_at=end + timedelta(minutes=30),
+    )
+    late = replace(moved, at=end - timedelta(hours=2), raw_at=end + timedelta(minutes=30))
+    with pytest.raises(EngineError, match="recorded time is after its moment"):
+        run([Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")), late], wallets=WALLETS)
+    result = run([Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")), moved], wallets=WALLETS)
+    assert result.coins == (CoinLot("c:0", "e1@wd", 900),)
