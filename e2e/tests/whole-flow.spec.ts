@@ -8,7 +8,8 @@
 // (ADR 0041). The production build under the real CSP. Synthetic regtest data only: the harness makes
 // the coin and the deposit on a chain with fixed block times (e2e/harness/deposit.py). The network
 // guard's log must show no connection, name lookup or child process off loopback (F1–F3, T-305): the
-// flow needs none.
+// flow needs none. It ends by overriding the deposit's block time, then crossing it with a later
+// purchase, so the reports show a chain-order block naming both events (ADR 0046, #461, #567).
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
@@ -241,6 +242,25 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     const [, recordedAt, runsAt] = /^(\S+) \(it runs at (\S+)\)$/.exec((await recordedText.innerText()).trim()) ?? [];
     expect(new Date(recordedAt).getTime()).toBe(blockTime);
     expect(new Date(runsAt).getTime()).toBe(new Date(`${minute}:00Z`).getTime());
+
+    // 11. A Broker purchase recorded at the override's moment: the deposit, which pays the Broker
+    // account, would now run at or after it, so the ledger can't keep chain order and every report is
+    // blocked, naming both events and the remedy (ADR 0046 §1, #461).
+    const crossing = await post(page, "/api/events", {
+      kind: "buy",
+      account,
+      at: `${minute}:00Z`,
+      sats: 1_000,
+      usd: "0.50",
+    });
+    await page.locator("#reports-refresh").click();
+    const chainOrder =
+      `Event ${deposit} can't run in chain order: its transaction would run after event ${crossing}, which is recorded ` +
+      "at or after its block time (or your override of it), or brings a coin it spends. " +
+      `Correct one of their timestamps, or unlink or correct event ${crossing}.`;
+    for (const id of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"]) {
+      await expect(page.locator(`${id} .report-blocked li`).filter({ hasText: `Event ${deposit} ` }), id).toHaveText([chainOrder]);
+    }
 
     expect(await violations()).toEqual([]);
     expect(netFindings(app)).toEqual([]);
