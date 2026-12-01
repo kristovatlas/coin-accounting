@@ -997,7 +997,8 @@ def _untraced(item: Any) -> dict[str, Any]:
     """A coin-tracing block (ADR 0041, ADR 0046): the ledger's own checks', or the engine's."""
     if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
         found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
-        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
+        # the other stored event a chain-order block (ADR 0046 §1) or an over-filling `bad_link` (#534) names
+        if item.other is not None:
             found["other"] = item.other
         if item.other_txid is not None:  # or a date block the received transaction that pushed it
             found["other_txid"] = item.other_txid

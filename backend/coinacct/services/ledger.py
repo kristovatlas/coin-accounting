@@ -459,7 +459,8 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
     with the links before it in the engine's order, claims more of an output than it holds is `bad_link`,
     naming the first earlier event whose links count (the wrong link may be another; the earlier links
     still wait, as the engine takes them once the
-    copy is placed; only an acquisition's earlier links count, none on identical outputs), and links to
+    copy is placed; only an acquisition is judged, on an output no earlier move links, and only an
+    acquisition's earlier links count, none on identical outputs), and links to
     identical outputs are `identical_outputs` unless one acquisition links them all (`_overfilled`,
     `_identical`). A link to a coin already spent is the engine's, once the copy is placed, since only
     then is it known which came first."""
@@ -1543,26 +1544,33 @@ def _overfilled(
     without it: the engine blocks just those once the copy is placed, and the first, correct link isn't
     taken for a wrong one (#534, #527). A withdrawal or self-transfer holds only the lots its account
     has, and one from an account without lots never reaches the engine's link check, so it is neither
-    counted nor judged here: the sats held are a floor, and a link over-fills only when
+    counted nor judged here; and what it holds can make the engine drop an earlier acquisition, freeing
+    room for the links after it, so on an output a move links, no later link is judged either. On the
+    outputs left, every claimant is an acquisition, whose links hold exactly their sats or (over-filling)
+    none, so the sats held are exact, and a link over-fills only when
     the links certainly over-fill the output, so the engine blocks it once the copy is placed, if its
     wallet is still traced then (a placed copy can leave it out for another reason); one that might fit
     waits for the sync. The caller checked each vout is its transaction's."""
     held: dict[tuple[str, int], int] = {}
     first: dict[tuple[str, int], int] = {}
     out: dict[int, int | None] = {}
+    moved: set[tuple[str, int]] = set()  # the outputs a move links: no link after it is judged
     for event_id in sorted(arrivals, key=lambda i: (by_id[i].at, i)):
         # a move's links hold only the lots its account has (a shortfall leaves the rest unlinked,
         # blocking), and a move from an account with no lots never reaches the engine's link check: what
         # it holds, or whether it is judged at all, isn't known before the run, so only an acquisition
         # counts toward an output, or is judged against it
-        if by_id[event_id].kind not in ACQUISITIONS:
-            continue
         tx, links = arrivals[event_id]
         keys = [(tx.txid, h.link.vout) for h in links]
+        if by_id[event_id].kind not in ACQUISITIONS:
+            # and what it holds may make the engine drop an earlier acquisition, freeing room on the
+            # output: what the links after it hold isn't known before the run, so they aren't judged
+            moved.update(keys)
+            continue
         over = [
             k
             for k, h in zip(keys, links, strict=True)
-            if held.get(k, 0) + h.link.sats > tx.outputs[k[1]].sats
+            if k not in moved and held.get(k, 0) + h.link.sats > tx.outputs[k[1]].sats
         ]
         if over:
             out[event_id] = first.get(over[0])  # none: a link alone over its value (`_link_block`'s)
