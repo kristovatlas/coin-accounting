@@ -24,6 +24,8 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   ledger passes no other method).
 - **Holdings** as of a date are the lots the engine's run up to that date left (`ledger.run_upto`),
   blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
+  `holdings_today` takes the date from the injected clock in the run's time zone (the sell planner's
+  "today", PLAN §7).
 - **Income** rows name no source yet.
 - **The audit trail** (`audit_trail`) is the tax year's events with the lot movements the engine
   recorded for each, and the events whose choice went stale marked as taking FIFO, with the choice

@@ -1,6 +1,6 @@
 // M4's sell planner (PLAN §5): import an address with real regtest history, let the chain jobs scan it,
-// and see its coins under "No known link" (never "private", T-505), with basis and holding period named
-// as not available yet (#293). Then record a withdrawal from an exchange whose transaction paid one of
+// and see its coins under "No known link" (never "private", T-505), with no basis figures: its wallet has
+// no tracking start, so the reports, and the planner's basis, are blocked (T-509). Then record a withdrawal from an exchange whose transaction paid one of
 // them: that coin is linked to the exchange, certainly, and its address's other coins by reuse (T-511).
 // Then the user removes that link (an override), sees it listed with what it kept off, and undoes it.
 // The production build under the real CSP. Synthetic regtest data only: the harness mines to a public

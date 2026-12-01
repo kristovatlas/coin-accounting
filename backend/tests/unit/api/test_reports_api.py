@@ -5,10 +5,9 @@ data only."""
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -78,7 +77,7 @@ class World:
             status=lambda: NodeStatus(online=False, chain="regtest", reasons=()),
             on_quit=lambda: None,
             events=Events(self.db, reader, now=lambda: NOW),
-            reports=Reports(Ledger(reader)),
+            reports=Reports(Ledger(reader), now=lambda: datetime.fromisoformat(NOW)),  # a fixed clock
         )
         session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
         self.auth = {"Authorization": f"Bearer {session}"}
@@ -261,11 +260,15 @@ def test_holdings_today_are_on_the_date_the_server_takes_in_the_tax_time_zone(wo
     """`as_of=today`: the server picks the date (the sell planner's), in the zone tax dates are taken in,
     and names it; any other word is refused like a malformed date."""
     _sales(world)
-    zone = ZoneInfo(world.get("/api/reports/holdings?as_of=2025-01-01").json()["settings"]["time_zone"])
-    before = datetime.now(zone).date()
     out = world.get("/api/reports/holdings?as_of=today").json()
-    assert date.fromisoformat(out["as_of"]) in {before, datetime.now(zone).date()}  # across midnight
-    assert "coins" in out and "blocked" not in out
+    # the fixture's clock, 2026-10-14T12:00Z, in the zone tax dates are taken in (the service test
+    # covers one where the date differs from UTC's)
+    assert (out["as_of"], out["settings"]["time_zone"]) == ("2026-10-14", "UTC")
+    assert "blocked" not in out, out
+    # the coins come from the run up to that date: the change holds half of the later lot, long-term
+    assert [(c["outpoint"], c["sats"], c["basis"], c["long_term"]) for c in out["coins"]] == [
+        (f"{3:064x}:1", 500, "10.00", True)
+    ]
     reply = world.get("/api/reports/holdings?as_of=tomorrow")
     assert (reply.status, reply.json()) == (422, {"error": "as_of is a date, YYYY-MM-DD"})
 

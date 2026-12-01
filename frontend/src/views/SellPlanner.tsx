@@ -78,7 +78,8 @@ function Basis({ coin, held }: { coin: Point; held: Held | null }) {
     <ul className="planner-basis">
       {parts.map((c) => (
         <li key={c.lot}>
-          ${c.basis} basis, {term(c.long_term)} (acquired {c.acquired}, lot {c.lot}
+          ${c.basis} basis, {term(c.long_term)} ({c.loss_basis === null ? "acquired" : "held from, the donor's"}{" "}
+          {c.acquired}, lot {c.lot}
           {parts.length > 1 ? `, ${btc(c.sats)} BTC` : ""})
           {c.loss_basis !== null &&
             c.loss_long_term !== null &&

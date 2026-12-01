@@ -31,8 +31,10 @@ A row of an inherited lot reads "INHERITED" in column (b) instead of a date (`Ro
 gain, from the same allocations as Form 8949. **Holdings** (`holdings`): the lots an engine run up to a
 date left, each with its basis, its holding periods on that date and, given a price, its value and
 unrealized gain (a gift's by its dual basis: a gain over the donor's basis, a loss under the FMV at the
-gift with the gift date's holding period, none between). Every one of them is blocked as Form 8949 is,
-and carries the rule set, the stated positions, the late warnings and a stopped replay.
+gift with the gift date's holding period, none between), and each lot's part on each coin a
+coin-traced wallet holds, with its share of the lot's bases (`HeldCoin`, for the sell planner). Every
+one of them is blocked as Form 8949 is, and carries the rule set, the stated positions, the late
+warnings and a stopped replay.
 
 **Audit trail** (`audit_trail`; PLAN §8, T-503): every event of the tax year in the engine's order, each
 with the lot movements the engine recorded for it, from `Result` alone (`Movement`): an acquisition's
@@ -527,7 +529,7 @@ class HeldCoin:
     """One lot's part on one coin a coin-traced wallet holds (ADR 0041), with that part's share of the
     lot's bases (`share`, by sats) and the lot's holding periods on the date asked about: what a sale of
     that coin alone would take, for the sell planner (PLAN M4). Each share is rounded to the cent on its
-    own, as the engine's for a sale of that part, so a lot's shares on three or more coins may differ
+    own, as the engine's for a sale of that part, so a lot's shares on two or more coins may differ
     from its basis by a cent."""
 
     outpoint: str  # txid:vout
