@@ -130,8 +130,8 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await expect(entry).toContainText(`${opening}@2: 0.00040000 BTC acquired 2022-06-01, basis 6.00, loss basis 5.00 from 2023-01-01`);
     await expect(page.locator("#report-audit-trail .audit-opening-differs li")).toHaveCount(3);
     await expect(page.locator("#report-audit-trail .audit-opening-late")).toHaveCount(0);
+    expect(await violations()).toEqual([]);
   } finally {
     await stop(app);
   }
-  expect(violations).toEqual([]);
 });
