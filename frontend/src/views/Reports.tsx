@@ -79,9 +79,9 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "chain_order" && other !== undefined)
     return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time (or your override of it), or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
-    return `Event ${event}'s transaction would run after event ${other}'s, whose block time (or your override of it) is dated later, so it would take another tax date than its own block's. To keep them in date order, give one of the two transactions a block-time override under Coin tracing, within two hours of its own block's time.`;
+    return `Event ${event}'s transaction would run after event ${other}'s, whose block time (or your override of it) is dated later, so it would take another tax date than its own (its block time's, or your override's). To keep them in date order, give one of the two transactions a block-time override under Coin tracing, or change or withdraw the one it has, within two hours of its own block's time.`;
   if (reason === "chain_order") // the engine's own check, which names no other event
-    return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time (or your override of it). Correct one of their timestamps, or unlink or correct the other event.`;
+    return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time (or your override of it). Correct one of their timestamps (or change or withdraw the override under Coin tracing), or unlink or correct the other event.`;
   if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
   if (reason === "no_transaction")
     return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again. If it stays blocked, check the transaction ID entered for event ${event}: to correct it, remove the event and add it again.`;
@@ -100,7 +100,7 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
 // A chain event pushed onto another date by a transaction no stored event names (a received coin's, or an
 // unrecorded wallet transaction's) whose block time, or the user's override of it, is dated later (ADR 0046 §1, §6).
 const DATE_PUSHED = (what: string, by?: string) =>
-  `${what} would run after ${by !== undefined ? `transaction ${by}` : "a transaction no event records"}, whose block time (or your override of it) is dated later, so it would take another tax date than its own block's. To keep them in date order, give one of the two transactions a block-time override under Coin tracing, within two hours of its own block's time.`;
+  `${what} would run after ${by !== undefined ? `transaction ${by}` : "a transaction no event records"}, whose block time (or your override of it) is dated later, so it would take another tax date than its own (its block time's, or your override's). To keep them in date order, give one of the two transactions a block-time override under Coin tracing, or change or withdraw the one it has, within two hours of its own block's time.`;
 
 // A block time override that no longer holds: a reorg moved its transaction to another block, or the
 // block's time moved more than two hours from it (ADR 0046 §6). It is neither applied nor dropped.
@@ -128,9 +128,9 @@ function receivedTx(account: number, txid: string, reason: string, other?: numbe
   if (reason === "identical_outputs")
     return `${tx} pays it two outputs of the same value and script, so which one takes which lots can't be told apart. Record one purchase covering these coins and link it to each of them.`;
   if (reason === "chain_order" && other !== undefined)
-    return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time (or your override of it). Correct that event's timestamp.`;
+    return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time (or your override of it). Correct that event's timestamp, or change or withdraw the transaction's block-time override under Coin tracing.`;
   if (reason === "chain_date" && other !== undefined)
-    return `${tx} would run after event ${other}'s transaction, whose block time (or your override of it) is dated later, so it would take another tax date than its own block's. To keep them in date order, give one of the two transactions a block-time override under Coin tracing, within two hours of its own block's time.`;
+    return `${tx} would run after event ${other}'s transaction, whose block time (or your override of it) is dated later, so it would take another tax date than its own (its block time's, or your override's). To keep them in date order, give one of the two transactions a block-time override under Coin tracing, or change or withdraw the one it has, within two hours of its own block's time.`;
   if (reason === "chain_date") return DATE_PUSHED(tx, otherTxid);
   return `${tx} can't be traced: ${reason}.`;
 }
@@ -152,9 +152,9 @@ function unnamedTx(account: number, txid: string, reason: string, other?: number
   if (reason === "other_method")
     return `${tx} spends from a wallet whose standing method isn't oldest-first or whole-wallet FIFO, which coin tracing doesn't support yet. Change the wallet's standing method.`;
   if (reason === "chain_order" && other !== undefined)
-    return `${tx} can't run in chain order: event ${other}, of an account it touches, is recorded at or after its block time (or your override of it). Correct that event's timestamp.`;
+    return `${tx} can't run in chain order: event ${other}, of an account it touches, is recorded at or after its block time (or your override of it). Correct that event's timestamp, or change or withdraw the transaction's block-time override under Coin tracing.`;
   if (reason === "chain_date" && other !== undefined)
-    return `${tx} would run after event ${other}'s transaction, whose block time (or your override of it) is dated later, so it would take another tax date than its own block's. To keep them in date order, give one of the two transactions a block-time override under Coin tracing, within two hours of its own block's time.`;
+    return `${tx} would run after event ${other}'s transaction, whose block time (or your override of it) is dated later, so it would take another tax date than its own (its block time's, or your override's). To keep them in date order, give one of the two transactions a block-time override under Coin tracing, or change or withdraw the one it has, within two hours of its own block's time.`;
   if (reason === "chain_date") return DATE_PUSHED(tx, otherTxid);
   return `${tx} can't be traced: ${reason}.`;
 }
@@ -183,7 +183,7 @@ function receivedCoin(outpoint: string, reason: string): string {
   if (reason === "unrecorded_receipt")
     return `Coin ${outpoint} was received from outside after its wallet's tracking start, and no recorded purchase or transfer is linked to it. Record where it came from and link it, or move the tracking start, under Coin tracing.`;
   if (reason === "chain_order")
-    return `Coin ${outpoint} can't run in chain order: an event of its wallet is recorded at or after its block time (or your override of it). Correct that event's timestamp.`;
+    return `Coin ${outpoint} can't run in chain order: an event of its wallet is recorded at or after its block time (or your override of it). Correct that event's timestamp, or change or withdraw the block-time override of the transaction that paid it, under Coin tracing.`;
   return `Coin ${outpoint} can't be traced: ${reason}.`;
 }
 
