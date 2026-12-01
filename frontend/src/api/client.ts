@@ -481,6 +481,7 @@ export type AccountSetting = {
 export type Envelope = {
   stale: StaleWarning[];
   automatic: number[];
+  opening_late: LateOpening[]; // a 2025 opening allocation made after its deadline (T-508), blocked or not
   app_version: string;
   ruleset: string;
   settings: { time_zone: string; confirmations: number; accounts: AccountSetting[] };
@@ -668,7 +669,6 @@ export type AuditTrail = {
   movements: Movement[];
   pool: PoolLot[];
   not_recorded: string[];
-  opening_late: LateOpening[];
   opening_differs: OpeningDiffers[];
 };
 /** A report as a route returns it: the envelope, and either its figures or what blocks it. */

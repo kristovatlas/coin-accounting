@@ -1245,9 +1245,8 @@ def _report_body(report: Any) -> dict[str, Any]:
         return {
             "tax_year": report.tax_year,
             "movements": [_movement(m) for m in report.movements],
-            # the 2025 opening allocations' warnings (ADR 0008 §6): recorded after the deadline (T-508),
-            # and allocated sats and basis by date unlike the lots replaced
-            "opening_late": [_late_opening(w) for w in report.opening_late],
+            # the 2025 opening allocations' sats and basis by date unlike the lots replaced (ADR 0008
+            # §6); a late allocation is every report's warning (`opening_late`, T-508)
             "opening_differs": [_opening_differs(d) for d in report.opening_differs],
             # a coin-traced wallet's lots on no coin at the end: probably a duplicate buy or an
             # unrecorded sale (ADR 0041 §4)
@@ -1424,6 +1423,8 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
             for s in out.stale
         ],
         "automatic": list(out.automatic),
+        # a 2025 opening allocation recorded after its deadline (ADR 0008 §6, T-508): blocked or not
+        "opening_late": [_late_opening(w) for w in out.opening_late],
         # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
         "app_version": out.app_version,
         "ruleset": out.ruleset,

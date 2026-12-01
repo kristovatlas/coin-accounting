@@ -616,3 +616,11 @@ def test_the_audit_trail_csv_carries_a_late_and_differing_opening_allocation_t50
         ("2022-06-01", "1000", "0", "yes"),
         ("2024-01-02", "0", "1000", "no"),
     }
+    # every report's CSV envelope carries it, as its JSON does (T-508, #556)
+    reports = (("8949", "2025"), ("income", "2025"), ("summary", "2025"), ("holdings", "2025-12-31"))
+    for which, param in reports:
+        body = {"as_of": param} if which == "holdings" else {"year": param}
+        reply = w.post(f"/api/exports/{which}/download", body)
+        assert reply.status == 200, (which, reply.body)
+        envelope = _parts(reply.body.decode("utf-8"))[-1]
+        assert [v for f, v in (tuple(r) for r in envelope[1:]) if f == "opening_late"] == [late], which

@@ -646,7 +646,10 @@ class AuditTrail:
     movements: tuple[Movement, ...]  # in the engine's order
     replay_stopped: str | None = None
     late: tuple[LateIdentification, ...] = ()  # every late warning, as on Form 8949
-    opening_late: tuple[LateOpening, ...] = ()  # opening allocations recorded late (T-508)
+    # opening allocations recorded late (T-508). Nothing serializes this copy: the API and the CSV show the
+    # reports' envelope's (`services.reports.Report.opening_late`), which every report carries, blocked
+    # or not; the trail's unit test pins that the two come from the same run
+    opening_late: tuple[LateOpening, ...] = ()
     opening_differs: tuple[OpeningDiffers, ...] = ()  # allocated basis by date not the replaced
     pool: tuple[PoolLot, ...] = ()  # wallet lots on no coin at the end: probably a duplicate or a sale
     not_recorded: tuple[str, ...] = NOT_RECORDED

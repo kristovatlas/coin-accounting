@@ -365,10 +365,11 @@ def test_the_runtime_serves_imports_and_connects_them_to_the_chain_jobs(tmp_path
     assert call(rt.app, "GET", "/api/ledger", headers=auth).json()["allocations"] == []
     # and the report routes: the new wallet has no tracking start yet, so every report waits for one
     summary = call(rt.app, "GET", "/api/reports/summary?year=2025", headers=auth).json()
-    assert {k: summary.pop(k) for k in ("blocked", "stale", "automatic")} == {
+    assert {k: summary.pop(k) for k in ("blocked", "stale", "automatic", "opening_late")} == {
         "blocked": [{"kind": "untraced", "account": wallet.json()["id"], "reason": "no_tracking_start"}],
         "stale": [],
         "automatic": [],
+        "opening_late": [],
     }
     assert set(summary) == {
         "app_version",

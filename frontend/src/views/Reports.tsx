@@ -33,6 +33,7 @@ import {
   isBlocked,
   type Late,
   type Movement,
+  type LateOpening,
   type OpeningDiffers,
   type Part,
   type Pick,
@@ -94,7 +95,7 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "arrival_date")
     return `Event ${event} is recorded after its coin's block time, on a later date, so it can't run before the coin as a linked arrival must. Correct its timestamp to the date of the coin's block (or the block-time override), or unlink it.`;
   if (reason === "opening_allocation")
-    return `Event ${event} is a 2025 opening allocation in a coin-traced wallet, which the app doesn't support yet (ADR 0041 §5). Your coins there already carry their own basis: remove the allocation, or record the wallet's purchases and links instead.`;
+    return `Event ${event} is a 2025 opening allocation in a coin-traced wallet, which the app doesn't support yet (ADR 0041 §5). Your coins there already carry their own basis: clear any choice of lots naming its lots (such as ${event}@1), remove the allocation under Events, then record the wallet's purchases and link them to its coins.`;
   if (reason === "no_txid")
     return `Event ${event} spends from a coin-traced wallet but names no transaction. Remove the event and add it again with its transaction ID (events can't be edited yet).`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
@@ -191,8 +192,13 @@ function receivedCoin(outpoint: string, reason: string): string {
 }
 
 // Allocations can't be edited, and a removal is refused while a choice of lots names their lots (ADR 0008 §6).
-const REDO = (event: string) =>
-  `Allocations can't be edited yet: clear any choice of lots naming ${event === "each" ? "their" : `event ${event}'s`} lots (such as ${event === "each" ? "<id>" : event}@1), remove it under Events, enter it again, then choose its lots again by the new id.`;
+// Entered again, an allocation is dated when the user made the allocation it records: its deadline is
+// judged by that moment (T-508), so the text takes no position on which moment a correction has.
+const AGAIN = "enter it again, dated when you made the allocation it records";
+const REDO = (event: string | null) =>
+  event === null
+    ? `Allocations can't be edited yet: for each allocation, clear any choice of lots naming its lots (its event's id, then @1, @2 and so on), remove it under Events, ${AGAIN}, then choose its lots again by the new id.`
+    : `Allocations can't be edited yet: clear any choice of lots naming event ${event}'s lots (such as ${event}@1), remove it under Events, ${AGAIN}, then choose its lots again by the new id.`;
 
 // A placeholder lot: a received coin's, the wallet's pool fell short of it (ADR 0041 §4), or an opening
 // allocation's, for the sats it left out.
@@ -232,9 +238,9 @@ function blocking(b: Blocking): string {
         ? `Transaction ${b.txid}, which paid or spent coins of your wallets or is linked to a purchase or transfer, was reorganized out of the chain. A review of what was built on it isn't available yet (issue #359).`
         : `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
     case "opening_mismatch":
-      return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's earlier events, or the allocation: ${REDO(String(b.event))}`;
+      return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's earlier events, or the allocation. ${REDO(String(b.event))}`;
     case "opening_basis_added":
-      return `The 2025 opening allocations add basis: leaving out the acquisition dates whose replaced lots have an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations: ${REDO("each")}`;
+      return `The 2025 opening allocations add basis: leaving out every group of lots (those of one acquisition date, inheritance, gift and received date) in which a lot replaced has an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations. ${REDO(null)}`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }
@@ -250,6 +256,15 @@ function lateText(l: Late): string {
     : "your own earlier lots, because the replay had stopped";
   const standing = l.standing.length === 0 ? "no lots" : alternatives(l.standing);
   return `Event ${l.event}: your choice of lots was made late (${l.identified_at}), and it differs from what the account's standing order or FIFO would take. It is kept; under ${basis}, the lots would be ${standing}.`;
+}
+
+/** A 2025 opening allocation made after its deadline (T-508): every report shows it, blocked or not. */
+function openingLateText(w: LateOpening): string {
+  const deadline =
+    w.first === null
+      ? `the 2025 return's due date, April 15, 2026 (counted from when that day begins anywhere, ${w.deadline})`
+      : `your first 2025 sale, disposition or transfer (${typeof w.first === "number" ? `event ${w.first}` : "outpoint" in w.first ? `coin ${w.first.outpoint}` : `transaction ${w.first.transaction}`}, ${w.deadline})`;
+  return `Event ${w.event}, the 2025 opening allocation, was made ${w.recorded_at}, not before ${deadline}. Lateness alone doesn't stop the app using it, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).`;
 }
 
 /** The warnings and the envelope every report shows, blocked or not, before anything else. */
@@ -286,6 +301,11 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
           </ul>
         </div>
       )}
+      {r.opening_late.map((w) => (
+        <p key={`late-${w.event}`} className="report-warning report-opening-late">
+          {openingLateText(w)}
+        </p>
+      ))}
       {adr0040 !== undefined && <p className="report-position-late">{adr0040}</p>}
       {r.replay_stopped !== undefined && r.replay_stopped !== null && (
         <p className="report-warning report-replay-stopped">
@@ -786,15 +806,6 @@ export function Reports({ session }: { session: string }) {
                     </ul>
                   </div>
                 )}
-                {r.opening_late.map((w) => (
-                  <p key={`late-${w.event}`} className="report-warning audit-opening-late">
-                    Event {w.event}, the 2025 opening allocation, was made {w.recorded_at}, not before{" "}
-                    {w.first === null
-                      ? `the 2025 return's due date, April 15, 2026 (counted from when that day begins anywhere, ${w.deadline})`
-                      : `your first 2025 sale, disposition or transfer (${typeof w.first === "number" ? `event ${w.first}` : "outpoint" in w.first ? `coin ${w.first.outpoint}` : `transaction ${w.first.transaction}`}, ${w.deadline})`}
-                    . It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).
-                  </p>
-                ))}
                 {r.opening_differs.length > 0 && (
                   <div className="report-warning audit-opening-differs">
                     <p>

@@ -1,7 +1,7 @@
 // M6's 2025 opening allocation (ADR 0008 §6; PLAN §2 `opening_allocation_2025`): entered in the Events
 // view with the method the user states and its lots, refused when malformed before anything is sent,
 // listed with each lot's id, one of its lots chosen for a 2025 spend, and shown in the audit trail with the
-// lot it replaced, in the API and the Reports view. The production build under the real CSP. Synthetic data only.
+// lot it replaced, in the API and the Reports view; a late allocation warned of on every report. The production build under the real CSP. Synthetic data only.
 import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
@@ -128,6 +128,7 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     const out = trail as { blocked?: unknown; movements: Move[]; opening_late: unknown[] };
     expect(out.blocked).toBeUndefined();
     expect(out.opening_late).toEqual([]); // made before the first 2025 spend
+    expect(JSON.stringify(trail)).not.toContain("by account"); // the stated method stays out of the trail (T-702)
     const [first, second] = out.movements;
     expect([first.kind, String(first.event), first.on]).toEqual(["opening_allocation", opening, "2025-01-01"]);
     expect(first.replaced.map((p) => [p.lot, p.basis])).toEqual([[buy, "10.00"]]);
@@ -148,7 +149,40 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     // a gift's loss basis is shown on both sides
     await expect(differs.filter({ hasText: "Acquired 2022-06-01" })).toContainText("basis 6.00, loss basis 5.00; replaced");
     await expect(page.locator("#report-audit-trail")).not.toContainText(method); // the method stays out of the trail
-    await expect(page.locator("#report-audit-trail .audit-opening-late")).toHaveCount(0);
+    await expect(page.locator(".report-opening-late")).toHaveCount(0); // on no report: made in time
+
+    // An allocation made after its account's first 2025 sale is late: every report warns of it (T-508).
+    const [, other] = await api(page, "POST", "/api/tax-accounts", {
+      name: "Second broker",
+      kind: "custodial",
+      entity_id: (exchange as { id: number }).id,
+    });
+    const secondBroker = (other as { id: number }).id;
+    const event = (body: object) => api(page, "POST", "/api/events", { account: secondBroker, ...body });
+    expect((await event({ kind: "buy", at: "2024-02-01T10:00:00Z", sats: 1_000, usd: "1.00" }))[0]).toBe(201);
+    const [soldStatus, sold] = await event({ kind: "sell", at: "2025-02-01T10:00:00Z", sats: 100, usd: "1.00" });
+    expect(soldStatus).toBe(201);
+    const lateLots = [{ sats: 1_000, basis: "1.00", acquired: "2024-02-01" }];
+    const [lateStatus, late] = await event({
+      kind: "opening_allocation_2025",
+      at: "2025-03-01T10:00:00Z",
+      sats: 1_000,
+      usd: "1.00",
+      method: "<i>a second</i> broker's single lot",
+      lots: lateLots,
+    });
+    expect(lateStatus).toBe(201);
+    await page.locator("#reports-refresh").click();
+    const warning =
+      `Event ${(late as { id: number }).id}, the 2025 opening allocation, was made 2025-03-01T10:00:00+00:00, not before ` +
+      `your first 2025 sale, disposition or transfer (event ${(sold as { id: number }).id}, 2025-02-01T10:00:00+00:00). ` +
+      "Lateness alone doesn't stop the app using it, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).";
+    for (const report of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"])
+      await expect(page.locator(`${report} .report-opening-late`)).toHaveText([warning]); // exactly one, on each
+    for (const route of ["8949?year=2025", "income?year=2025", "summary?year=2025", "holdings?as_of=2025-12-31", "audit-trail?year=2025"]) {
+      const [, report] = await api(page, "GET", `/api/reports/${route}`);
+      expect(JSON.stringify(report)).not.toContain("broker's single lot"); // the stated method stays out (T-702)
+    }
 
     // Last, as a wallet with no tracking start blocks the reports: the form warns of a coin-traced wallet's allocation.
     const [walletStatus] = await api(page, "POST", "/api/tax-accounts", { name: "Wallet", kind: "self_custody" });

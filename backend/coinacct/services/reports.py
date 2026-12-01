@@ -241,6 +241,10 @@ class Report[T]:
     app_version: str = APP_VERSION
     ruleset: str = RULESET  # the built report's; a blocked one's every supported year's (`_report`)
     unsupported: tuple[str, ...] = UNSUPPORTED
+    # a 2025 opening allocation recorded after its deadline (ADR 0008 §6, T-508): from the run of every
+    # event, on every report, blocked or not, as a stale choice is. Unlike a late choice's alternative it
+    # needs no figures: it compares when the allocation was recorded with the first 2025 disposal.
+    opening_late: tuple[LateOpening, ...] = ()
 
 
 class _Ruled(Protocol):
@@ -526,4 +530,12 @@ class Reports:
             raise ImportRefused(HASH_REFUSED) from None
         # one rule set covers every supported year, so a blocked report carries that one (T-503)
         ruleset = RULESET if isinstance(built, Blocked) else built.ruleset
-        return Report(built, _stale(run), run.automatic, settings(run), digest, ruleset=ruleset)
+        return Report(
+            built,
+            _stale(run),
+            run.automatic,
+            settings(run),
+            digest,
+            ruleset=ruleset,
+            opening_late=run.result.opening_late,
+        )
