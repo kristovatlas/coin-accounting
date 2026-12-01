@@ -1666,9 +1666,10 @@ class Run:
     # wallet spends whose stored choice wasn't used, since the ledger passed their transactions to the engine:
     # the coins identify lots. The engine can still block one (`Run.blocking`, an `Untraced` naming it):
     # that spend is then figured by its account's FIFO order, provisionally, and the report is blocked. The
-    # ledger's own `unconfirmed` check (T-207) can block one too: its lots are still its coins', unless the
-    # engine blocks it as well (then FIFO's, as above), and the report is blocked. Every other spend check
-    # leaves its account out, so the spend isn't listed (#372, #536)
+    # ledger's own `unconfirmed` check (T-207) can block one too, as can `other_method` on a self-transfer
+    # into a wallet coin tracing doesn't follow (`_into_other_method`): its lots are still its coins', unless
+    # the engine blocks it as well (then FIFO's, as above), and the report is blocked. Every other spend
+    # check leaves its account out, so the spend isn't listed (#372, #536)
     traced: tuple[int, ...] = ()
     unchecked: tuple[Blocked, ...] = ()  # what the ledger's own chain checks block (`traced_wallets`)
     tax_accounts: tuple[accounts.TaxAccount, ...] = ()  # from the same snapshot: kinds and methods

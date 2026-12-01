@@ -1087,8 +1087,8 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
         "stale": list(run.stale),
         # wallet spends whose stored choice wasn't used: the coins decide, unless the engine blocked the
         # transaction (then it is in `blocking` too, and figured by FIFO provisionally); one the ledger's
-        # `unconfirmed` check blocks is in `blocking` too, its lots still the coins' unless the engine
-        # blocks it as well (`Run.traced`)
+        # `unconfirmed` check, or `other_method` on a self-transfer into an untraced wallet, blocks is in
+        # `blocking` too, its lots still the coins' unless the engine blocks it as well (`Run.traced`)
         "traced": list(run.traced),
         "allocations": [_part(a) for a in r.allocations],
         "gifts": [_part(g) for g in r.gifts],
