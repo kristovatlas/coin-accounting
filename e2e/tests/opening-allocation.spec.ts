@@ -1,7 +1,7 @@
 // M6's 2025 opening allocation (ADR 0008 §6; PLAN §2 `opening_allocation_2025`): entered in the Events
 // view with the method the user states and its lots, refused when malformed before anything is sent,
 // listed with each lot's id, one of its lots chosen for a 2025 spend, and shown in the audit trail with the
-// lot it replaced. The production build under the real CSP. Synthetic data only.
+// lot it replaced, in the API and the Reports view. The production build under the real CSP. Synthetic data only.
 import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
@@ -121,6 +121,15 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     expect([first.kind, String(first.event), first.on]).toEqual(["opening_allocation", opening, "2025-01-01"]);
     expect(first.replaced.map((p) => [p.lot, p.basis])).toEqual([[buy, "10.00"]]);
     expect(second.allocations.map((p) => [p.lot, p.basis])).toEqual([[`${opening}@2`, "6.00"]]);
+
+    // The Reports view shows it: the lots replaced and allocated, and the dates whose basis moved.
+    await page.locator("#report-year").selectOption("2025");
+    await page.locator("#reports-refresh").click();
+    const entry = page.locator(`#report-audit-trail .audit-entry[data-event="${opening}"]`);
+    await expect(entry).toContainText(`Lots replaced${buy}: 0.00100000 BTC acquired 2024-06-01, basis 10.00`);
+    await expect(entry).toContainText(`${opening}@2: 0.00040000 BTC acquired 2022-06-01, basis 6.00, loss basis 5.00 from 2023-01-01`);
+    await expect(page.locator("#report-audit-trail .audit-opening-differs li")).toHaveCount(3);
+    await expect(page.locator("#report-audit-trail .audit-opening-late")).toHaveCount(0);
   } finally {
     await stop(app);
   }

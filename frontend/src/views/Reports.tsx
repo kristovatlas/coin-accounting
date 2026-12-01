@@ -92,6 +92,8 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
     return `Event ${event} is recorded after its coin's block time, so it must run just before the coin, but that would change its order with transaction ${otherTxid}, which touches one of its accounts. Correct its timestamp (or a block-time override), or unlink it.`;
   if (reason === "arrival_date")
     return `Event ${event} is recorded after its coin's block time, on a later date, so it can't run before the coin as a linked arrival must. Correct its timestamp to the date of the coin's block (or the block-time override), or unlink it.`;
+  if (reason === "opening_allocation")
+    return `Event ${event} is a 2025 opening allocation in a coin-traced wallet, which the app doesn't support yet (ADR 0041 §5). Your coins there already carry their own basis: remove the allocation, or record the wallet's purchases and links instead.`;
   if (reason === "no_txid")
     return `Event ${event} spends from a coin-traced wallet but names no transaction. Remove the event and add it again with its transaction ID (events can't be edited yet).`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
@@ -219,6 +221,10 @@ function blocking(b: Blocking): string {
       return "txid" in b
         ? `Transaction ${b.txid}, which paid or spent coins of your wallets or is linked to a purchase or transfer, was reorganized out of the chain. A review of what was built on it isn't available yet (issue #359).`
         : `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
+    case "opening_mismatch":
+      return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the allocation's lots, or the account's earlier events.`;
+    case "opening_basis_added":
+      return `The 2025 opening allocations allocate more basis in all (${b.allocated}; ${b.allocated_loss_side} counting a gift's loss basis) than the lots they replaced held (${b.replaced}; ${b.replaced_loss_side}). An allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28): correct their lots.`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }
@@ -524,6 +530,11 @@ function MovementEntry({ m }: { m: Movement }) {
   if (m.gifts.length > 0) lines.push(["Lots given", parts(m.gifts)]);
   if (m.moves.length > 0) lines.push(["Lots moved", m.moves.map((p) => `${p.lot} → ${p.into ?? ""}: ${figures(p)}${fee(p)}`).join("; ")]);
   if (m.draws.length > 0) lines.push(["Lots drawn from the pool", m.draws.map((d) => `${d.lot}: ${btc(d.sats)} BTC`).join("; ")]);
+  if (m.recorded_at !== undefined) lines.push(["Allocation made", m.recorded_at]);
+  if (m.replaced !== undefined && m.replaced.length > 0)
+    lines.push(["Lots replaced", m.replaced.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
+  if (m.lots !== undefined && m.lots.length > 0)
+    lines.push(["Lots allocated", m.lots.map((l) => `${l.lot}: ${btc(l.sats)} BTC acquired ${l.acquired}, basis ${l.basis}${l.loss_basis !== null ? `, loss basis ${l.loss_basis} from ${l.received ?? ""}` : ""}${l.always_long ? ", inherited" : ""}`).join("; ")]);
   if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
   return (
     <li className="audit-entry" data-event={m.event ?? m.outpoint ?? m.transaction}>
@@ -756,6 +767,35 @@ export function Reports({ session }: { session: string }) {
                       {r.pool.map((p) => (
                         <li key={`${p.account}:${p.lot}`}>
                           Account #{p.account}: lot {p.lot}, {btc(p.sats)} BTC
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {r.opening_late.map((w) => (
+                  <p key={`late-${w.event}`} className="report-warning audit-opening-late">
+                    Event {w.event}, the 2025 opening allocation, was made {w.recorded_at}, not before{" "}
+                    {w.first === null
+                      ? `the 2025 return's due date (${w.deadline})`
+                      : `your first 2025 sale, disposition or transfer (${typeof w.first === "number" ? `event ${w.first}` : "outpoint" in w.first ? `coin ${w.first.outpoint}` : `transaction ${w.first.transaction}`}, ${w.deadline})`}
+                    . It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).
+                  </p>
+                ))}
+                {r.opening_differs.length > 0 && (
+                  <div className="report-warning audit-opening-differs">
+                    <p>
+                      The 2025 opening allocations move the basis you hadn&apos;t used, each unit keeping its acquisition
+                      date, so for each date they should allocate the sats and basis they replaced. These differ; the
+                      allocations are used all the same:
+                    </p>
+                    <ul>
+                      {r.opening_differs.map((d, i) => (
+                        <li key={`${d.acquired}:${i}`}>
+                          Acquired {d.acquired}
+                          {d.gift ? `, a gift received ${d.fifo ?? ""}` : ""}
+                          {d.always_long ? ", inherited" : ""}: allocated {btc(d.allocated_sats)} BTC, basis{" "}
+                          {d.allocated_basis}; replaced {btc(d.replaced_sats)} BTC,{" "}
+                          {d.unknown ? "some of unknown basis" : `basis ${d.replaced_basis}`}
                         </li>
                       ))}
                     </ul>
