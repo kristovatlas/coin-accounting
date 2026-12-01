@@ -84,7 +84,7 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
     return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time. Correct one of their timestamps, or unlink or correct the other event.`;
   if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
   if (reason === "no_transaction")
-    return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again.`;
+    return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again. If it stays blocked, check the transaction ID entered for event ${event}: to correct it, remove the event and add it again.`;
   if (reason === "override_stale") return OVERRIDE_STALE(`Event ${event}'s transaction`);
   if (reason === "arrival_order" && other !== undefined)
     return `Event ${event} is recorded after its coin's block time, so it must run just before the coin, but that would change its order with event ${other}, of one of its accounts. Correct one of their timestamps (or a block-time override), or unlink or correct event ${other}.`;
@@ -93,7 +93,7 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "arrival_date")
     return `Event ${event} is recorded after its coin's block time, on a later date, so it can't run before the coin as a linked arrival must. Correct its timestamp to the date of the coin's block (or the block-time override), or unlink it.`;
   if (reason === "no_txid")
-    return `Event ${event} spends from a coin-traced wallet but names no transaction. Enter its transaction ID.`;
+    return `Event ${event} spends from a coin-traced wallet but names no transaction. Remove the event and add it again with its transaction ID (events can't be edited yet).`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
 }
 
