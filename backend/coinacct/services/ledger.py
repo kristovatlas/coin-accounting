@@ -62,7 +62,8 @@ run (THREAT_MODEL T-501, T-507, T-508).
     output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
     a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
     the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
-    links are left out and it blocks (`bad_link`): its lots stay in the wallet's pool, so spending
+    links are left out and it blocks (`bad_link`; `no_transaction` while a sync can still settle it,
+    `_link_block`, #527): its lots stay in the wallet's pool, so spending
     the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
     transaction with the same value and script (`identical_outputs`, §3), whichever events link them:
     the canonical order can't tell them apart, and the lots they'd get may differ. A single
@@ -439,27 +440,27 @@ def _usable(chain: Chain, txid: str) -> Tx | None:
 
 
 def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int) -> Check:
-    """Why an arrival's links were left out (#527): `no_transaction` while the next sync can still
-    settle them, as for a spend: their transaction isn't cached yet, or its copy isn't whole (nor a
-    coinbase), or it is but its position isn't fetched yet and nothing the copy shows contradicts the
-    links (`_coins`) (`services.named_txs`). A traced spend's transaction is always placed (`_place`), so
-    a link to its output is `bad_link` as a placed one. `bad_link` when the cache
-    contradicts them, or no sync can settle them: one of BIP30's duplicate txids (T-208), or more than
-    one copy."""
+    """Why an arrival's links were left out (#527): `bad_link` when the cache contradicts them already, or
+    no sync can settle them; `no_transaction` while the next sync still can, as for a spend.
+    - `bad_link`: one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in
+      more than one block (only BIP30's duplicates are, so the cache is damaged); a copy, whole or not,
+      whose outputs or block time contradict the links (`_coins`); a placed whole copy or coinbase
+      (a traced spend's, `_place`, since its outputs hold that spend's lots).
+    - `no_transaction`: the transaction isn't cached yet, or its copy isn't whole (nor a coinbase) yet,
+      or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or the
+      node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
+      wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6)."""
     txid = held[0].link.txid if held else None
-    if txid is None or txid in BIP30_OVERWRITTEN:
+    if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
     copies = chain.txs.get(txid, ())
     if not copies:
         return "no_transaction"  # the next sync caches it
-    if len(copies) != 1:
+    if len(copies) != 1 or _coins(e, wallet, held, copies[0], chain.owners) is None:
         return "bad_link"
-    copy = copies[0]
-    if not (copy.whole or copy.coinbase):
+    if not (copies[0].whole or copies[0].coinbase):
         return "no_transaction"  # the next sync completes it
-    if txid in chain.places or _coins(e, wallet, held, copy, chain.owners) is None:
-        return "bad_link"  # placed, or the copy shows the links are wrong already
-    return "no_transaction"  # the next sync places it
+    return "bad_link" if txid in chain.places else "no_transaction"  # else the next sync places it
 
 
 def _linked(chain: Chain, txid: str) -> Tx | None:
