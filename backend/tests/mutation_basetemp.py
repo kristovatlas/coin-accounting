@@ -6,8 +6,8 @@ root and deletes the oldest ones, so a run could delete another's directory whil
 using it. A test that failed that way counted as a kill, and a mutant no test catches went unlisted.
 
 `mutation-pytest.ini` loads this plugin, so only mutation runs use it, and `make test` is unchanged.
-A run given `--basetemp` keeps it. pytest never deletes a basetemp it was given, so this plugin
-deletes its own at the end of the run.
+A run given `--basetemp` keeps it. pytest empties a given basetemp when the run starts but leaves it
+in place at the end, so this plugin removes only the directory it created, at the end of the run.
 """
 
 from __future__ import annotations

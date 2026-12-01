@@ -77,6 +77,33 @@ def test_a_split_off_fragment_with_the_fee_basis_is_spent_from_its_wallet() -> N
     assert {lot.id: (lot.sats, lot.basis) for lot in result.holdings} == {"e1@wd": (400, D("4.00"))}
 
 
+def test_a_fragment_is_named_by_the_vout_after_its_outpoints_last_colon() -> None:
+    """The engine accepts any outpoint with a colon. A fragment is named by what follows the last one,
+    so a txid with a colon of its own doesn't change the name (`_fee_onto_coins`)."""
+    wd = Transfer(
+        "wd",
+        "x",
+        "w",
+        DAY,
+        AT,
+        "withdrawal",
+        1_000,
+        100,
+        coins=(Coin("a:b:0", 500, 500), Coin("a:b:1", 400, 400)),
+    )
+    sale = wtx(
+        Disposal("s", "w", DAY, AT, "sell", 500, D("7.00")),
+        [Output(0, 500, PAY, event="s")],
+        id="tx2",
+        txid="t2",
+        inputs=(Spent("a:b:0", 500, "w"),),
+    )
+    result = run([*EXCHANGE_LOT, wd, sale], wallets=WALLETS)
+    assert [(a.lot, a.sats, a.basis, a.proceeds) for a in result.allocations] == [
+        ("e1@wd#0", 500, D("6.00"), D("7.00"))
+    ]
+
+
 def test_an_all_fee_lot_joins_the_oldest_fragment_on_the_first_output_not_the_first_by_name() -> None:
     # Z reached the user first, A later: F's $1 (all fee) joins Z@wd, though "A@wd" sorts first by name
     events: list[Event] = [
