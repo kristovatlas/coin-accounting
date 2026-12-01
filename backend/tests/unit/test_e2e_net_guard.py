@@ -231,3 +231,8 @@ def test_only_the_live_hook_writes_the_armed_line_494(tmp_path: Path) -> None:
     finally:
         os.close(fd)
     assert log.read_text() == net_guard.ARMED
+
+
+def test_the_e2e_teardown_knows_the_guards_write_failure_status_494() -> None:
+    app_ts = (Path(net_guard.__file__).resolve().parents[1] / "tests" / "app.ts").read_text()
+    assert f"export const GUARD_WRITE_FAILED = {net_guard.WRITE_FAILED};" in app_ts

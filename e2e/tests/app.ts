@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
-import type { Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 
 const python = process.env.COINACCT_E2E_PYTHON;
 const root = resolve(__dirname, "..", "..");
@@ -47,30 +47,48 @@ export async function startApp(): Promise<Started> {
 /** Stop the app (if it still runs) and remove its workdir, whose launch file held a bootstrap token.
  * It waits for the harness to exit: the harness stops the launcher and the node before it does, so
  * nothing still runs in the workdir when it is removed (a stuck teardown is the test's timeout).
- * Then, for an app that started, it fails the spec if the network guard recorded anything, shutdown
- * included (#494): every spec runs the app under the guard. */
+ * Then, for an app that started, it fails the spec on any network guard problem, shutdown included
+ * (#494): every spec runs the app under the guard. The failure is a soft assertion, so an error the
+ * spec already threw is still the one reported, with this one beside it. */
 export async function stop(app: Started, checkNetwork = true): Promise<void> {
-  let findings: string[] = [];
+  let problems: string[] = [];
   try {
     if (app.proc.exitCode === null && app.proc.signalCode === null) {
       const exited = new Promise((done) => app.proc.once("exit", done));
       app.proc.kill("SIGTERM");
       await exited;
     }
-    if (checkNetwork) findings = netFindings(app);
+    if (checkNetwork) problems = guardProblems(app.workdir, app.proc.exitCode);
   } finally {
     rmSync(app.workdir, { recursive: true, force: true });
   }
-  if (findings.length > 0) throw new Error(`the network guard recorded: ${findings.join("; ")}`);
+  expect.soft(problems, "the network guard (e2e/harness/net_guard.py, #494)").toEqual([]);
 }
 
-/** What the network guard recorded (e2e/harness/net_guard.py, #494): each connection, datagram,
- * listening socket or name lookup off loopback, and each child process, of the app under test so far. Throws if the guard
- * never armed, so a launcher started without it can't pass as clean. */
+/** The harness's exit status when the guard couldn't log a finding (net_guard.WRITE_FAILED). */
+export const GUARD_WRITE_FAILED = 97;
+
+/** Everything wrong with a run as the network guard saw it: a log that is missing or never armed, a
+ * finding the guard couldn't log (the app ended with GUARD_WRITE_FAILED), and each finding it logged. */
+export function guardProblems(workdir: string, exitCode: number | null): string[] {
+  const problems: string[] = [];
+  if (exitCode === GUARD_WRITE_FAILED) problems.push("the network guard couldn't log a finding");
+  let log: string;
+  try {
+    log = readFileSync(join(workdir, "net-guard.log"), "utf-8");
+  } catch {
+    return [...problems, "the network guard left no log"];
+  }
+  const [first, ...rest] = log.split("\n");
+  if (first !== "net_guard: armed") return [...problems, "the network guard didn't arm"];
+  return [...problems, ...rest.filter((line) => line !== "")];
+}
+
+/** What the network guard has recorded so far, for a check while the app runs; throws unless it armed. */
 export function netFindings(app: Started): string[] {
-  const [first, ...rest] = readFileSync(join(app.workdir, "net-guard.log"), "utf-8").split("\n");
-  if (first !== "net_guard: armed") throw new Error("the network guard didn't arm");
-  return rest.filter((line) => line !== "");
+  const problems = guardProblems(app.workdir, null);
+  if (problems.some((p) => p.startsWith("the network guard "))) throw new Error(problems.join("; "));
+  return problems;
 }
 
 /** Collects securitypolicyviolation events and CSP console errors; call before navigating. */

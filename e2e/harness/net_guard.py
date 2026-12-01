@@ -10,7 +10,8 @@ Run as `python -m harness.net_guard <log> <launcher argument>...`. Unlike the py
 user; and its hook sees the socket calls asyncio makes too (the launcher pins uvicorn's `asyncio` loop,
 never uvloop, whose libuv sockets bypass the audit events). Not covered: native code that calls the
 C library's network functions directly, children started without an audit event (`multiprocessing`'s
-spawn and forkserver modes), and whatever runs before the hook goes on (interpreter start-up,
+spawn and forkserver modes), a socket the kernel binds implicitly (a listen or send without a
+bind), and whatever runs before the hook goes on (interpreter start-up,
 including `site` and `.pth` files). A failed
 log write ends the app, so a finding can't be lost while the spec passes. Like the pytest guard, it
 catches accidental phoning home, not malicious code in the process (R-4). Harness-only: never imported
