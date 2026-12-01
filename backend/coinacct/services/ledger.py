@@ -445,36 +445,36 @@ def _link_check(
     chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int
 ) -> Check | Literal["over_value"]:
     """Why an arrival's links were left out (#527): `bad_link` when the cache contradicts them already, or
-    no sync can settle them; `no_transaction` while the next sync still can, as for a spend.
-    - `bad_link`: one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in
-      more than one block (only BIP30's duplicates are, so the cache is damaged); a copy, whole or not,
-      whose outputs or block time contradict the links (`_coins`), or whose output a link claims more
-      sats of than it holds; a placed whole copy or coinbase
-      (a traced spend's, `_place`, since its outputs hold that spend's lots).
-    - `no_transaction`: the transaction isn't cached yet, or its copy isn't whole (nor a coinbase) yet,
-      or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or the
-      node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
-      wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
-      is traced: if its wallet stays out of tracing, the link may stand, so it waits.
-    This judges one event's links. `traced_wallets` then judges a waiting link against every other link to the
-    same copy, so what is known already contradicts it across events too (#534): a link that, with the links
-    before it in the engine's order, claims more of an output than it holds is `bad_link`, naming the first
-    earlier event whose links count (the wrong link may be another), while the earlier links still wait, as
-    the engine takes them once the copy is placed; and links to identical outputs are `identical_outputs`
-    unless one acquisition links them all (`_identical`). The over-fill check (`_overfilled`) runs only on a
-    transaction no withdrawal or self-transfer links, and leaves out the links on identical outputs and those
-    over an output's value, which hold none of it in the engine; such a link (`over_value` here, `bad_link` in
-    `_arrivals`) is judged with the waiting ones, so that one of identical outputs is `identical_outputs`, as
-    once placed (#539). Not when a wallet may spend in its transaction (a stored leaving event of a
-    self-custody wallet names it, or the sync saw it spend a wallet's coin; `_arrivals`): its outputs' links
-    are `bad_link` once it is placed if that spend is traced, so the link stays `bad_link`, its twin waiting.
-    That errs to the old verdict: if the spend isn't traced then, both are `identical_outputs`; and a spend
-    the sync hasn't seen yet (a wallet's scan short of the block) can turn them `bad_link` once it is. Only
-    the reason shown changes; every one blocks. A link to a coin already spent is the engine's, once the copy
-    is placed, since only then is it known which came first. These verdicts are the cached copy's: a reorg
-    that moves the transaction before it is placed may change them, and it puts the txid in the review queue,
-    which blocks reports while it is there (`Run.reorged` for a stored event's txid, `Run.reorged_txids` for
-    another's; clearing it is #359; #540)."""
+    no sync can settle them; `no_transaction` while the next sync still can, as for a spend. - `bad_link`:
+    one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in more than one
+    block (only BIP30's duplicates are, so the cache is damaged); a copy, whole or not, whose outputs or
+    block time contradict the links (`_coins`), or whose output a link claims more sats of than it holds;
+    a placed whole copy or coinbase (a traced spend's, `_place`, since its outputs hold that spend's
+    lots). - `no_transaction`: the transaction isn't cached yet, or its copy isn't whole (nor a coinbase)
+    yet, or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or
+    the node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
+    wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend is
+    traced: if its wallet stays out of tracing, the link may stand, so it waits. This judges one event's
+    links. `traced_wallets` then judges a waiting link against every other link to the same copy, so what
+    is known already contradicts it across events too (#534): a link that, with the links before it in the
+    engine's order, claims more of an output than it holds is `bad_link`, naming the first earlier event
+    whose links count (the wrong link may be another), while the earlier links still wait, as the engine
+    takes them once the copy is placed; and links to identical outputs are `identical_outputs` unless one
+    acquisition links them all (`_identical`). The over-fill check (`_overfilled`) runs only on a wallet's
+    arrivals on a transaction no withdrawal into that wallet links, and leaves out the links on identical
+    outputs and those over an output's value, which hold none of it in the engine; such a link
+    (`over_value` here, `bad_link` in `_arrivals`) is judged with the waiting ones, so that one of
+    identical outputs is `identical_outputs`, as once placed (#539). Not when a wallet may spend in its
+    transaction (a stored leaving event of a self-custody wallet names it, or the sync saw it spend a
+    wallet's coin; `_arrivals`): its outputs' links are `bad_link` once it is placed if that spend is
+    traced, so the link stays `bad_link`, its twin waiting. That errs to the old verdict: if the spend
+    isn't traced then, both are `identical_outputs`; and a spend the sync hasn't seen yet (a wallet's scan
+    short of the block) can turn them `bad_link` once it is. Only the reason shown changes; every one
+    blocks. A link to a coin already spent is the engine's, once the copy is placed, since only then is it
+    known which came first. These verdicts are the cached copy's: a reorg that moves the transaction
+    before it is placed may change them, and it puts the txid in the review queue, which blocks reports
+    while it is there (`Run.reorged` for a stored event's txid, `Run.reorged_txids` for another's;
+    clearing it is #359; #540)."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -534,7 +534,9 @@ def traced_wallets(
     §3, §5, §6). A spend that can't be traced leaves its account out, blocking (`_spends`). Refused: a
     coin two cached spends name (T-207)."""
     unchecked: list[Blocked] = []
-    causes: dict[int, set[str]] = {}  # why each account is left out (`_Blocks.settling`)
+    # why each account is left out (`_Blocks.settling`): `_spends` leaves out a wallet whose method coin
+    # tracing can't follow (§3), never only until a sync
+    causes: dict[int, set[str]] = {a: {"other_method"} for a in chain.other_method & chain.self_custody}
     spends, left_out = _spends(stored, chain, unchecked, causes)
     several = frozenset(t for t, copies in chain.txs.items() if len(copies) > 1)
     blocks = _Blocks(unchecked, left_out, causes, several)
@@ -705,8 +707,7 @@ class _Blocks:
         one may hide a reason the user must act on, which leaves the wallet out once the sync settles the
         first; its links are then no longer judged, and the verdicts shown before go. It fails closed
         either way: the wallet blocks, and each verdict shown is one the cached copy bears out."""
-        # an account left out with no recorded cause (a wallet whose method tracing can't follow, §3)
-        # isn't one
+        # every account left out has a recorded cause; one without isn't settling, to fail closed
         return {a for a in self.left_out if self.causes.get(a, {"other"}) <= {"no_transaction"}}
 
 
@@ -1650,15 +1651,16 @@ def _overfilled(
     judged without it. The check runs only on a transaction whose every link here into the same wallet is
     an acquisition's (each link names an output of its own wallet's, so arrivals into another wallet share
     none): an acquisition's links hold exactly their sats, or none when it over-fills, so the run is
-    exact. A withdrawal's or self-transfer's hold only the lots its account has (all its sats as an
-    unrecorded lot, from an account whose buys were never entered; part or none, short of lots, when the
-    rest blocks as missing lots), so what it holds isn't known before the run, and it can make the engine
-    drop an acquisition, on any output they share, freeing room on the others: a wallet's arrivals on a
-    transaction one links into that wallet are left to the sync (#545). The caller left out the arrivals
-    on identical outputs, which never reach the engine, and those over an output's value, which hold none
-    of it there (#539: so such a withdrawal's links, judged with the waiting ones, don't make the others
-    unknown), and checked each vout is its transaction's. A reorg that moves the transaction before it is
-    placed can change the verdict; its txid then blocks reports while it is in the review queue (#540)."""
+    exact. A withdrawal's (the only other event with links) hold only the lots its account has (all its
+    sats as an unrecorded lot, from an account whose buys were never entered; part or none, short of lots,
+    when the rest blocks as missing lots), so what it holds isn't known before the run, and it can make
+    the engine drop an acquisition, on any output they share, freeing room on the others: a wallet's
+    arrivals on a transaction one links into that wallet are left to the sync (#545). The caller left out
+    the arrivals on identical outputs, which never reach the engine, and those over an output's value,
+    which hold none of it there (#539: so such a withdrawal's links, judged with the waiting ones, don't
+    make the others unknown), and checked each vout is its transaction's. A reorg that moves the
+    transaction before it is placed can change the verdict; its txid then blocks reports while it is in
+    the review queue (#540)."""
     # by wallet: a link names an output of its own wallet's (`_coins`), so a move can drop only an
     # acquisition into the same wallet
     unsure = {(tx.txid, by_id[i].to) for i, (tx, _) in arrivals.items() if by_id[i].kind not in ACQUISITIONS}

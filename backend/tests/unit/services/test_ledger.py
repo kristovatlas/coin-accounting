@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -2800,26 +2800,36 @@ def test_links_to_a_left_out_wallets_own_spend_arent_judged_545(
     assert not judged & set(unchecked)
 
 
-def test_a_wallet_left_out_for_a_spend_and_a_fee_mismatch_isnt_judged_545(
-    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+@pytest.mark.parametrize("reason", ["fee_mismatch", "shared_transaction", "unpaid_output"])
+def test_a_wallet_left_out_for_a_spend_and_a_reason_the_user_fixes_isnt_judged_545(
+    db: tuple[sqlite3.Connection, Ledger],
+    chain: Chain,
+    reason: Literal["fee_mismatch", "shared_transaction", "unpaid_output"],
 ) -> None:
-    """A wallet left out by a spend the sync hasn't cached and by a deposit whose fee isn't its
-    transaction's: the fee is the user's to fix, so the wallet isn't left out only until a sync, and
-    its links aren't judged (#545)."""
+    """A wallet left out by a spend the sync hasn't cached and by a leaving event the user must fix: a
+    deposit whose fee isn't its transaction's, a spend whose txid an exchange's sale names too, or a
+    spend whose transaction pays only the wallet. It isn't left out only until a sync, so its links
+    aren't judged (#545)."""
     conn, ledger = db
     judged = _identical_twins(conn, chain)
     x = ac.add_tax_account(
         conn, "Exchange", "custodial", entity_id=ac.add_entity(conn, "An exchange", "exchange")
     )
     spent = (Outpoint(h(98), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH))
-    chain.tx(h(4), 150, SPENT, (spent,), (TxOut(990, STRANGER, KEYHASH),))  # a 10-sat fee
+    paid = WALLET_SCRIPT if reason == "unpaid_output" else STRANGER
+    chain.tx(h(4), 150, SPENT, (spent,), (TxOut(990, paid, KEYHASH),))  # a 10-sat fee
     later = SPENT + timedelta(hours=1)
-    deposit = ev.add_event(
-        conn, ev.Event("deposit", chain.wallet, later, 1_000, to=x, fee_sats=99, txid=h(4)), at=AT
-    )
+    if reason == "fee_mismatch":
+        event = ev.Event("deposit", chain.wallet, later, 1_000, to=x, fee_sats=99, txid=h(4))
+    else:
+        event = ev.Event("spend", chain.wallet, later, 990, D("9.90"), txid=h(4))
+    fix = ev.add_event(conn, event, at=AT)
+    if reason == "shared_transaction":
+        ev.add_event(conn, ev.Event("buy", x, BOUGHT, 990, D("9.90")), at=AT)
+        ev.add_event(conn, ev.Event("sell", x, later, 990, D("9.90"), txid=h(4)), at=AT)
     spend = _left_out_by_a_spend(conn, chain)
     unchecked = ledger.run().unchecked
-    assert {Unchecked(deposit, "fee_mismatch"), Unchecked(spend, "no_transaction")} <= set(unchecked)
+    assert {Unchecked(fix, reason), Unchecked(spend, "no_transaction")} <= set(unchecked)
     assert not judged & set(unchecked)
 
 
@@ -2836,13 +2846,19 @@ def test_a_transaction_cached_twice_isnt_left_out_until_a_sync_545(
     later = SPENT + timedelta(hours=1)
     for height in (150, 151):
         chain.tx(h(8), height, later, spent, (TxOut(1_900, WALLET_SCRIPT, KEYHASH),))
+    spend = 0
     if named_by == "spend":
-        ev.add_event(conn, ev.Event("spend", chain.wallet, later, 100, D("1.00"), txid=h(8)), at=AT)
+        spend = ev.add_event(conn, ev.Event("spend", chain.wallet, later, 100, D("1.00"), txid=h(8)), at=AT)
     else:
         row = cc.Activity("receive", WALLET_SCRIPT, h(8), 0, 1_900, h(10_150), 150)
         cc.put_activity(conn, [row], chain.tip)
     unchecked = ledger.run().unchecked
-    assert unchecked  # the wallet blocks
+    named = (
+        Unchecked(spend, "no_transaction")
+        if named_by == "spend"
+        else UncheckedCoin(chain.wallet, h(8), "no_transaction")
+    )
+    assert named in unchecked  # what leaves the wallet out
     assert not judged & set(unchecked)
 
 
