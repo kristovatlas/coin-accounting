@@ -1066,31 +1066,128 @@ def test_a_link_to_a_zero_value_output_is_left_out_and_blocks_adr0041(
     assert bought.coins == ()
 
 
+def mined(  # noqa: PLR0913 - a coinbase's block, time and how its cache is damaged
+    conn: sqlite3.Connection,
+    chain: Chain,
+    height: int,
+    when: datetime,
+    *,
+    blockhash: str | None = None,
+    positioned: bool = True,
+) -> Tx:
+    """Cache a coinbase paying the wallet 1,000 sats as tx 1, at position 0 of block `height` (or of
+    `blockhash`, to contradict the cache), its position left unknown unless `positioned`: a miner's reward
+    has no spent outputs, so it is never whole."""
+    block = blockhash or h(10_000 + height)
+    coinbase = Tx(
+        h(1),
+        block,
+        Chain.TIP_HEIGHT - height + 1,
+        int(when.timestamp()),
+        (TxIn(None, 0xFFFFFFFF),),
+        (TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash"),),
+    )
+    assert coinbase.coinbase and not coinbase.whole
+    cc.put_tx(conn, coinbase, height, chain.tip)
+    if positioned:
+        cc.put_position(conn, h(1), block, 0, chain.tip)
+    return coinbase
+
+
+def income(conn: sqlite3.Connection, chain: Chain, at: datetime = BOUGHT) -> int:
+    """An income of 1,000 sats into the wallet at `at`, linked to output 0 of tx 1."""
+    mined_id = ev.add_event(conn, ev.Event("income", chain.wallet, at, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, mined_id, tr.Link(h(1), 0, 1_000), at=AT)
+    return mined_id
+
+
 def test_an_income_linked_to_a_coinbase_output_takes_its_coin_372(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
     """A miner's reward has no spent outputs to fetch, so its cached copy is never whole: a link to one
     reads only its outputs and place, and takes the coin (#372), where it used to block (`bad_link`)."""
     conn, ledger = db
-    coinbase = Tx(
+    mined(conn, chain, 100, BOUGHT)
+    income(conn, chain)
+    chain.spend()  # 600 sats of the mined coin, with 390 sats of change
+    run = ledger.run()
+    assert run.unchecked == ()
+    (got,) = [e for e in run.inputs if isinstance(e, Acquisition)]
+    assert [c.outpoint for c in got.coins] == [f"{h(1)}:0"]
+    assert run.result.blocking == ()  # the spend draws on the mined coin's lot, not `uncovered`
+
+
+def test_an_income_recorded_after_the_spend_of_its_mined_coin_moves_before_it_372(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0046 §3's move reads a coinbase's copy as a link does (#372): the income, recorded after the
+    block that spends its coin (within the two-hour allowance), runs just before the coinbase, so the
+    spend draws on its lot."""
+    conn, ledger = db
+    mined(conn, chain, 140, SPENT - timedelta(minutes=30))
+    mined_id = income(conn, chain, SPENT + timedelta(minutes=30))
+    chain.spend()
+    run = ledger.run()
+    assert run.unchecked == ()
+    [w] = wallet_txs(run)
+    ids = [e.id for e in run.inputs]
+    assert ids.index(str(mined_id)) < ids.index(w.id)
+    assert [a.lot for a in run.result.allocations] == [str(mined_id)]
+
+
+def test_a_moved_incomes_coinbase_is_checked_against_the_cache_372(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A moved arrival's coin is ordered by its place, so that place is checked against the others' (T-207)
+    for a coinbase too (#372): here the coinbase is cached in the spend's block at another height."""
+    conn, ledger = db
+    mined(conn, chain, 140, SPENT - timedelta(minutes=30), blockhash=h(10_150))
+    income(conn, chain, SPENT + timedelta(minutes=30))
+    chain.spend()
+    with pytest.raises(ImportRefused, match="disagrees with itself about a block"):
+        ledger.run()
+
+
+def test_a_link_to_an_unconfirmed_coinbase_blocks_372(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A coinbase's copy is taken as it is, but its confirmations are still held to the threshold."""
+    conn, ledger = db
+    mined(conn, chain, Chain.TIP_HEIGHT - 2, BOUGHT)  # 3 confirmations, under the default 6
+    mined_id = income(conn, chain)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "unconfirmed"),)
+
+
+def test_a_link_to_a_coinbase_whose_position_isnt_known_yet_blocks_372(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A coinbase has no inputs to vouch for its copy, so it counts only once its place is known, and
+    checked to be its block's first (ADR 0046 §5): until the next sync fetches it, the link blocks."""
+    conn, ledger = db
+    mined(conn, chain, 100, BOUGHT, positioned=False)
+    mined_id = income(conn, chain)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
+
+
+def test_a_link_to_a_copy_that_isnt_whole_or_a_coinbase_still_blocks_372(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Only a coinbase is taken without its inputs' spent outputs: any other copy missing one is
+    `bad_link` until the sync completes it."""
+    conn, ledger = db
+    partial = Tx(
         h(1),
         h(10_100),
         Chain.TIP_HEIGHT - 100 + 1,
         int(BOUGHT.timestamp()),
-        (TxIn(None, 0xFFFFFFFF),),
+        (TxIn(Outpoint(h(99), 0), 0xFFFFFFFD),),
         (TxOut(1_000, WALLET_SCRIPT, "witness_v0_keyhash"),),
     )
-    assert coinbase.coinbase and not coinbase.whole
-    cc.put_tx(conn, coinbase, 100, chain.tip)
-    cc.put_position(conn, h(1), h(10_100), 0, chain.tip)
-    mined = ev.add_event(conn, ev.Event("income", chain.wallet, BOUGHT, 1_000, D("10.00")), at=AT)
-    tr.add_link(conn, mined, tr.Link(h(1), 0, 1_000), at=AT)
-    chain.spend()  # 600 sats of the mined coin, with 390 sats of change
-    run = ledger.run()
-    assert run.unchecked == ()
-    (income,) = [e for e in run.inputs if isinstance(e, Acquisition)]
-    assert [c.outpoint for c in income.coins] == [f"{h(1)}:0"]
-    assert run.result.blocking == ()  # the spend draws on the mined coin's lot, not `uncovered`
+    assert not partial.coinbase and not partial.whole
+    cc.put_tx(conn, partial, 100, chain.tip)
+    cc.put_position(conn, h(1), h(10_100), 1, chain.tip)
+    mined_id = income(conn, chain)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
 
 
 def test_a_link_to_a_traced_spends_output_is_left_out_and_blocks_adr0041(

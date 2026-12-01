@@ -422,12 +422,14 @@ def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
     return copies[0]
 
 
-def _linked(txs: Mapping[str, Sequence[Tx]], txid: str) -> Tx | None:
+def _linked(chain: Chain, txid: str) -> Tx | None:
     """The one cached copy of a link's transaction, or None. A link reads only its outputs, block time
     and place, so a coinbase counts as it is cached: a miner's reward has no spent outputs to fetch, and
-    its copy is never whole (#372; a received coinbase is taken the same way, `_vouched`)."""
-    copies = txs.get(txid, ())
-    if len(copies) != 1 or not (copies[0].whole or copies[0].coinbase):
+    its copy is never whole (#372). A received transaction is taken the same way (`_vouched`). A coinbase
+    counts only once its position is known, which is checked to be its block's first (`chain_cache.place`):
+    the inputs a whole copy shows aren't there to vouch for it, and the next sync fetches the position."""
+    copies = chain.txs.get(txid, ())
+    if len(copies) != 1 or not (copies[0].whole or (copies[0].coinbase and txid in chain.places)):
         return None
     return copies[0]
 
@@ -501,7 +503,7 @@ def traced_wallets(
             continue
         if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
             continue
-        tx = _linked(chain.txs, held[0].link.txid) if held else None
+        tx = _linked(chain, held[0].link.txid) if held else None
         # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
         checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
         if tx is None or checked is None:
@@ -845,8 +847,7 @@ def _vouched(
     pays the wallet an output no row records (`unscanned_output`: a script added after the scan passed
     that block, or one not scanned yet; the next sync, or an earlier start height, records it). A cached copy
     never changes, so no sync mends that: the remedy is removing the cache (T-207, T-408)."""
-    copies = chain.txs.get(txid, ())
-    tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
+    tx = _linked(chain, txid)  # a coinbase is taken as it is, as a link takes one
     if tx is None or txid not in chain.places:
         return "no_transaction"
     height = chain.places[txid][0]
@@ -1054,7 +1055,7 @@ def _all_consistent(
     doesn't see), must agree with the others (`_consistent`, T-207)."""
     joint: dict[int | str, Tx] = dict(spends.items())
     joint |= {k: r.tx for k, r in receipts.items()}
-    joint |= {i: tx for i, txid in moved.items() if (tx := _linked(chain.txs, txid)) is not None}
+    joint |= {i: tx for i, txid in moved.items() if (tx := _linked(chain, txid)) is not None}
     _consistent(joint, {k: _place(tx, chain) for k, tx in joint.items()})
 
 
@@ -1179,7 +1180,7 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
         wallet = None if e is None else e.account if e.kind in ACQUISITIONS else e.to
         if e is None or wallet is None or wallet in blocks.left_out or not held:
             continue
-        tx = _linked(chain.txs, held[0].link.txid)
+        tx = _linked(chain, held[0].link.txid)
         if tx is None or tx.block_time is None or tx.txid not in chain.places or tx.txid in unmovable:
             continue
         if _coins(e, wallet, held, tx, chain.owners) is None:  # a bad link blocks as such, never moves
