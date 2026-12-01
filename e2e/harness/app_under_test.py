@@ -102,6 +102,6 @@ def main(workdir: Path, *, with_deposit: bool = False) -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[2:] not in ([], ["--with-deposit"]):
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--with-deposit"]):
         sys.exit("usage: python -m harness.app_under_test <workdir> [--with-deposit]")
     sys.exit(main(Path(sys.argv[1]), with_deposit=sys.argv[2:] == ["--with-deposit"]))

@@ -150,7 +150,7 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     await record("p2p_buy", "Hot wallet", utc(chain.funded_at), "0.001", "49.50", 1);
     const bought = (await rows.filter({ hasText: "Buy (peer to peer)" }).locator(".id").innerText()).trim();
     expect(bought).toMatch(/^[0-9]+$/);
-    await record("buy", "Broker", "2025-01-02T10:00", "0.001", "50.00", 2); // $20.00 for 0.0004
+    await record("buy", "Broker", "2025-01-02T10:00", "0.001", "60.00", 2); // $24.00 for 0.0004
     await record("buy", "Broker", "2025-01-10T10:00", "0.001", "80.00", 3); // $32.00 for 0.0004
 
     // 6. The purchase arrived in the wallet's coin: link it, in the Coin tracing view.
@@ -180,7 +180,8 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     await expect(rows).toHaveCount(4);
 
     // 8. The sale. By FIFO it draws on the deposited lot, the oldest (2025-01-01): $49.50 of basis on
-    // 0.00099 BTC, so $20.00 for 0.0004. Neither of the Broker's own buys.
+    // 0.00099 BTC, so $20.00 for 0.0004. Neither of the Broker's own buys ($24.00 and $32.00 for 0.0004),
+    // so the date, the basis and the gain each tell the lot apart.
     await record("sell", "Broker", "2025-03-01T10:00", "0.0004", "10.00", 5);
     const sale = (await rows.filter({ hasText: "Sell" }).locator(".id").innerText()).trim();
     expect(sale).toMatch(/^[0-9]+$/);
@@ -205,7 +206,8 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     ]);
     const text = await readFile(await download.path(), "utf-8");
     const [boxRows, totals, late, envelope] = text.split("\r\n\r\n");
-    // the deposited lot (FIFO: the oldest): basis 20.00, acquired 2025-01-01, never a Broker buy's date
+    // the deposited lot (FIFO: the oldest): basis 20.00, acquired 2025-01-01, never a Broker buy's (24.00 on
+    // 2025-01-02, 32.00 on 2025-01-10)
     expect(boxRows.split("\r\n")[1]).toContain(`"H","0.00040000 BTC","2025-01-01",2025-03-01,10.00,20.00,-10.00,"short","${sale}"`);
     expect(totals).toContain('"H",1,10.00,20.00,-10.00');
     // the late choices' header alone: automatic mode picked the lots by FIFO before the sale (no standing

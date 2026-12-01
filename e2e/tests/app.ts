@@ -37,7 +37,9 @@ function checkedDeposit(value: unknown): HarnessDeposit {
     d !== null &&
     [d.coinbase_txid, d.funding_txid, d.deposit_txid].every((t) => typeof t === "string" && TXID.test(t)) &&
     [d.funded_at, d.deposited_at].every((t) => typeof t === "string" && ISO_UTC.test(t)) &&
-    [d.wallet_address, d.exchange_address].every((a) => typeof a === "string" && ADDRESS.test(a));
+    [d.wallet_address, d.exchange_address].every((a) => typeof a === "string" && ADDRESS.test(a)) &&
+    new Set([d.coinbase_txid, d.funding_txid, d.deposit_txid]).size === 3 &&
+    d.wallet_address !== d.exchange_address;
   if (!ok) throw new Error(`unexpected harness deposit: ${JSON.stringify(value)}`);
   return d as HarnessDeposit;
 }

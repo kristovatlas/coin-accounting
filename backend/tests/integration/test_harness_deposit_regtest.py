@@ -68,12 +68,26 @@ def test_the_deposit_pays_the_exchange_the_coin_less_its_fee_at_its_time_494(cha
 def test_no_coin_or_fee_after_block_101_reaches_the_miner_address_494(chain: Chain) -> None:
     """Block 1 and every block after 101 pay the spare script, so the fees too: no spec imports it."""
     node, _ = chain
+
+    def paying(height: int) -> list[str]:  # the scripts of a coinbase's outputs with value
+        outputs = _block(node, height)["tx"][0]["vout"]
+        return [o["scriptPubKey"]["hex"] for o in outputs if _sats(o["value"]) > 0]
+
     for height in (1, *range(102, 103 + d.CONFIRMING_BLOCKS + 1)):
-        (coinbase_out, *_) = _block(node, height)["tx"][0]["vout"]
-        assert coinbase_out["scriptPubKey"]["hex"] == d.SPARE.hex(), height
-        assert coinbase_out["scriptPubKey"]["address"] != OP_TRUE_ADDRESS
+        assert paying(height) == [d.SPARE.hex()], height
+    miner = node.admin("validateaddress", [OP_TRUE_ADDRESS])["scriptPubKey"]
     for height in range(2, 102):
-        assert _block(node, height)["tx"][0]["vout"][0]["scriptPubKey"]["address"] == OP_TRUE_ADDRESS
+        assert paying(height) == [miner], height
+    fees = {102: d.FUNDING_FEE_SATS, 103: d.DEPOSIT_FEE_SATS}
+    for height, fee in fees.items():  # each fee is in its block's coinbase: nowhere else
+        assert _sats(_block(node, height)["tx"][0]["vout"][0]["value"]) == d.COINBASE_SATS + fee
+
+
+def test_the_confirming_blocks_are_at_or_just_after_the_deposit_494(chain: Chain) -> None:
+    node, _ = chain
+    deposited = int(d.DEPOSITED_AT.timestamp())
+    for height in range(104, 103 + d.CONFIRMING_BLOCKS + 1):
+        assert deposited <= _block(node, height)["time"] <= deposited + d.CONFIRMING_BLOCKS, height
 
 
 def test_the_three_scripts_differ_494() -> None:

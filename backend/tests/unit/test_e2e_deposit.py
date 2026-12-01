@@ -4,9 +4,14 @@ a node. `tests/integration/test_harness_deposit_regtest.py` checks that Bitcoin 
 from __future__ import annotations
 
 import hashlib
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
+import harness
 from harness.deposit import EXCHANGE, OP_3, SPARE, WALLET, _compact, spend_tx
 
 A = "00" * 31 + "01"  # synthetic txids
@@ -56,3 +61,23 @@ def test_a_length_below_0xfd_is_one_byte_494(n: int, encoded: bytes) -> None:
 def test_a_length_the_one_byte_encoding_cant_hold_is_refused_494(n: int) -> None:
     with pytest.raises(ValueError, match="multi-byte"):
         _compact(n)
+
+
+@pytest.mark.parametrize("args", [[], ["workdir", "--with-spend"], ["workdir", "--with-deposit", "extra"]])
+def test_the_app_under_test_refuses_other_arguments_before_starting_anything_494(
+    args: list[str], tmp_path: Path
+) -> None:
+    e2e = Path(harness.__file__).resolve().parents[1]
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(e2e)}
+    result = subprocess.run(  # noqa: S603 - this interpreter, fixed arguments
+        [sys.executable, "-m", "harness.app_under_test", *args],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stderr.strip() == "usage: python -m harness.app_under_test <workdir> [--with-deposit]"
+    assert list(tmp_path.iterdir()) == []  # no workdir, no node

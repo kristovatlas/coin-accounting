@@ -10,10 +10,11 @@ on the stack, so no signature is needed and the transactions are built here byte
 - `EXCHANGE` (`OP_4`): the exchange's deposit address, which the spec tags. Nobody imports it.
 
 Block times are fixed (`setmocktime`), so the events the spec records have known dates:
-- blocks 1 to 101 from `MINED_FROM` (blocks 2 to 101 to the miner's address, as `node.mine` does);
+- blocks 1 to 101 from about `MINED_FROM` (blocks 2 to 101 to the miner's address, as `node.mine` does);
 - block 102 at `FUNDED_AT`: block 1's coinbase pays `FUNDED_SATS` to `WALLET`, the rest to `SPARE`;
 - block 103 at `DEPOSITED_AT`: that coin pays the exchange `FUNDED_SATS - DEPOSIT_FEE_SATS`;
-- blocks 104 to 109, one second apart, so the deposit has the app's default six confirmations and more.
+- blocks 104 to 109 at or just after `DEPOSITED_AT` (a block's time is at least the median of the last
+  eleven blocks' plus a second), so the deposit has the app's default six confirmations and more.
 """
 
 from __future__ import annotations
