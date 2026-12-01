@@ -12,7 +12,10 @@ never uvloop, whose libuv sockets bypass the audit events). Not covered: native 
 C library's network functions directly, children started without an audit event (`multiprocessing`'s
 spawn and forkserver modes), a socket the kernel binds implicitly (a listen or send without a
 bind), and whatever runs before the hook goes on (interpreter start-up,
-including `site` and `.pth` files). A failed
+including `site` and `.pth` files), other interpreters in the process (each subinterpreter
+has its own hooks), and `localhost` itself, which is trusted to resolve to loopback without a
+resolver, as the pytest guard trusts it. An event the guard can't judge (an argument shape it
+doesn't know) is logged as unjudged, so the spec fails but the app's call goes on. A failed
 log write ends the app, so a finding can't be lost while the spec passes. Like the pytest guard, it
 catches accidental phoning home, not malicious code in the process (R-4). Harness-only: never imported
 by the app.
@@ -85,7 +88,12 @@ def finding(event: str, args: tuple[Any, ...]) -> str | None:
 
 def hook(fd: int, die: Callable[[int], object] = os._exit) -> Callable[[str, tuple[Any, ...]], None]:
     def record(event: str, args: tuple[Any, ...]) -> None:
-        line = ARMED.rstrip("\n") if event == PROBE else finding(event, args)
+        try:
+            line = ARMED.rstrip("\n") if event == PROBE else finding(event, args)
+        except Exception as e:  # any error raised here would refuse the app's own call
+            # An argument shape the guard doesn't know (a future CPython's): record that the event
+            # went unjudged, so the spec fails, rather than raise into the app's call and log nothing.
+            line = f"{event}: the guard couldn't judge it ({type(e).__name__})"
         if line is not None:
             data = (line + "\n").encode("utf-8", "backslashreplace")  # each target is a repr: one line
             try:

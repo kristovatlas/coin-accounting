@@ -211,6 +211,29 @@ def test_a_finding_that_cant_be_logged_ends_the_app_494(tmp_path: Path) -> None:
     assert ended == [net_guard.WRITE_FAILED]
 
 
+@pytest.mark.parametrize(
+    ("event", "args"),
+    [
+        ("socket.connect", ()),
+        ("socket.getaddrinfo", ()),
+        ("subprocess.Popen", ()),
+        ("socket.getnameinfo", ()),
+    ],
+)
+def test_an_event_the_guard_cant_judge_is_logged_not_raised_into_the_app_511(
+    tmp_path: Path, event: str, args: tuple[Any, ...]
+) -> None:
+    log = tmp_path / "net.log"
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    ended: list[int] = []
+    try:
+        net_guard.hook(fd, die=ended.append)(event, args)  # an argument shape it doesn't know: no raise
+    finally:
+        os.close(fd)
+    assert ended == []
+    assert log.read_text() == f"{event}: the guard couldn't judge it (IndexError)\n"
+
+
 def test_a_short_write_ends_the_app_too_494(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fd = os.open(tmp_path / "net.log", os.O_WRONLY | os.O_CREAT, 0o600)
     ended: list[int] = []
