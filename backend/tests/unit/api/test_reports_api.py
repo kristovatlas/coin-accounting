@@ -5,9 +5,10 @@ data only."""
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -256,6 +257,19 @@ def test_holdings_are_the_lots_held_on_the_date(world: World) -> None:
     ]
 
 
+def test_holdings_today_are_on_the_date_the_server_takes_in_the_tax_time_zone(world: World) -> None:
+    """`as_of=today`: the server picks the date (the sell planner's), in the zone tax dates are taken in,
+    and names it; any other word is refused like a malformed date."""
+    _sales(world)
+    zone = ZoneInfo(world.get("/api/reports/holdings?as_of=2025-01-01").json()["settings"]["time_zone"])
+    before = datetime.now(zone).date()
+    out = world.get("/api/reports/holdings?as_of=today").json()
+    assert date.fromisoformat(out["as_of"]) in {before, datetime.now(zone).date()}  # across midnight
+    assert "coins" in out and "blocked" not in out
+    reply = world.get("/api/reports/holdings?as_of=tomorrow")
+    assert (reply.status, reply.json()) == (422, {"error": "as_of is a date, YYYY-MM-DD"})
+
+
 def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
     gift = world.add(
         "gift_in", world.wallet, "2024-01-02T12:00:00Z", 1_000, fmv="10.00", donor_acquired="2020-01-01"
@@ -383,7 +397,7 @@ def test_a_year_without_a_rule_set_is_a_422(world: World, year: str) -> None:
         )
 
 
-@pytest.mark.parametrize("as_of", ["2025-02-30", "2025-1-01", "20250101", "2025-01-01T00:00", ""])
+@pytest.mark.parametrize("as_of", ["2025-02-30", "2025-1-01", "20250101", "2025-01-01T00:00", "", "Today"])
 def test_a_malformed_date_is_a_422(world: World, as_of: str) -> None:
     reply = world.get(f"/api/reports/holdings?as_of={as_of}")
     assert (reply.status, reply.json()) == (422, {"error": "as_of is a date, YYYY-MM-DD"})

@@ -382,14 +382,20 @@ def test_holdings_without_coin_traced_wallets_have_no_coins() -> None:
 
 
 @pytest.mark.parametrize(
-    "coin",
-    [CoinLot("c0:0", "nope", 1), CoinLot("c0:0", "L", BTC + 1), CoinLot("c0:0", "L", 0)],
-    ids=["unknown_lot", "more_than_the_lot", "empty"],
+    "coins",
+    [
+        (CoinLot("c0:0", "nope", 1),),
+        (CoinLot("c0:0", "L", BTC + 1),),
+        (CoinLot("c0:0", "L", 0),),
+        # each part fits the lot, but together they hold more than it
+        (CoinLot("c0:0", "L", 60_000_000), CoinLot("c0:1", "L", 40_000_001)),
+    ],
+    ids=["unknown_lot", "more_than_the_lot", "empty", "more_than_the_lot_together"],
 )
-def test_holdings_refuse_a_coin_its_lot_doesnt_hold(coin: CoinLot) -> None:
+def test_holdings_refuse_a_coin_its_lot_doesnt_hold(coins: tuple[CoinLot, ...]) -> None:
     result = run(ON_COINS[:1], wallets=WALLETS)
     with pytest.raises(EngineError, match="isn't held"):
-        holdings(ON_COINS[:1], result, replace(result, coins=(coin,)), date(2025, 3, 2), blocking=())
+        holdings(ON_COINS[:1], result, replace(result, coins=coins), date(2025, 3, 2), blocking=())
 
 
 def test_holdings_need_a_run_up_to_the_date() -> None:

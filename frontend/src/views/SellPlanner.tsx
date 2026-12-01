@@ -2,9 +2,11 @@
 // identity-knowing entities that can link them, each link with its certainty and where it comes from.
 // Known links only: a coin with no known link is labelled so, never "private" or "clean", under a
 // persistent note (T-505). Whatever the plan can't see is said prominently, so a missing link is never
-// silent (T-511). Each coin's basis and holding period, if sold today, come from the holdings report's
-// coins (ADR 0041): a coin a wallet that isn't coin-traced holds has no lots of its own, which is said,
-// and a blocked report shows no figures at all, never made-up ones.
+// silent (T-511). Each coin's basis and holding period, for a sale today (the date in the time zone tax
+// dates are taken in, which the server picks and the view names), come from the holdings report's coins
+// (ADR 0041): only coin-traced wallets' coins carry lots, so a coin without any says so; a blocked or
+// refused report shows no figures at all, never made-up ones; and figures resting on choices the reports
+// warn about (stale or late choices, automatic mode, a stopped replay) say so (T-508).
 // The user's overrides (ADR 0010: manual overrides persist): a link can be removed from a coin ("they
 // can't link this", asked first for a certain link), which also takes it off the coins it would have
 // passed on to, or added or confirmed ("they can link this"), certain, which then propagates; each is
@@ -20,7 +22,7 @@ import {
   type DoxxGroup,
   type DoxxLink,
   type DoxxReason,
-  getHoldingsOn,
+  getHoldingsToday,
   getSellPlan,
   type HeldCoin,
   isBlocked,
@@ -55,25 +57,23 @@ const WHY: Record<string, string> = {
   not_owned: "the coin isn't one of yours",
 };
 
-/** Each coin's lots on the date asked about, by outpoint; or why there are none to show. */
-type Held = { on: string; coins: Map<string, HeldCoin[]> } | { on: string; blocked: true } | { on: string; error: string };
-
-/** Today in the browser's time zone, YYYY-MM-DD: the date a sale now would fall on. */
-function today(): string {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
+/** Each coin's lots on the date the server took as today, by outpoint, and whether the report warns
+ * about the choices they rest on; or why there are none to show. */
+type Held = { on: string; coins: Map<string, HeldCoin[]>; warned: boolean } | { blocked: true } | { error: string };
 
 const term = (long: boolean) => (long ? "long-term" : "short-term");
 
 /** A coin's basis and holding period if sold on `held.on`, one line per lot on it. */
 function Basis({ coin, held }: { coin: Point; held: Held | null }) {
   if (held === null) return <span className="planner-basis-loading">Loading…</span>;
-  if (!("coins" in held)) return <span className="planner-basis-none">Not shown (see the notice above)</span>;
+  if (!("coins" in held)) return <span className="planner-basis-hidden">Not shown (see the notice above)</span>;
   const parts = held.coins.get(point(coin)) ?? [];
+  // the plan doesn't say which wallet holds a coin, or whether its own snapshot is the report's: only
+  // coin-traced wallets' coins carry lots, but a traced coin too may be missing from these holdings
   if (parts.length === 0)
-    return <span className="planner-basis-none">No lots on this coin: its wallet isn't coin-traced</span>;
+    return (
+      <span className="planner-basis-none">No lots found on this coin (only coin-traced wallets&apos; coins have them)</span>
+    );
   return (
     <ul className="planner-basis">
       {parts.map((c) => (
@@ -394,22 +394,23 @@ export function SellPlanner({ session }: { session: string }) {
     setBusy(true);
     setError(null);
     setHeld(null);
-    const on = today();
-    // the bases come from the holdings report on today's date, apart from the plan: its refusal or a
-    // blocked run shows no figures, and leaves the plan shown
-    void getHoldingsOn(session, on)
+    // the bases come from the holdings report on the server's today, apart from the plan: its refusal or
+    // a blocked run shows no figures, and leaves the plan shown
+    void getHoldingsToday(session)
       .then((r) => {
         if (mine !== loads.current) return;
         if (isBlocked(r)) {
-          setHeld({ on, blocked: true });
+          setHeld({ blocked: true });
           return;
         }
         const coins = new Map<string, HeldCoin[]>();
         for (const c of r.coins) coins.set(c.outpoint, [...(coins.get(c.outpoint) ?? []), c]);
-        setHeld({ on, coins });
+        // what every report warns about before its figures (T-508, ADR 0040): said here too
+        const warned = r.stale.length > 0 || r.automatic.length > 0 || r.late.length > 0 || r.replay_stopped !== null;
+        setHeld({ on: r.as_of, coins, warned });
       })
       .catch((e: unknown) => {
-        if (mine === loads.current) setHeld({ on, error: message(e) });
+        if (mine === loads.current) setHeld({ error: message(e) });
       });
     try {
       const p = await getSellPlan(session);
@@ -505,8 +506,13 @@ export function SellPlanner({ session }: { session: string }) {
           )}
           {held !== null && "coins" in held && (
             <p id="planner-basis-note">
-              Basis and holding period are for a sale on {held.on}, from each coin&apos;s lots (coin-traced wallets
-              only).
+              Basis and term are for a sale on {held.on}, from each coin&apos;s lots (coin-traced wallets only).
+            </p>
+          )}
+          {held !== null && "coins" in held && held.warned && (
+            <p id="planner-basis-warned" className="planner-notice">
+              These figures rest on lot choices the reports warn about (stale or late choices, automatic mode, or a
+              stopped replay). The Reports view lists them.
             </p>
           )}
           {plan.groups.length === 0 && (
@@ -529,7 +535,7 @@ export function SellPlanner({ session }: { session: string }) {
                     <th>Address</th>
                     <th>BTC</th>
                     <th>Confirmed</th>
-                    <th>Basis if sold today</th>
+                    <th>Basis and term</th>
                     <th>Links</th>
                   </tr>
                 </thead>

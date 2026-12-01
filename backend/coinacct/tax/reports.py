@@ -526,7 +526,9 @@ class Holding:
 class HeldCoin:
     """One lot's part on one coin a coin-traced wallet holds (ADR 0041), with that part's share of the
     lot's bases (`share`, by sats) and the lot's holding periods on the date asked about: what a sale of
-    the coin would take, for the sell planner (PLAN M4)."""
+    that coin alone would take, for the sell planner (PLAN M4). Each share is rounded to the cent on its
+    own, as the engine's for a sale of that part, so a lot's shares on three or more coins may differ
+    from its basis by a cent."""
 
     outpoint: str  # txid:vout
     lot: str
@@ -597,10 +599,12 @@ def holdings(  # noqa: PLR0913 - the events, both runs, the date, the price and 
         )
     rows.sort(key=lambda h: h.account)  # stable: each account's lots stay in the engine's order
     shown = {h.lot: h for h in rows}
+    on_coins: dict[str, int] = {}  # each lot's sats on coins so far
     coins: list[HeldCoin] = []
     for c in upto.coins:
         held = shown.get(c.lot)
-        if held is None or not 0 < c.sats <= held.sats:
+        on_coins[c.lot] = on_coins.get(c.lot, 0) + c.sats
+        if held is None or c.sats <= 0 or on_coins[c.lot] > held.sats:
             raise EngineError(f"coin {c.outpoint}: its lot {c.lot!r} isn't held with {c.sats} sats")
         loss = None if held.loss_basis is None else share(held.loss_basis, c.sats, held.sats)
         part = share(held.basis, c.sats, held.sats)

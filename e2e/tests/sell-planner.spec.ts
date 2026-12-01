@@ -44,13 +44,13 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(unlinked.locator(".planner-utxos tbody tr")).toHaveCount(101);
     await expect(unlinked.locator(".planner-group-total")).toHaveText("5050.00000000 BTC in 101 outputs");
     await expect(page.locator("#sell-planner")).not.toContainText(/private|clean/i);
-    // Basis and holding period come from each coin's lots: the Miner wallet isn't coin-traced, so its coins
-    // have none, which each row says, never a made-up figure (ADR 0041).
-    await expect(page.locator("#planner-basis-note")).toContainText("for a sale on");
-    await expect(unlinked.locator(".planner-basis-none")).toHaveCount(101);
-    await expect(unlinked.locator(".planner-basis-none").first()).toHaveText(
-      "No lots on this coin: its wallet isn't coin-traced",
-    );
+    // Basis and term come from the holdings report, which the Miner wallet blocks: it has no tracking start
+    // (ADR 0041 §3). So no figures are shown, only the notice and a placeholder on each row, never a
+    // made-up basis (T-509).
+    await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
+    await expect(page.locator("#planner-basis-note, #planner-basis-error")).toHaveCount(0);
+    await expect(unlinked.locator(".planner-basis-hidden")).toHaveCount(101);
+    await expect(unlinked.locator(".planner-basis, .planner-basis-none")).toHaveCount(0);
     // The graph hasn't cached the coinbase transactions, so links through them may be missing (T-511).
     await expect(page.locator("#planner-uncached")).toContainText("links through them may be missing");
     await expect(unlinked.locator(".planner-set")).toHaveText(
