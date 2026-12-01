@@ -594,8 +594,6 @@ def traced_wallets(
         if event_id in same:
             unchecked.append(Unchecked(event_id, "identical_outputs"))
             continue
-        if event_id in shadow:  # its wallet isn't traced in this run
-            continue
         coins[event_id] = checked
         if tx.confirmations < chain.confirmations:
             unchecked.append(Unchecked(event_id, "unconfirmed"))
@@ -1563,7 +1561,9 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
     the other links (#538). Not a link to a transaction a wallet may spend in (`spending`): the left-out
     wallet's own spend isn't in `spent_txs`, and once it is traced its outputs' links are `bad_link`
     (§2.6), so such a link waits (#545). A wallet left out for any other reason blocks until the user
-    acts, so its arrivals aren't judged."""
+    acts, so its arrivals aren't judged. A shadow arrival on a usable copy never reaches the engine, which
+    would check its links' sats, so it goes with the waiting links, judged over the value and across
+    events there (#545)."""
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
     waiting: dict[int, tuple[Tx, Sequence[Linked]]] = {}
     for event_id, held in sorted(links.items()):
@@ -1575,7 +1575,8 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
         if wallet is None or (wallet in left_out and wallet not in settling):  # it blocks already
             continue
         if wallet in left_out:
-            if held and held[0].link.txid in spending:  # a left-out spend's outputs: its lots, maybe (§2.6)
+            # a left-out spend's outputs: its lots, maybe (§2.6); a traced one's are judged below
+            if held and held[0].link.txid in spending and held[0].link.txid not in spent_txs:
                 continue
             shadow.add(event_id)
         tx = _linked(chain, held[0].link.txid) if held else None
@@ -1598,6 +1599,11 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
             elif event_id not in shadow or reason in {"bad_link", "over_value"}:
                 unchecked.append(Unchecked(event_id, "bad_link" if reason == "over_value" else reason))
             continue
+        if event_id in shadow:  # never the engine's: judged across events with the waiting links (#545)
+            waiting[event_id] = (tx, held)
+            if any(h.link.sats > tx.outputs[h.link.vout].sats for h in held):
+                over_value.add(event_id)
+            continue
         arrivals[event_id] = (tx, held, checked)
     return arrivals, waiting
 
@@ -1614,8 +1620,9 @@ def _waiting(
     `identical_outputs`: `_identical`, over `known`; such an arrival never reaches the engine, so it
     holds none of an output for the over-fill check. `bad_link`: with the links before it, it over-fills
     an output (`_overfilled`), naming the first earlier event whose links count toward it. A usable copy
-    and a waiting one never share a txid, so only waiting links meet here: the usable ones' over-fill
-    is the engine's."""
+    and a waiting one never share an output, so only waiting links meet here: the usable ones' over-fill
+    is the engine's. A shadow arrival's usable copy is judged here too (#545): its wallet's outputs are its
+    own, never a traced arrival's."""
     # an arrival in `same` never reaches the engine, and one over an output's value is blocked by it, so
     # neither holds any of an output for the links after it
     over = _overfilled({i: w for i, w in waiting.items() if i not in same and i not in over_value}, by_id)

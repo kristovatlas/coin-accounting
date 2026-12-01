@@ -2821,3 +2821,82 @@ def test_a_wallet_left_out_for_a_spend_and_a_fee_mismatch_isnt_judged_545(
     unchecked = ledger.run().unchecked
     assert {Unchecked(deposit, "fee_mismatch"), Unchecked(spend, "no_transaction")} <= set(unchecked)
     assert not judged & set(unchecked)
+
+
+@pytest.mark.parametrize("named_by", ["spend", "receipt"])
+def test_a_transaction_cached_twice_isnt_left_out_until_a_sync_545(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, named_by: str
+) -> None:
+    """A spend's or an unlinked receipt's txid the cache holds in two blocks (a BIP30 duplicate, or
+    damage): no sync picks one, so the wallet isn't left out only until a sync, and its links to
+    identical outputs aren't judged (#545)."""
+    conn, ledger = db
+    judged = _identical_twins(conn, chain)
+    spent = ((Outpoint(h(97), 0), TxOut(2_000, STRANGER, KEYHASH)),)
+    later = SPENT + timedelta(hours=1)
+    for height in (150, 151):
+        chain.tx(h(8), height, later, spent, (TxOut(1_900, WALLET_SCRIPT, KEYHASH),))
+    if named_by == "spend":
+        ev.add_event(conn, ev.Event("spend", chain.wallet, later, 100, D("1.00"), txid=h(8)), at=AT)
+    else:
+        row = cc.Activity("receive", WALLET_SCRIPT, h(8), 0, 1_900, h(10_150), 150)
+        cc.put_activity(conn, [row], chain.tip)
+    unchecked = ledger.run().unchecked
+    assert unchecked  # the wallet blocks
+    assert not judged & set(unchecked)
+
+
+@pytest.mark.parametrize("sats", [(700,), (400, 400)], ids=["over_value", "overfill"])
+def test_links_on_a_placed_copy_into_a_wallet_left_out_until_a_sync_are_judged_545(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, sats: tuple[int, ...]
+) -> None:
+    """A wallet a spend leaves out until a sync: its buys' links on a placed, whole copy never reach the
+    engine, so they are judged ahead of it, as on a waiting copy: one over its 600-sat output's value, or
+    the one after that over-fills it, is `bad_link` (#545)."""
+    conn, ledger = db
+    funding = ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),)
+    chain.tx(h(1), 140, SPENT - timedelta(minutes=30), funding, (TxOut(600, WALLET_SCRIPT, KEYHASH),))
+    buys = []
+    for n in sats:
+        buys.append(ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, n, D("10.00")), at=AT))
+        tr.add_link(conn, buys[-1], tr.Link(h(1), 0, n), at=AT)
+    spend = _left_out_by_a_spend(conn, chain)
+    wrong = Unchecked(buys[0], "bad_link") if len(buys) == 1 else Unchecked(buys[1], "bad_link", buys[0])
+    assert set(ledger.run().unchecked) == {Unchecked(spend, "no_transaction"), wrong}
+
+
+def test_a_link_to_another_wallets_traced_spend_is_judged_545(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A traced wallet's self-transfer pays an output of another wallet a spend leaves out until a sync:
+    that output holds the traced transaction's lots (ADR 0041 §2.6), so a buy linking it is `bad_link`
+    already."""
+    conn, ledger = db
+    chain.bought()
+    _paying(chain, TxOut(600, OTHER_SCRIPT, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH))
+    move = ev.Event("self_transfer", chain.wallet, SPENT, 610, to=chain.other, fee_sats=10, txid=h(2))
+    ev.add_event(conn, move, at=AT)
+    later = SPENT + timedelta(hours=1)
+    buy = ev.add_event(conn, ev.Event("buy", chain.other, later, 600, D("10.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(2), 0, 600), at=AT)
+    spend = ev.add_event(conn, ev.Event("spend", chain.other, later, 100, D("1.00"), txid=h(6)), at=AT)
+    assert set(ledger.run().unchecked) == {Unchecked(spend, "no_transaction"), Unchecked(buy, "bad_link")}
+
+
+def test_a_withdrawals_link_over_a_placed_outputs_value_into_a_wallet_left_out_until_a_sync_545(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A withdrawal's link claims 700 sats of a placed 600-sat output, into a wallet a spend leaves out
+    until a sync: what a withdrawal holds isn't known before the run, so the over-fill check leaves its
+    transaction alone, but a link over its output's value is `bad_link` whatever it holds (#545)."""
+    conn, ledger = db
+    funding = ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),)
+    chain.tx(h(1), 140, SPENT - timedelta(minutes=30), funding, (TxOut(600, WALLET_SCRIPT, KEYHASH),))
+    x = ac.add_tax_account(
+        conn, "Exchange", "custodial", entity_id=ac.add_entity(conn, "An exchange", "exchange")
+    )
+    ev.add_event(conn, ev.Event("buy", x, BOUGHT, 700, D("7.00")), at=AT)
+    out = ev.add_event(conn, ev.Event("withdrawal", x, SPENT, 700, to=chain.wallet), at=AT)
+    tr.add_link(conn, out, tr.Link(h(1), 0, 700), at=AT)
+    spend = _left_out_by_a_spend(conn, chain)
+    assert set(ledger.run().unchecked) == {Unchecked(spend, "no_transaction"), Unchecked(out, "bad_link")}
