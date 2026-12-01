@@ -1834,13 +1834,32 @@ def test_a_link_to_a_whole_copy_whose_position_isnt_known_yet_blocks_524(
     assert run.unchecked == ()
     [acq] = [e for e in run.inputs if isinstance(e, Acquisition) and e.id == str(arrival)]
     assert acq.coins == (Coin(f"{h(1)}:0", 1_000, 1_000),)  # traced: its lot is on the coin
+    # recorded after its coin's block time, it is moved to just before its coin's transaction (ADR 0046
+    # §3, #528): it now runs before an exchange buy recorded between the two, which it ran after unmoved
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    between = ev.add_event(conn, ev.Event("buy", x, SPENT - timedelta(minutes=10), 500, D("5.00")), at=AT)
+    ids = [e.id for e in ledger.run().inputs if isinstance(e, Acquisition)]
+    assert ids.index(str(arrival)) < ids.index(str(between))
+
+
+def test_a_link_whose_event_names_another_txid_is_a_bad_link_before_it_is_cached_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The event naming another transaction than its link's contradicts the link with nothing cached: no
+    sync settles it, so it is `bad_link` at once (#527), not waiting for a sync."""
+    conn, ledger = db
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 1_000, D("10.00"), txid=h(7)), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
 
 
 def test_a_link_to_a_txid_cached_in_two_blocks_is_a_bad_link_527(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """Two cached copies of one txid (a reorg's leftover) can't say which coin a link means, and a sync
-    doesn't settle that, so the link is `bad_link`, not waiting (#527)."""
+    """Two cached copies of one txid (cache damage: only BIP30's duplicates are cached twice) can't say
+    which coin a link means, and a sync doesn't settle that, so the link is `bad_link`, not waiting
+    (#527)."""
     conn, ledger = db
     for height in (140, 141):
         chain.tx(
@@ -1857,21 +1876,32 @@ def test_a_link_to_a_txid_cached_in_two_blocks_is_a_bad_link_527(
     assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
 
 
+@pytest.mark.parametrize("whole", [True, False])
 @pytest.mark.parametrize("fault", ["a_strangers_output", "late", "another_txid"])
-def test_a_link_an_unplaced_whole_copy_already_contradicts_is_a_bad_link_527(
-    db: tuple[sqlite3.Connection, Ledger], chain: Chain, fault: str
+def test_a_link_an_unplaced_copy_already_contradicts_is_a_bad_link_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, fault: str, whole: bool
 ) -> None:
-    """A whole copy shows the link's output, its txid and its block time before a sync places it: a link
-    it contradicts is wrong now, not waiting for that sync, so it blocks as `bad_link` (#527)."""
+    """A copy shows the link's output, its txid and its block time before a sync completes or places
+    it: a link it contradicts is wrong now, not waiting for that sync, so it blocks as `bad_link`
+    (#527)."""
     conn, ledger = db
-    chain.tx(
-        h(1),
-        140,
-        SPENT - timedelta(minutes=30),
-        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),),
-        (TxOut(1_000, STRANGER if fault == "a_strangers_output" else WALLET_SCRIPT, KEYHASH),),
-        position=-1,
-    )
+    output = TxOut(1_000, STRANGER if fault == "a_strangers_output" else WALLET_SCRIPT, KEYHASH)
+    when = SPENT - timedelta(minutes=30)
+    if whole:
+        chain.tx(
+            h(1), 140, when, ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),), (output,), position=-1
+        )
+    else:  # its input's spent output not fetched yet
+        partial = Tx(
+            h(1),
+            h(10_140),
+            Chain.TIP_HEIGHT - 140 + 1,
+            int(when.timestamp()),
+            (TxIn(Outpoint(h(99), 0), 0),),
+            (output,),
+        )
+        assert not partial.whole
+        cc.put_tx(conn, partial, 140, chain.tip)
     at = SPENT + ALLOWED if fault == "late" else SPENT
     txid = h(7) if fault == "another_txid" else None
     arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, at, 1_000, D("10.00"), txid=txid), at=AT)

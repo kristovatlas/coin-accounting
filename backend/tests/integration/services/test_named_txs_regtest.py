@@ -188,7 +188,7 @@ def test_an_unconfirmed_payment_to_a_traced_wallet_blocks_it_until_mined_adr0041
     assert ledger.run().unchecked == ()  # mined: the cache holds it, and the pass no longer does
 
 
-def test_a_mined_reward_linked_as_income_is_cached_placed_and_traced_525(
+def test_a_mined_reward_linked_as_income_is_cached_placed_and_traced_525_t508(
     node: RegtestNode, conn: sqlite3.Connection, data: DataDir
 ) -> None:
     """A block's reward paid to the wallet, matured by 100 more blocks and spent: an income linked to the
@@ -201,7 +201,7 @@ def test_a_mined_reward_linked_as_income_is_cached_placed_and_traced_525(
     coinbase = node.admin("getblock", [mined_in, 2])["tx"][0]
     [n] = [o["n"] for o in coinbase["vout"] if o["scriptPubKey"].get("address") == own]
     reward = int(Decimal(str(coinbase["vout"][n]["value"])) * 100_000_000)  # it halves every 150 blocks
-    node.mine(100, OUTSIDE)  # a reward can be spent once it has 100 confirmations
+    node.mine(100, OUTSIDE)  # a reward's spend must be mined at least 100 blocks after it
     paid = reward - 10_000  # a 10,000-sat fee
     btc = Decimal(paid) / 100_000_000
     unsigned = node.admin(
@@ -215,7 +215,7 @@ def test_a_mined_reward_linked_as_income_is_cached_placed_and_traced_525(
     script = node.admin("getaddressinfo", [own])["scriptPubKey"]
     ac.add_addresses(conn, [(script, None)], entity_id=1, tax_account_id=wallet, source="manual")
     tr.set_tracking_start(conn, wallet, datetime(2020, 1, 1, tzinfo=UTC), at=AT)
-    # recorded at its block's time, as a miner's books would: it runs just before the coinbase (ADR 0046 §3)
+    # recorded at its block's time, as a miner's books would, within the link's two hours (ADR 0041 §1)
     mined_at = block_time(node, mined_in)
     income = ev.add_event(conn, ev.Event("income", wallet, mined_at, reward, Decimal("10.00")), at=AT)
     tr.add_link(conn, income, tr.Link(coinbase["txid"], n, reward), at=AT)
@@ -233,4 +233,7 @@ def test_a_mined_reward_linked_as_income_is_cached_placed_and_traced_525(
     assert (run.unchecked, run.blocking) == ((), ())
     [traced] = [e for e in run.inputs if isinstance(e, WalletTx)]
     assert (traced.txid, traced.leaving and traced.leaving.id) == (spend, str(leaving))
-    assert [(a.disposal, a.lot) for a in run.result.allocations] == [(str(leaving), str(income))]
+    [sold] = run.result.allocations
+    assert (sold.disposal, sold.lot, sold.sats) == (str(leaving), str(income), paid)
+    # the whole reward's basis: the 10,000-sat fee's basis is carried into the sale (ADR 0043)
+    assert (sold.basis, sold.proceeds, sold.carried_fee) == (Decimal("10.00"), Decimal("30.00"), 10_000)
