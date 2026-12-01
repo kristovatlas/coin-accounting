@@ -262,7 +262,7 @@ _PARTS: Final = [
     Column("donor_always_long", T, optional=True),
     Column("part", T),
     Column("lot", T),
-    Column("into", T, optional=True),
+    Column("into", T, optional=True),  # a moved part's lot, a draw's coin, or the lot a fee's basis joined
     Column("sats", INT),
     Column("basis", D, optional=True),
     Column("acquired", DAY, optional=True),  # the lot's date (a received gift's: the donor's)
@@ -279,7 +279,8 @@ _PARTS: Final = [
     Column("inherited", T, optional=True),
     Column("bought", T, optional=True),
     # a lot's: the account it is in (a moved part's or a created lot's may differ from the event's),
-    # whether it counts as long-term whatever its dates, and a received gift's FMV basis for a loss
+    # whether it counts as long-term whatever its dates, and a received gift's FMV basis for a loss (on a
+    # `fee` row: the loss basis that went with the fee sats)
     Column("part_account", T, optional=True),
     Column("always_long", T, optional=True),
     Column("loss_basis", D, optional=True),
@@ -375,9 +376,9 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
     """One row per lot part an event moved: a disposal's allocation, a gift's lot, a transfer's moved
     part, a lot it created, a received coin's draw or a replaced lot, or a consolidation's or wallet
     gift's fee sats (`fee`: the basis of those sats, with the loss basis that went with them, and `into`
-    the lot that took it, empty for a gift's, which isn't recovered: ADR 0043); and one row for an
-    acquisition, whose lot is the event itself. Each row carries what the JSON trail shows of its event
-    and part."""
+    the lot that took it, empty where it isn't recovered, as a gift's isn't: ADR 0043, `FeeBasis`); and
+    one row for an acquisition, whose lot is the event itself. Each row carries what the JSON trail shows
+    of its event and part."""
     names = [c.name for c in _PARTS]
     for m in trail.movements:
         e = m.event

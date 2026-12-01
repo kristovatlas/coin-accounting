@@ -473,11 +473,14 @@ class Moved:
 class FeeBasis:
     """Where the basis of a coin-traced wallet's fee sats went, for the audit trail (ADR 0043): a
     consolidation's, from `lot` onto `onto`, the lot on the change that keeps it (the same lot where the
-    fee's own fragment stays on it); a gift's, nowhere (`onto` None: a gift's fee basis isn't
-    recovered). `basis` is the gain basis of those sats, which joined `onto` (or, where `onto` is `lot`,
-    stayed with it) or was lost; `loss_basis` is the loss basis that went with it, None where `onto`
-    has none (for a gift: where the lot had none). Transfers and sales record theirs on the part or row
-    that carries it (`Moved.carried_fee`, `Allocation.carried_fee`)."""
+    fee's own fragment stays on it); nowhere (`onto` None, not recovered) for a gift's, and for an
+    untraceable consolidation's (by FIFO) where no lot is left in the wallet to take it. `basis` is the
+    gain basis of those sats as the lot held it then, which joined `onto` (or, where `onto` is `lot`,
+    stayed with it) or was lost: by FIFO, a lot may hold basis an earlier fee lot of the same
+    transaction passed to it, so the records' bases can't be summed. `loss_basis` is the loss basis
+    that went with it: None where `onto` has none; where `onto` is None, the lot's own (None where it
+    had none). Transfers and sales record theirs on the part or row that carries it
+    (`Moved.carried_fee`, `Allocation.carried_fee`)."""
 
     event: str  # the consolidation's wallet transaction, or the gift
     lot: str
@@ -1492,17 +1495,11 @@ class _Engine:
                 rest.basis = add(rest.basis, moved)
                 if rest.loss_basis is not None:
                     rest.loss_basis = add(rest.loss_basis, moved)
-            onto = None if rest is None else rest.lot.id
-            self._fees.append(
-                FeeBasis(
-                    tx,
-                    pick.lot,
-                    pick.sats,
-                    moved,
-                    None if rest is None or rest.loss_basis is None else moved,
-                    onto,
-                )
-            )
+            if rest is None:  # no lot left to take it: lost, as a gift's is, with the lot's own bases
+                self._fees.append(FeeBasis(tx, pick.lot, pick.sats, basis, loss, None))
+                continue
+            joined = None if rest.loss_basis is None else moved
+            self._fees.append(FeeBasis(tx, pick.lot, pick.sats, moved, joined, rest.lot.id))
 
     def _apply_traced(self, c: WalletTx, leaving: Disposal | Transfer | None, traced: tracing.Traced) -> None:
         self._spent.update(i.outpoint for i in c.inputs)

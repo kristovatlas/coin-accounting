@@ -1231,7 +1231,7 @@ def _movement(m: Any) -> dict[str, Any]:
         # a received coin's draws from its wallet's pool, onto that coin (ADR 0041 §4)
         "draws": [{"lot": d.lot, "sats": d.sats, "outpoint": d.outpoint} for d in m.draws],
         # where a consolidation's or a wallet gift's fee basis went (ADR 0043): onto a lot (the fee's
-        # own where it stays with it), or null for a gift's, which isn't recovered
+        # own where it stays with it), or null where it isn't recovered (a gift's, `FeeBasis`)
         "fees": [
             {
                 "lot": f.lot,

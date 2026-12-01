@@ -1415,3 +1415,66 @@ def test_a_split_off_change_fragment_keeps_its_lots_bought_flag(kind: str, bough
     )
     result = run([*events, wtx(None, outs, inputs=(Spent("a:0", 1_100, "w"),)), second], wallets=WALLETS)
     assert [(a.lot, a.bought) for a in result.allocations] == [("L1@tx1#0", bought)]
+
+
+def _gift_lot(sats: int, coins: tuple[Coin, ...] = ()) -> Acquisition:
+    """A received gift: donor basis $20.00 and $8.00 FMV at the gift, so two bases (ADR 0011)."""
+    return Acquisition(
+        "G", "w", date(2024, 1, 1), "gift_in", sats, D("20.00"), D("8.00"), date(2020, 1, 1), coins=coins
+    )
+
+
+_GIFT = Disposal("g", "w", DAY, AT, "gift_out", 900, D("0.00"))
+_TRACED = (Spent("c:0", 1_000, "w"),)
+_UNTRACEABLE = (Spent("b:0", 1_000, "w"),)  # a coin the wallet's lots aren't on: FIFO, blocking
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        pytest.param(  # its own fragment stays on the change, with both its bases' shares
+            [_gift_lot(1_000, (Coin("c:0", 1_000, 1_000),)), wtx(None, [change(0, 900)], inputs=_TRACED)],
+            [FeeBasis("tx1", "G", 100, D("2.00"), D("0.80"), "G")],
+            id="traced_stays",
+        ),
+        pytest.param(
+            [_gift_lot(2_000), wtx(None, [change(0, 900)], inputs=_UNTRACEABLE)],
+            [FeeBasis("tx1", "G", 100, D("1.00"), D("0.40"), "G")],
+            id="fifo_stays",
+        ),
+        pytest.param(  # L1 used up: its basis joins both of G's bases; then G's own 50 stay, L1's included
+            [
+                Acquisition("L1", "w", date(2023, 12, 1), "buy", 50, D("0.50")),
+                _gift_lot(2_000),
+                wtx(None, [change(0, 900)], inputs=_UNTRACEABLE),
+            ],
+            [
+                FeeBasis("tx1", "L1", 50, D("0.50"), D("0.50"), "G"),
+                FeeBasis("tx1", "G", 50, D("0.51"), D("0.21"), "G"),
+            ],
+            id="fifo_joins_a_lot_with_two_bases",
+        ),
+        pytest.param(  # the fee uses up the wallet's last lot: nothing takes its basis
+            [_gift_lot(100), wtx(None, [change(0, 900)], inputs=_UNTRACEABLE)],
+            [FeeBasis("tx1", "G", 100, D("20.00"), D("8.00"), None)],
+            id="fifo_no_lot_left",
+        ),
+        pytest.param(
+            [
+                _gift_lot(1_000, (Coin("c:0", 1_000, 1_000),)),
+                wtx(_GIFT, [Output(0, 900, PAY, event="g")], inputs=_TRACED),
+            ],
+            [FeeBasis("g", "G", 100, D("2.00"), D("0.80"), None)],
+            id="traced_gift",
+        ),
+        pytest.param(
+            [_gift_lot(2_000), wtx(_GIFT, [Output(0, 900, PAY, event="g")], inputs=_UNTRACEABLE)],
+            [FeeBasis("g", "G", 100, D("1.00"), D("0.40"), None)],
+            id="fifo_gift",
+        ),
+    ],
+)
+def test_a_fee_record_carries_a_lots_two_bases_293(events: list[Event], expected: list[FeeBasis]) -> None:
+    # a received gift's lot has a gain and a loss basis: the record shows the loss basis that went with
+    # the fee sats, and, where nothing takes them, the lot's own (ADR 0043)
+    assert list(run(events, wallets=WALLETS).fees) == expected
