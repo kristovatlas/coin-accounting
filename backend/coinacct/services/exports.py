@@ -239,9 +239,9 @@ _PARTS: Final = [
         "leaving_kind", T, optional=True
     ),  # a wallet transaction's leaving event: sell, spend, gift_out, ...
     Column("on", DAY),
-    # the event's own, as the JSON trail shows them: a disposal's or transfer's exact moment (UTC), which a
-    # late choice's timeliness is judged against (ADR 0008 §4), its total sats (a transfer's with its fee)
-    # and a disposal's proceeds
+    # the event's own, as the JSON trail shows them: a disposal's or transfer's moment (UTC) as the engine
+    # ran it (a chain event's ordering moment, ADR 0046 §1, not always the time a late choice is judged
+    # against), its total sats (a transfer's with its fee) and a disposal's proceeds
     Column("event_at", T, optional=True),
     Column("event_sats", INT),
     Column("event_proceeds", D, optional=True),
@@ -502,7 +502,6 @@ def _late(report: Any) -> Rendered:
         for p in late.standing:
             proceeds = getattr(p, "proceeds", None)
             unknown = getattr(p, "unknown_basis", False)
-            carried = getattr(p, "carried_from", None)
             rows.append(
                 [
                     *head,
@@ -522,7 +521,7 @@ def _late(report: Any) -> Rendered:
                     _maybe_yes(p, "inherited"),
                     _maybe_yes(p, "bought"),
                     getattr(p, "carried_fee", None),  # fee sats whose basis it carries (ADR 0043)
-                    None if carried is None else _from(carried),
+                    _from(getattr(p, "carried_from", ())),
                     _maybe_yes(p, "always_long"),  # a gift's
                 ]
             )

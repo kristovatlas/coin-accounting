@@ -326,24 +326,60 @@ _LATE_COLUMNS: dict[str, str] = {
 _STANDING_COLUMNS = _PART_COLUMNS | {"event": "late_event", "to": "to_account"}
 
 
+def _cell(key: str, value: Any) -> str:
+    """A JSON trail's value as the CSV writes it."""
+    if key == "late":  # the movement's late warning: the `late` part has its figures
+        return "yes" if value is not None else "no"
+    if key == "long_term":
+        return "long" if value else "short"
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, list):  # a choice's picks, or a fee carry's lots
+        return ";".join(f"{v['lot']}:{v['sats']}" if isinstance(v, dict) else str(v) for v in value)
+    return str(value)
+
+
+def _same_part(columns: dict[str, str], part: dict[str, Any], row: dict[str, str]) -> None:
+    for key, value in part.items():
+        if key == "unknown_basis":  # shown as an empty basis
+            assert row["basis"] == "" if value else row["basis"] != "", (part, row)
+        elif not (key == "basis" and part.get("unknown_basis")):
+            assert row[columns[key]] == _cell(key, value), (key, part, row)
+
+
 def _every_json_field_has_a_column(trail: dict[str, Any], parts: list[list[list[str]]]) -> None:
-    """Every key of the JSON trail's movements (with their parts) and late warnings is a column of
-    the CSV's lot parts or its `late` part."""
-    rows, late = parts[0][0], parts[4][0]
+    """Each value of the JSON trail's movements (with their parts) and late warnings is in the CSV's
+    lot parts or its `late` part, in the column the maps above name. The CSV writes a movement's
+    rows in the JSON's order, a part's in its lists' order, so the two are walked side by side."""
+    header, *values = parts[0]
+    rows = iter([dict(zip(header, v, strict=True)) for v in values])
     for m in trail["movements"]:
-        for key, value in m.items():
-            if key in _PART_LISTS:
-                for part in value:
-                    assert {_PART_COLUMNS[k] for k in part} <= set(rows), (key, part)
-            else:
-                assert _MOVEMENT_COLUMNS[key] in rows, key
+        lists = [
+            m[k] for k in ("allocations", "gifts", "moves", "created", "replaced", "lots", "draws") if k in m
+        ]
+        own = [part for listed in lists for part in listed] or [None]
+        for part in own:
+            row = next(rows)
+            for key, value in m.items():
+                if key in _PART_LISTS:
+                    continue
+                if key == "basis" and part is None and m["kind"] != "acquired":
+                    continue  # only an acquisition's row is its own lot
+                assert row[_MOVEMENT_COLUMNS[key]] == _cell(key, value), (key, m, row)
+            if part is not None:
+                _same_part(_PART_COLUMNS, part, row)
+    assert next(rows, None) is None  # no CSV row the JSON doesn't show
+    late_header, *late_values = parts[4]
+    late_rows = iter([dict(zip(late_header, v, strict=True)) for v in late_values])
     for warning in trail["late"]:
-        for key, value in warning.items():
-            if key == "standing":
-                for part in value:
-                    assert {_STANDING_COLUMNS[k] for k in part} <= set(late), part
-            else:
-                assert _LATE_COLUMNS[key] in late, key
+        for part in warning["standing"]:
+            row = next(late_rows)
+            for key in ("event", "identified_at", "replayed"):
+                assert row[_LATE_COLUMNS[key]] == _cell(key, warning[key]), (key, warning, row)
+            _same_part(_STANDING_COLUMNS, part, row)
+    assert next(late_rows, None) is None
 
 
 _LATE = [
@@ -419,7 +455,7 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
         "0",
     )
     assert (sold["dropped_picks"], sold["dropped_at"], sold["ignored_by_automatic"]) == ("", "", "no")
-    # the moment a late choice is judged against, and the sale's own sats and proceeds (#446)
+    # the sale's moment as the engine ran it, and its own sats and proceeds (#446)
     assert (sold["event_at"], sold["event_sats"], sold["event_proceeds"]) == (
         "2025-03-01T12:00:00+00:00",
         "500",
@@ -465,6 +501,36 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
     row = dict(zip(rows_8949[0], rows_8949[1], strict=True))
     assert (row["event"], row["late_choice"], row["late_replayed"]) == (str(sale), "yes", "yes")
     assert late_8949 == late  # every report carries every late warning
+
+
+def test_the_audit_trail_csv_carries_a_gifts_parts_and_its_late_standing_lots_446(w: Exporting) -> None:
+    """A gift given of a bought lot, chosen late, against the inherited lot the standing method takes:
+    the gift's part and the late part's standing gift carry the JSON's figures, each lot's
+    always-long flag among them (`trail_csv` compares every value)."""
+    exchange = ac.add_entity(w.db, "Another exchange", "exchange")
+    x = ac.add_tax_account(w.db, "Manual exchange", "custodial", entity_id=exchange, automatic=False)
+    inherited = w.add("inherit", x, "2025-01-02T12:00:00Z", 1_000, usd="40.00")
+    later = w.add("buy", x, "2025-02-02T12:00:00Z", 1_000, usd="20.00")
+    gift = w.add("gift_out", x, "2025-03-02T12:00:00Z", 1_000, usd="0.00")
+    w.identify(gift, (later, 1_000))  # now: late, and not the standing method's
+    reply = w.trail_csv()
+    assert reply.status == 200, reply.body
+    parts = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0][0], v, strict=True)) for v in parts[0][1:]]
+    given = next(r for r in rows if r["part"] == "gift")
+    assert (given["event"], given["lot"], given["always_long"], given["late_choice"]) == (
+        str(gift),
+        str(later),
+        "no",
+        "yes",
+    )
+    (standing,) = [dict(zip(parts[4][0], v, strict=True)) for v in parts[4][1:]]
+    assert (standing["standing_part"], standing["lot"], standing["always_long"], standing["basis"]) == (
+        "gift",
+        str(inherited),
+        "yes",
+        "40.00",
+    )
 
 
 def _same_allocation(row: dict[str, str], part: dict[str, Any]) -> None:
