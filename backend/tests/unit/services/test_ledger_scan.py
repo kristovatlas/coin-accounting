@@ -71,7 +71,9 @@ def test_only_traced_wallets_block(db: tuple[sqlite3.Connection, Ledger], chain:
     conn, ledger = db
     untraced = ac.add_tax_account(conn, "Untraced wallet", "self_custody")
     ac.add_addresses(conn, [(ADDED, None)], entity_id=1, tax_account_id=untraced, source="manual")
-    assert UncheckedWallet(untraced, "scan_incomplete") not in ledger.run().unchecked
+    unchecked = ledger.run().unchecked
+    assert UncheckedWallet(untraced, "scan_incomplete") not in unchecked
+    assert UncheckedWallet(chain.wallet, "scan_incomplete") in unchecked  # the shared bucket (#518)
     conn.execute("UPDATE tax_account SET standing_method = 'specific' WHERE id = ?", (untraced,))
     unchecked = ledger.run().unchecked
     assert UncheckedWallet(untraced, "scan_incomplete") in unchecked
