@@ -300,7 +300,9 @@ class Unchecked:
 
     event: int
     reason: Check
-    other: int | None = None  # the other stored event a chain-order block names
+    # the other stored event a chain-order block names, or the first one linking an output that a
+    # `bad_link` over-fills with it (#534)
+    other: int | None = None
     other_txid: str | None = (
         None  # or the transaction no event names (received, or unnamed) that pushed a `chain_date` block
     )
@@ -453,10 +455,12 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
       wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
       is traced: if its wallet stays out of tracing, the link may stand, so it waits.
     This judges one event's links. `traced_wallets` then judges a waiting link against every other
-    link to the same copy, so what is known already contradicts it across events too (#534): links that
-    together claim more of an output than it holds are `bad_link`, and links to identical outputs
-    `identical_outputs` (`_overfilled`, `_identical`). A link to a coin already spent is the engine's,
-    once the copy is placed, since only then is it known which came first."""
+    link to the same copy, so what is known already contradicts it across events too (#534): a link that,
+    with the links before it in the engine's order, claims more of an output than it holds is `bad_link`,
+    naming the first event before it (the earlier links still wait, as the engine takes them once the
+    copy is placed), and links to identical outputs are `identical_outputs` unless one acquisition links
+    them all (`_overfilled`, `_identical`). A link to a coin already spent is the engine's, once the copy
+    is placed, since only then is it known which came first."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -544,7 +548,7 @@ def traced_wallets(
     )
     known = {**{i: (tx, held) for i, (tx, held, _) in arrivals.items()}, **waiting}
     same = _identical(known, by_id)
-    unchecked.extend(_waiting(waiting, known, same))
+    unchecked.extend(_waiting(waiting, known, same, by_id))
     coins: dict[int, tuple[Coin, ...]] = {}
     for event_id, (tx, _, checked) in arrivals.items():
         if event_id in same:
@@ -1506,33 +1510,48 @@ def _waiting(
     waiting: Mapping[int, tuple[Tx, Sequence[Linked]]],
     known: Mapping[int, tuple[Tx, Sequence[Linked]]],
     same: set[int],
+    by_id: Mapping[int, events.Event],
 ) -> list[Unchecked]:
-    """The links waiting for a sync, judged against every link to the same copy (#534): what is known
-    already contradicts them across events (`bad_link`: they over-fill an output with others;
-    `identical_outputs`), or they still wait (`no_transaction`)."""
-    over = _overfilled(known)
+    """The links waiting for a sync, judged against every other link to the same copy (#534): what is
+    known already contradicts them across events, or they still wait (`no_transaction`). `bad_link`:
+    with the links before it, it over-fills an output (`_overfilled`), naming the first event before it
+    that links that output. `identical_outputs`: `_identical`, over `known`. A usable copy and a waiting
+    one never share a txid, so only waiting links meet here: the usable ones' over-fill is the engine's."""
+    over = _overfilled(waiting, by_id)
     return [
-        Unchecked(i, "bad_link" if i in over else "identical_outputs" if i in same else "no_transaction")
+        Unchecked(i, "bad_link", over[i])
+        if i in over
+        else Unchecked(i, "identical_outputs" if i in same else "no_transaction")
         for i in sorted(waiting)
     ]
 
 
-def _overfilled(arrivals: Mapping[int, tuple[Tx, Sequence[Linked]]]) -> set[int]:
-    """The arrivals whose links, across events, claim more sats of an output than it holds (ADR 0041 §1):
-    the engine blocks the link that over-fills it once the copy is placed, so a link waiting for a sync
-    that already over-fills it with others is `bad_link` at once (#534). The caller checked each vout is
-    its transaction's."""
-    claimed: dict[tuple[str, int], int] = {}
-    named: dict[tuple[str, int], set[int]] = {}
-    for event_id, (tx, held) in arrivals.items():
-        for h in held:
-            claimed[tx.txid, h.link.vout] = claimed.get((tx.txid, h.link.vout), 0) + h.link.sats
-            named.setdefault((tx.txid, h.link.vout), set()).add(event_id)
-    out: set[int] = set()
-    for (txid, vout), sats in claimed.items():
-        tx = arrivals[min(named[txid, vout])][0]
-        if sats > tx.outputs[vout].sats:
-            out |= named[txid, vout]
+def _overfilled(
+    arrivals: Mapping[int, tuple[Tx, Sequence[Linked]]], by_id: Mapping[int, events.Event]
+) -> dict[int, int | None]:
+    """The arrivals whose links, with the links before them, claim more sats of an output than it holds
+    (ADR 0041 §1), each with the first event before it that links that output. The order is the
+    engine's for arrivals into a wallet, by recorded time and then id, and, as the engine does, an
+    arrival that over-fills one output takes none of its links' sats, so the links after it are judged
+    without it: the engine blocks just those once the copy is placed, and the first, correct link isn't
+    taken for a wrong one (#534, #527). The caller checked each vout is its transaction's."""
+    held: dict[tuple[str, int], int] = {}
+    first: dict[tuple[str, int], int] = {}
+    out: dict[int, int | None] = {}
+    for event_id in sorted(arrivals, key=lambda i: (by_id[i].at, i)):
+        tx, links = arrivals[event_id]
+        keys = [(tx.txid, h.link.vout) for h in links]
+        over = [
+            k
+            for k, h in zip(keys, links, strict=True)
+            if held.get(k, 0) + h.link.sats > tx.outputs[k[1]].sats
+        ]
+        if over:
+            out[event_id] = first.get(over[0])  # none: a link alone over its value (`_link_block`'s)
+            continue
+        for k, h in zip(keys, links, strict=True):
+            held[k] = held.get(k, 0) + h.link.sats
+            first.setdefault(k, event_id)
     return out
 
 
