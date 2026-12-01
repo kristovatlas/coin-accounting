@@ -4,6 +4,7 @@ THREAT_MODEL T-408, T-508, T-509)."""
 from __future__ import annotations
 
 import dataclasses
+import decimal
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -199,11 +200,14 @@ def test_another_kind_has_no_method_or_lots(conn: sqlite3.Connection, wallet: in
 
 def test_one_opening_allocation_per_account(conn: sqlite3.Connection, wallet: int) -> None:
     ev.add_event(conn, opening(wallet), at=AT)
-    with pytest.raises(ev.EventError, match="the user DB refused the event"):
+    with pytest.raises(ev.EventError, match="an account has one opening allocation"):
         ev.add_event(conn, opening(wallet), at=AT)
+    buy = ev.add_event(conn, ev.Event("buy", wallet, MADE, 1_000, D("80.00")), at=AT)
+    with pytest.raises(ev.EventError, match="an account has one opening allocation"):
+        ev.update_event(conn, buy, opening(wallet), at=AT)
     other = ac.add_tax_account(conn, "Other", "self_custody")
     ev.add_event(conn, opening(other), at=AT)
-    assert len(ev.events(conn)) == 2
+    assert len(ev.events(conn)) == 3  # and the buy
     assert conn.execute("SELECT count(*) FROM opening_lot").fetchone() == (4,)
 
 
@@ -353,3 +357,29 @@ def test_its_attested_moment_can_be_corrected_while_its_lots_are_chosen(
     corrected = opening(wallet, at=datetime(2025, 1, 4, 9, tzinfo=UTC))
     ev.update_event(conn, event_id, corrected, at=AT)
     assert ev.read_event(conn, event_id) == corrected
+
+
+def test_its_basis_adds_up_in_the_fixed_money_context_t502(conn: sqlite3.Connection, wallet: int) -> None:
+    """The caller's decimal context neither rounds the lots' total nor raises (T-502)."""
+    lots = (
+        ev.OpeningPart(1, D("123456789012.34"), date(2020, 1, 1)),
+        ev.OpeningPart(1, D("0.01"), date(2020, 1, 1)),
+    )
+    exact, rounded = (opening(wallet, *lots, usd=D(t)) for t in ("123456789012.35", "123456789000.00"))
+    with decimal.localcontext(decimal.Context(prec=6, traps=[decimal.Inexact, decimal.Rounded])):
+        with pytest.raises(ev.EventError, match="basis is its lots' basis"):
+            ev.add_event(conn, rounded, at=AT)
+        event_id = ev.add_event(conn, exact, at=AT)
+    assert ev.read_event(conn, event_id).usd == D("123456789012.35")
+
+
+def test_an_allocation_s_rows_left_behind_its_event_are_damage_on_a_direct_read_t408(
+    conn: sqlite3.Connection, wallet: int
+) -> None:
+    event_id = ev.add_event(conn, opening(wallet), at=AT)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("DELETE FROM event WHERE id = ?", (event_id,))
+    with pytest.raises(ev.EventError, match="a stored event is damaged"):
+        ev.read_event(conn, event_id)
+    with pytest.raises(ev.EventNotFound):
+        ev.read_event(conn, event_id + 1)

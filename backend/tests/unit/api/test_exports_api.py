@@ -605,7 +605,8 @@ def test_the_audit_trail_csv_carries_a_late_and_differing_opening_allocation_t50
     head = [r for r in rows if r["event"] == str(opening)]
     assert {r["recorded_at"] for r in head} == {"2025-03-02T12:00:00+00:00"}
     (allocated,) = [r for r in head if r["part"] == "allocated"]
-    assert (allocated["loss_basis"], allocated["loss_from"]) == ("", "")
+    # no loss basis, so no `loss_from`; when the gift was received is its own column (its FIFO place)
+    assert (allocated["loss_basis"], allocated["loss_from"], allocated["received"]) == ("", "", "2023-01-01")
     fields = [tuple(r) for r in envelope[1:]]
     (late,) = [v for f, v in fields if f == "opening_late"]
     assert late.startswith(f"event {opening}: recorded 2025-03-02T12:00:00+00:00, deadline 2025-03-01")

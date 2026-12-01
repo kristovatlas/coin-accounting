@@ -14,12 +14,13 @@ trail, and sent to one of architecture §6's two destinations (ADR 0045 §2):
 **A blocked report isn't exported** (`Blocked`): the caller shows what blocks it, as the JSON route does.
 
 **Every CSV export embeds the envelope** (PLAN §8, T-503, T-507). After the report's rows (for Form
-8949, its box totals; for the audit trail, the pool lots no coin holds and what the engine doesn't
-record yet) come a `late` part, every late choice with the standing method's figures it is judged
-against (ADR 0040), and a part of `field,value` rows: the report's parameter, the app version, the
-rule set, the input hash and its format, the time zone, the confirmation threshold and each
-account's settings, every stated position, every stale choice's warning, a stopped late-choice
-replay, each choice automatic mode set aside, and the situations the app doesn't handle. Each part
+8949, its box totals; for the audit trail, the opening allocations' differing dates, the pool lots no
+coin holds and what the engine doesn't record yet) come a `late` part, every late choice with the
+standing method's figures it is judged against (ADR 0040), and a part of `field,value` rows: the
+report's parameter, the app version, the rule set, the input hash and its format, the time zone, the
+confirmation threshold and each account's settings, every stated position, every stale choice's
+warning, a stopped late-choice replay, each late opening allocation (`opening_late`), each choice
+automatic mode set aside, and the situations the app doesn't handle. Each part
 has its own header, and a blank line before it (`storage.exports.join`). The audit trail's JSON
 export is the JSON route's reply, which carries the envelope too.
 
@@ -286,6 +287,7 @@ _PARTS: Final = [
     Column("always_long", T, optional=True),
     Column("loss_basis", D, optional=True),
     Column("loss_from", DAY, optional=True),
+    Column("received", DAY, optional=True),  # an opening allocation's gift lot: when it was received
 ]
 
 
@@ -410,6 +412,7 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
                 "loss_basis": p.loss_basis,
                 # a gift's loss basis runs from when it was received, as the engine's lot's `loss_from`
                 "loss_from": None if p.loss_basis is None else p.received,
+                "received": p.received,  # a gift's: when it reached the user, its FIFO place
             }
             rows.append(_part("allocated", f"{e.id}@{i}", p.sats, p.basis, p.acquired) | allocated)
         for d in m.draws:  # onto that coin

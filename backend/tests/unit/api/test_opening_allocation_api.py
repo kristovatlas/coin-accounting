@@ -83,9 +83,13 @@ def test_an_opening_allocation_is_entered_and_listed_with_its_lots(world: World)
         {"lots": []},  # and has lots
         {"usd": "10.01"},  # adding up to its basis
         {"sats": 999},  # and sats
-        {"lots": [{**LOTS[0], "acquired": "2025-01-01"}]},  # each from before 2025
-        {"lots": [{**LOTS[0], "acquired": 20200601}]},  # a date as ISO text only
-        {"lots": [{**LOTS[0], "basis": "4.001"}]},  # in exact cents
+        {
+            "lots": [{**LOTS[0], "acquired": "2025-01-01"}],
+            "sats": 600,
+            "usd": "4.00",
+        },  # each from before 2025
+        {"lots": [{**LOTS[0], "acquired": 20200601}], "sats": 600, "usd": "4.00"},  # a date as ISO text only
+        {"lots": [{**LOTS[0], "basis": "4.001"}], "sats": 600, "usd": "4.00"},  # in exact cents
         {"lots": [{**LOTS[0], "colour": "red"}]},  # nothing else
     ],
 )
