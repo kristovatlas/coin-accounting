@@ -457,13 +457,12 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
     This judges one event's links. `traced_wallets` then judges a waiting link against every other
     link to the same copy, so what is known already contradicts it across events too (#534): a link that,
     with the links before it in the engine's order, claims more of an output than it holds is `bad_link`,
-    naming the first earlier event whose links count (the wrong link may be another; the earlier links
-    still wait, as the engine takes them once the
-    copy is placed; only an acquisition is judged, on an output no earlier move links, and only an
-    acquisition's earlier links count, none on identical outputs), and links to
-    identical outputs are `identical_outputs` unless one acquisition links them all (`_overfilled`,
-    `_identical`). A link to a coin already spent is the engine's, once the copy is placed, since only
-    then is it known which came first."""
+    naming the first earlier event whose links count (the wrong link may be another), while the earlier
+    links still wait, as the engine takes them once the copy is placed; and links to identical outputs
+    are `identical_outputs` unless one acquisition links them all (`_identical`). The over-fill check
+    (`_overfilled`) runs only on a transaction no withdrawal or self-transfer links, and leaves out the
+    links on identical outputs. A link to a coin already spent is the engine's, once the copy is placed,
+    since only then is it known which came first."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -1538,39 +1537,33 @@ def _overfilled(
     arrivals: Mapping[int, tuple[Tx, Sequence[Linked]]], by_id: Mapping[int, events.Event]
 ) -> dict[int, int | None]:
     """The arrivals whose links, with the links before them, claim more sats of an output than it holds
-    (ADR 0041 §1), each with the first event before it that links that output. The order is the
-    engine's for arrivals into a wallet, by recorded time and then id, and, as the engine does, an
-    arrival that over-fills one output takes none of its links' sats, so the links after it are judged
-    without it: the engine blocks just those once the copy is placed, and the first, correct link isn't
-    taken for a wrong one (#534, #527). A withdrawal or self-transfer holds only the lots its account
-    has, and one from an account without lots never reaches the engine's link check, so it is neither
-    counted nor judged here; and what it holds can make the engine drop an earlier acquisition, freeing
-    room for the links after it, so on an output a move links, no later link is judged either. On the
-    outputs left, every claimant is an acquisition, whose links hold exactly their sats or (over-filling)
-    none, so the sats held are exact, and a link over-fills only when
-    the links certainly over-fill the output, so the engine blocks it once the copy is placed, if its
-    wallet is still traced then (a placed copy can leave it out for another reason); one that might fit
-    waits for the sync. The caller checked each vout is its transaction's."""
+    (ADR 0041 §1), each with the first earlier event whose links count toward that output: it runs the
+    engine's link check ahead of the sync, so the engine blocks just those once the copy is placed (if
+    the wallet is still traced then), and the first, correct link isn't taken for a wrong one (#534,
+    #527). The order is the engine's for arrivals into a wallet, by recorded time and then id, and, as
+    the engine does, an arrival that over-fills any output takes none of its links' sats, so the links
+    after it are judged without it.
+    The check runs only on a transaction whose every link here is an acquisition's: an acquisition's
+    links hold exactly their sats, or none when it over-fills, so the run is exact. A withdrawal's or
+    self-transfer's hold only the lots its account has (all its sats as an unrecorded lot, from an
+    account whose buys were never entered; part or none, short of lots, when the rest blocks as missing
+    lots), so what it holds isn't known before the run, and it can make the engine drop an acquisition,
+    on any output they share, freeing room on the others: a transaction one links is left to the sync.
+    The caller left out the arrivals on identical outputs, which never reach the engine, and checked
+    each vout is its transaction's."""
+    unsure = {tx.txid for i, (tx, _) in arrivals.items() if by_id[i].kind not in ACQUISITIONS}
     held: dict[tuple[str, int], int] = {}
     first: dict[tuple[str, int], int] = {}
     out: dict[int, int | None] = {}
-    moved: set[tuple[str, int]] = set()  # the outputs a move links: no link after it is judged
     for event_id in sorted(arrivals, key=lambda i: (by_id[i].at, i)):
-        # a move's links hold only the lots its account has (a shortfall leaves the rest unlinked,
-        # blocking), and a move from an account with no lots never reaches the engine's link check: what
-        # it holds, or whether it is judged at all, isn't known before the run, so only an acquisition
-        # counts toward an output, or is judged against it
         tx, links = arrivals[event_id]
-        keys = [(tx.txid, h.link.vout) for h in links]
-        if by_id[event_id].kind not in ACQUISITIONS:
-            # and what it holds may make the engine drop an earlier acquisition, freeing room on the
-            # output: what the links after it hold isn't known before the run, so they aren't judged
-            moved.update(keys)
+        if tx.txid in unsure:
             continue
+        keys = [(tx.txid, h.link.vout) for h in links]
         over = [
             k
             for k, h in zip(keys, links, strict=True)
-            if k not in moved and held.get(k, 0) + h.link.sats > tx.outputs[k[1]].sats
+            if held.get(k, 0) + h.link.sats > tx.outputs[k[1]].sats
         ]
         if over:
             out[event_id] = first.get(over[0])  # none: a link alone over its value (`_link_block`'s)

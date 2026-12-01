@@ -2062,6 +2062,42 @@ def test_a_withdrawals_links_dont_count_toward_an_overfill_before_a_sync_534(
 
 
 @pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
+def test_no_link_on_a_transaction_a_withdrawal_links_is_judged_534(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool
+) -> None:
+    """Outputs X (600 sats) and Y (1,000), in order: a withdrawal from an account holding 600 links 600 of
+    Y, buy A1 links 400 of X and 500 of Y, buy A2 400 of X. The withdrawal's lots make A1 over-fill Y, so
+    the engine drops A1 whole and A2 fits on X: a withdrawal's link to any output of a transaction makes
+    what every link to it holds unknown before the run, so A2 waits rather than show `bad_link` (#534).
+    Once placed, the engine blocks A1 and takes A2."""
+    conn, ledger = db
+    _waiting_copy(
+        conn, chain, whole, TxOut(600, WALLET_SCRIPT, KEYHASH), TxOut(1_000, WALLET_SCRIPT, KEYHASH)
+    )
+    x = ac.add_tax_account(
+        conn, "Exchange", "custodial", entity_id=ac.add_entity(conn, "An exchange", "exchange")
+    )
+    ev.add_event(conn, ev.Event("buy", x, BOUGHT, 600, D("5.00")), at=AT)
+    w = ev.add_event(conn, ev.Event("withdrawal", x, SPENT, 600, to=chain.wallet), at=AT)
+    tr.add_link(conn, w, tr.Link(h(1), 1, 600), at=AT)
+    a1 = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 900, D("5.00")), at=AT)
+    tr.add_link(conn, a1, tr.Link(h(1), 0, 400), at=AT)
+    tr.add_link(conn, a1, tr.Link(h(1), 1, 500), at=AT)
+    a2 = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 400, D("5.00")), at=AT)
+    tr.add_link(conn, a2, tr.Link(h(1), 0, 400), at=AT)
+    assert ledger.run().unchecked == tuple(Unchecked(i, "no_transaction") for i in (w, a1, a2))
+    if whole:  # placed: the engine blocks A1 on Y, and A2 fits on X
+        cc.put_position(conn, h(1), h(10_140), 1, chain.tip)
+        run = ledger.run()
+        assert run.unchecked == ()
+        assert [(u.event, u.reason) for u in run.blocking if isinstance(u, Untraced)] == [
+            (str(a1), "bad_link")
+        ]
+        held = [(c.lot, c.sats) for c in run.result.coins if c.outpoint == f"{h(1)}:0"]
+        assert held == [(str(a2), 400)]
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
 def test_an_overfilling_link_names_the_first_earlier_event_whose_links_count_534(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool
 ) -> None:
@@ -2120,9 +2156,11 @@ def test_no_link_after_a_withdrawals_is_judged_against_its_output_534(
 def test_a_withdrawal_isnt_judged_against_an_output_before_a_sync_534(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool
 ) -> None:
-    """A buy links 400 of a 600-sat output, then a withdrawal from an exchange account with no lots
-    links 300: the engine takes no lots for it, so never checks its link against the output (missing
-    lots block instead). Whether it would over-fill isn't known before the run, so it waits (#534)."""
+    """A buy links 400 of a 600-sat output, then a withdrawal from an exchange account whose buys were
+    never entered links 300. A move's links hold only the lots its account has, which the ledger doesn't
+    know before the run, so it leaves a transaction a move links to the sync, and both wait (#534). Here
+    the engine makes an unrecorded lot for the withdrawal's 300 sats (ADR 0009), so, placed, its link
+    over-fills the output and blocks."""
     conn, ledger = db
     _waiting_copy(conn, chain, whole, TxOut(600, WALLET_SCRIPT, KEYHASH))
     x = ac.add_tax_account(
@@ -2133,6 +2171,13 @@ def test_a_withdrawal_isnt_judged_against_an_output_before_a_sync_534(
     w = ev.add_event(conn, ev.Event("withdrawal", x, SPENT, 300, to=chain.wallet), at=AT)
     tr.add_link(conn, w, tr.Link(h(1), 0, 300), at=AT)
     assert ledger.run().unchecked == (Unchecked(a, "no_transaction"), Unchecked(w, "no_transaction"))
+    if whole:  # placed: the engine checks the withdrawal's link against the output, and blocks it
+        cc.put_position(conn, h(1), h(10_140), 1, chain.tip)
+        run = ledger.run()
+        assert run.unchecked == ()
+        assert [(u.event, u.reason) for u in run.blocking if isinstance(u, Untraced)] == [
+            (str(w), "bad_link")
+        ]
 
 
 @pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
