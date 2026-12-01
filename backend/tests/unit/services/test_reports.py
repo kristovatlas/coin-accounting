@@ -37,6 +37,7 @@ from coinacct.tax import engine
 from coinacct.tax import reports as builders
 from coinacct.tax.rules import RULESET
 from coinacct.tax.tracing import Output
+from tests.paths import repo_root
 
 AT = "2026-10-14T12:00:00+00:00"
 D = Decimal
@@ -734,7 +735,7 @@ def test_the_input_hash_holds_no_path_t503(tmp_path: Path) -> None:
 
 
 def test_the_app_version_is_the_projects() -> None:
-    pyproject = Path(__file__).resolve().parents[4] / "pyproject.toml"
+    pyproject = repo_root() / "pyproject.toml"
     assert APP_VERSION == tomllib.loads(pyproject.read_text())["project"]["version"]
 
 
@@ -751,7 +752,7 @@ _OUT_OF_SCOPE = re.compile(r"- \*\*Out of scope for v1\*\* \([^)]*\): (?P<items>
 def test_the_unsupported_list_is_plans_out_of_scope_list_t507() -> None:
     """#393: both ways. Every item PLAN lists maps to exactly one entry, and every entry citing PLAN maps
     back to one of its items, so an item added to PLAN, or an entry added here, fails until mapped."""
-    plan = (Path(__file__).resolve().parents[4] / "PLAN.md").read_text()
+    plan = (repo_root() / "PLAN.md").read_text()
     (line,) = [x for x in plan.splitlines() if x.startswith("- **Out of scope for v1**")]
     match = _OUT_OF_SCOPE.match(line)
     assert match is not None, line
