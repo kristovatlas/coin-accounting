@@ -3,9 +3,11 @@ and the real launcher against it, exactly as a user starts it but with `--no-bro
 network guard (`harness.net_guard`), which logs any non-loopback traffic to `<workdir>/net-guard.log`.
 
 Run as `python -m harness.app_under_test <workdir>` (with `e2e/` and `backend/` on PYTHONPATH). It
-prints one JSON line, `{"launch_file": "...", "port": N}`, once the app serves, then waits until
-the launcher exits (the spec quits it through the UI) and exits with the launcher's status. On
-SIGTERM it stops the launcher and the node. Synthetic regtest data only.
+prints one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `--with-deposit`,
+also `"deposit"`: a wallet's coin and its deposit to an exchange, on a chain with fixed block times, from
+`harness.deposit`), then waits until the launcher exits (the spec quits it through the UI) and exits
+with the launcher's status. On SIGTERM it stops the launcher and the node.
+Synthetic regtest data only.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import sys
 from pathlib import Path
 from types import FrameType
 
+from harness.deposit import mine_with_deposit
 from harness.regtest import regtest_node
 
 E2E = Path(__file__).resolve().parents[1]
@@ -33,12 +36,14 @@ def announce(info: dict[str, object]) -> None:
     sys.stdout.flush()
 
 
-def main(workdir: Path) -> int:
+def main(workdir: Path, *, with_deposit: bool = False) -> int:
     workdir.mkdir(parents=True, exist_ok=True)
     data = workdir / "data"
     data.mkdir(mode=0o700)
     with regtest_node(workdir / "regtest") as node:
-        node.mine(101)
+        deposit = mine_with_deposit(node) if with_deposit else None
+        if deposit is None:
+            node.mine(101)
         config = data / "config.toml"
         config.write_text(
             f'[rpc]\nhost = "127.0.0.1"\nport = {node.port}\n'
@@ -78,9 +83,25 @@ def main(workdir: Path) -> int:
             return 2
         launch_file = Path(match.group(1))
         port = URL.search(launch_file.read_text())
-        announce({"launch_file": str(launch_file), "port": int(port.group(1)) if port else None})
+        info: dict[str, object] = {
+            "launch_file": str(launch_file),
+            "port": int(port.group(1)) if port else None,
+        }
+        if deposit is not None:
+            info["deposit"] = {
+                "coinbase_txid": deposit.coinbase_txid,
+                "funding_txid": deposit.funding_txid,
+                "deposit_txid": deposit.deposit_txid,
+                "funded_at": deposit.funded_at.isoformat(),
+                "deposited_at": deposit.deposited_at.isoformat(),
+                "wallet_address": deposit.wallet_address,
+                "exchange_address": deposit.exchange_address,
+            }
+        announce(info)
         return launcher.wait()
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1])))
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--with-deposit"]):
+        sys.exit("usage: python -m harness.app_under_test <workdir> [--with-deposit]")
+    sys.exit(main(Path(sys.argv[1]), with_deposit=sys.argv[2:] == ["--with-deposit"]))

@@ -11,16 +11,59 @@ import { expect, type Page } from "@playwright/test";
 const python = process.env.COINACCT_E2E_PYTHON;
 const root = resolve(__dirname, "..", "..");
 
-export type Started = { proc: ChildProcessWithoutNullStreams; launchFile: string; port: number; workdir: string };
+/** A wallet's coin and its deposit to an exchange, which the harness made (e2e/harness/deposit.py, #494).
+ * The funding transaction spends block 1's coinbase (`coinbase_txid`) and pays `wallet_address` at
+ * output 0, in a block at `funded_at`; the deposit spends that coin and pays `exchange_address` at
+ * output 0, in a block at `deposited_at` (ISO times, UTC). */
+export type HarnessDeposit = {
+  coinbase_txid: string;
+  funding_txid: string;
+  deposit_txid: string;
+  funded_at: string;
+  deposited_at: string;
+  wallet_address: string;
+  exchange_address: string;
+};
+
+const TXID = /^[0-9a-f]{64}$/;
+const ADDRESS = /^bcrt1[02-9ac-hj-np-z]{8,87}$/;
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$/;
+
+/** The harness's deposit, checked before a spec types it into the UI or a selector. */
+function checkedDeposit(value: unknown): HarnessDeposit {
+  const d = value as Partial<Record<keyof HarnessDeposit, unknown>> | null;
+  const ok =
+    typeof d === "object" &&
+    d !== null &&
+    [d.coinbase_txid, d.funding_txid, d.deposit_txid].every((t) => typeof t === "string" && TXID.test(t)) &&
+    [d.funded_at, d.deposited_at].every((t) => typeof t === "string" && ISO_UTC.test(t)) &&
+    [d.wallet_address, d.exchange_address].every((a) => typeof a === "string" && ADDRESS.test(a)) &&
+    new Set([d.coinbase_txid, d.funding_txid, d.deposit_txid]).size === 3 &&
+    d.wallet_address !== d.exchange_address;
+  if (!ok) throw new Error(`unexpected harness deposit: ${JSON.stringify(value)}`);
+  return d as HarnessDeposit;
+}
+
+export type Started = {
+  proc: ChildProcessWithoutNullStreams;
+  launchFile: string;
+  port: number;
+  workdir: string;
+  deposit?: HarnessDeposit;
+};
 
 /** The harness's regtest node mines its first 101 blocks to this public test address
- * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. */
+ * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. With `withDeposit`,
+ * only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
 export const MINED_TO = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
 
-export async function startApp(): Promise<Started> {
+/** `withDeposit`: the chain also holds a wallet's coin and its deposit to an exchange, with fixed block
+ * times (`Started.deposit`, e2e/harness/deposit.py). */
+export async function startApp(options: { withDeposit?: boolean } = {}): Promise<Started> {
   if (!python) throw new Error("COINACCT_E2E_PYTHON is not set: run the E2E tests with `make e2e`");
   const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-"));
-  const proc = spawn(python, ["-m", "harness.app_under_test", workdir], {
+  const args = ["-m", "harness.app_under_test", workdir, ...(options.withDeposit ? ["--with-deposit"] : [])];
+  const proc = spawn(python, args, {
     cwd: join(root, "e2e"),
     env: {
       PATH: "/usr/bin:/bin",
@@ -35,9 +78,10 @@ export async function startApp(): Promise<Started> {
       lines.once("line", done);
       proc.once("exit", (code) => fail(new Error(`the harness exited (${code}) before the app served`)));
     });
-    const info = JSON.parse(line) as { launch_file?: string; port?: number; error?: string };
+    const info = JSON.parse(line) as { launch_file?: string; port?: number; error?: string; deposit?: unknown };
     if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
-    return { proc, launchFile: info.launch_file, port: info.port, workdir };
+    const deposit = options.withDeposit ? checkedDeposit(info.deposit) : undefined;
+    return { proc, launchFile: info.launch_file, port: info.port, workdir, deposit };
   } catch (error) {
     await stop({ proc, launchFile: "", port: 0, workdir }, false);
     throw error;
