@@ -190,6 +190,10 @@ function receivedCoin(outpoint: string, reason: string): string {
   return `Coin ${outpoint} can't be traced: ${reason}.`;
 }
 
+// Allocations can't be edited, and a removal is refused while a choice of lots names their lots (ADR 0008 §6).
+const REDO = (event: string) =>
+  `Allocations can't be edited yet: clear any choice of lots naming ${event === "each" ? "their" : `event ${event}'s`} lots (such as ${event === "each" ? "<id>" : event}@1), remove it under Events, enter it again, then choose its lots again by the new id.`;
+
 // A placeholder lot: a received coin's, the wallet's pool fell short of it (ADR 0041 §4), or an opening
 // allocation's, for the sats it left out.
 function placeholder(lot: string): string | null {
@@ -199,7 +203,7 @@ function placeholder(lot: string): string | null {
   // a 2025 opening allocation of fewer sats than its account held: the rest is left with no basis (ADR 0008 §6)
   const o = /^(\d+)@@placeholder(@.*)?$/.exec(lot); // also once moved to another account
   return o
-    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. Allocations can't be edited yet: remove it under Events and enter it again with lots covering every sat the account held.`
+    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. ${REDO(o[1])}`
     : null;
 }
 
@@ -228,9 +232,9 @@ function blocking(b: Blocking): string {
         ? `Transaction ${b.txid}, which paid or spent coins of your wallets or is linked to a purchase or transfer, was reorganized out of the chain. A review of what was built on it isn't available yet (issue #359).`
         : `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
     case "opening_mismatch":
-      return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the allocation's lots, or the account's earlier events.`;
+      return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's earlier events, or the allocation: ${REDO(String(b.event))}`;
     case "opening_basis_added":
-      return `The 2025 opening allocations allocate more basis in all (${b.allocated}; ${b.allocated_loss_side} counting a gift's loss basis) than the lots they replaced held (${b.replaced}; ${b.replaced_loss_side}). An allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28): correct their lots.`;
+      return `The 2025 opening allocations add basis: leaving out the acquisition dates whose replaced lots have an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations: ${REDO("each")}`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }

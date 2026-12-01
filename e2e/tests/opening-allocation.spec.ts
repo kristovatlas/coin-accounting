@@ -66,6 +66,9 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await expect(page.locator("#event-usd")).toHaveCount(0);
     await expect(page.locator("#opening-about")).toContainText("Rev. Proc. 2024-28");
     await expect(page.locator("#opening-traced")).toHaveCount(0); // a custodial account, not a coin-traced wallet
+    // nothing the allocation's fields hold is kept by the browser's autofill (T-105)
+    for (const input of await page.locator("#opening input:not([type=checkbox])").all())
+      await expect(input).toHaveAttribute("autocomplete", "off");
     await page.locator("#event-at").fill("2025-01-03T10:00");
     await page.locator("#event-add").click();
     await expect(page.locator("#events-error")).toHaveText("Say how you allocated the basis: the method you used.");
