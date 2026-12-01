@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -795,9 +794,9 @@ def test_the_audit_trail_shows_a_received_coins_pool_draws_adr0041(world: World)
 
 
 def test_holdings_show_a_received_coins_pool_draws_as_held_466(world: World) -> None:
-    """A coin from outside, before the wallet's tracking start, draws 700 sats of the pool's older lot; a
-    spend of it then takes them, so the holdings after the spend are the lot's other 300 and the change's
-    lot. Before the spend, all of it is held (on the coin or in the pool, ADR 0041 §4)."""
+    """A coin from outside, before the wallet's tracking start, draws 700 sats of the pool's lot; a spend
+    of 400 of it then leaves the lot 600 (300 in the pool, 300 on the change). A draw changes no holding:
+    before the coin's block and after it, before the spend, the lot holds all of it (ADR 0041 §4)."""
     tracing.set_tracking_start(world.db, world.wallet, datetime(2025, 6, 1, tzinfo=UTC), at=NOW)
     pooled = world.add("buy", world.wallet, "2025-01-02T12:00:00Z", 1_000, usd="10.00")
     source = TxIn(Outpoint(f"{998:064x}", 0), 0xFFFFFFFD, TxOut(5_000, STRANGER, KEYHASH))
@@ -811,15 +810,13 @@ def test_holdings_show_a_received_coins_pool_draws_as_held_466(world: World) -> 
     def held(out: dict[str, Any]) -> list[tuple[str, int, int, str]]:
         return [(h["lot"], h["account"], h["sats"], h["basis"]) for h in out["rows"]]
 
-    before = world.get("/api/reports/holdings?as_of=2025-02-15").json()
-    assert "blocked" not in before, before
-    assert held(before) == [(str(pooled), world.wallet, 1_000, "10.00")]
+    for as_of in ("2025-01-15", "2025-02-15"):  # before the coin's block, then before the spend
+        before = world.get(f"/api/reports/holdings?as_of={as_of}").json()
+        assert "blocked" not in before, before
+        assert held(before) == [(str(pooled), world.wallet, 1_000, "10.00")], as_of
     after = world.get("/api/reports/holdings?as_of=2025-03-15").json()
     assert "blocked" not in after, after
-    rows = held(after)
-    assert sum(sats for _, _, sats, _ in rows) == 600  # 300 in the pool, 300 of change
-    assert {lot.split("@")[0] for lot, _, _, _ in rows} == {str(pooled)}
-    assert sum(Decimal(basis) for _, _, _, basis in rows) == Decimal("6.00")
+    assert held(after) == [(str(pooled), world.wallet, 600, "6.00")]
 
 
 def consolidate(world: World) -> tuple[int, Tx]:
