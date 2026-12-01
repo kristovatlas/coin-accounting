@@ -238,6 +238,31 @@ def test_the_audit_trail_csv_shows_the_time_a_late_choice_is_judged_against_561(
     }
 
 
+def test_the_audit_trail_csv_shows_a_moved_arrivals_and_a_sales_recorded_time_561(w: Exporting) -> None:
+    """A withdrawal moved to its coin runs at the coin's override, judged against the earlier of its
+    stored and block times; an off-chain sale's recorded time is its moment (ADR 0046 §2, §3, §6)."""
+    w.add("buy", w.exchange, "2025-01-02T12:00:00Z", 2_000, usd="20.00")
+    out_of_x = w.add("withdrawal", w.exchange, "2025-02-01T12:30:00Z", 1_000, to=w.wallet)
+    coin = w.coin(out_of_x, "2025-02-01T12:00:00+00:00", 1_000)
+    w.spend_tx("2025-02-01T12:10:00+00:00", [coin], 1_000)
+    assert coin.prevout is not None
+    block_times.set_block_time(w.db, coin.prevout.txid, datetime(2025, 2, 1, 11, 30, tzinfo=UTC), made_at=NOW)
+    sale = w.add("sell", w.exchange, "2025-03-01T12:00:00Z", 1_000, usd="30.00")
+    reply = w.trail_csv()
+    assert reply.status == 200, reply.body
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
+    shown = {
+        (r["event"], r["event_at"], r["event_recorded_time"])
+        for r in rows
+        if r["event"] in (str(out_of_x), str(sale))
+    }
+    assert shown == {
+        (str(out_of_x), "2025-02-01T11:30:00+00:00", "2025-02-01T12:00:00+00:00"),
+        (str(sale), "2025-03-01T12:00:00+00:00", "2025-03-01T12:00:00+00:00"),
+    }
+
+
 def test_the_audit_trail_csv_names_a_received_coin_by_its_outpoint_adr0041(w: Exporting) -> None:
     """A coin from outside names no stored event: its rows leave `event` empty and give its outpoint,
     as the JSON trail does, with its draws from the pool (T-503)."""

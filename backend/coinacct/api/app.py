@@ -1402,7 +1402,7 @@ def _event(e: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per kind of 
         # the time a choice of its lots is judged against (ADR 0046 §2): a chain event's block time, a
         # moved arrival's earlier of its stored and block times, else its own moment; `at` can differ
         # from it (a chain event's ordering moment, §1; a moved arrival's coin start, §3; #561)
-        "recorded_time": (e.at if e.raw_at is None else e.raw_at).isoformat(),
+        "recorded_time": report_service.recorded_time(e).isoformat(),
         "picks": None if e.picks is None else [_pick(p) for p in e.picks],
         "identified_at": None if e.identified_at is None else e.identified_at.isoformat(),
     }

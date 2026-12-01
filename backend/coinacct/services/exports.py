@@ -50,6 +50,7 @@ from coinacct.services.reports import (
     Transfer,
     WalletTx,
     YearSummary,
+    recorded_time,
 )
 from coinacct.storage.datadir import DataDir
 from coinacct.storage.exports import (
@@ -563,7 +564,7 @@ def _recorded_time(e: Any) -> str | None:
     acquisition or an allocation, which no choice of lots is judged against."""
     if not isinstance(e, Disposal | Transfer):
         return None
-    return _at(e.at if e.raw_at is None else e.raw_at)
+    return _at(recorded_time(e))
 
 
 def _stopped_at(stopped: str) -> str:

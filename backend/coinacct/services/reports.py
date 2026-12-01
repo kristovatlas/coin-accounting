@@ -85,6 +85,7 @@ from coinacct.tax.engine import (
     Received,
     Transfer,
     WalletTx,
+    recorded_time,
 )
 from coinacct.tax.reports import (
     POSITIONS,
@@ -138,6 +139,7 @@ __all__ = [
     "WalletTx",
     "YearSummary",
     "input_hash",
+    "recorded_time",
     "sales",
     "settings",
 ]
