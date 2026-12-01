@@ -1437,6 +1437,14 @@ _UNTRACEABLE = (Spent("b:0", 1_000, "w"),)  # a coin the wallet's lots aren't on
             [FeeBasis("tx1", "G", 100, D("2.00"), D("0.80"), "G")],
             id="traced_stays",
         ),
+        pytest.param(  # its other coin keeps the lot's name, so the change splits off: both bases go with it
+            [
+                _gift_lot(2_000, (Coin("c:0", 1_000, 1_000), Coin("c:1", 1_000, 1_000))),
+                wtx(None, [change(0, 900)], inputs=_TRACED),
+            ],
+            [FeeBasis("tx1", "G", 100, D("1.00"), D("0.40"), "G@tx1#0")],
+            id="traced_splits",
+        ),
         pytest.param(
             [_gift_lot(2_000), wtx(None, [change(0, 900)], inputs=_UNTRACEABLE)],
             [FeeBasis("tx1", "G", 100, D("1.00"), D("0.40"), "G")],

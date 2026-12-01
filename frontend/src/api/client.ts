@@ -584,8 +584,9 @@ export type Movement = {
   moves: Part[];
   created: { lot: string; acquired: string; sats: number; basis: string; unknown_basis: boolean }[];
   draws: { lot: string; sats: number; outpoint: string }[]; // a received coin's pool draws (ADR 0041 §4)
-  // where a consolidation's or a wallet gift's fee basis went (ADR 0043): `onto` null where it isn't
-  // recovered (a gift's, or a FIFO consolidation's with no lot left); the fee's own lot where it stays
+  // where a consolidation's or a wallet gift's fee basis went (ADR 0043): `basis` is what joined `onto`
+  // (the lower of a gift lot's two where it joins another lot); `onto` null where it isn't recovered (a
+  // gift's); the fee's own lot, or its split-off fragment, where it stays
   fees: { lot: string; sats: number; basis: string; loss_basis: string | null; onto: string | null }[];
   method: string | null;
   late: Late | null;
