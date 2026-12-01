@@ -511,18 +511,35 @@ def test_every_usd_amount_from_storage_is_in_exact_cents_395(db: tuple[sqlite3.C
         ev.Event(
             "withdrawal", other, jul, 500, to=cold, missing_basis=D("3"), missing_acquired=date(2023, 1, 1)
         ),
+        ev.Event(  # its lots' bases and loss basis, however typed, reach the engine in cents too
+            "opening_allocation_2025",
+            exchange,
+            jan,
+            2_000,
+            D("10.0"),
+            method="by account",
+            lots=(
+                ev.OpeningPart(1_000, D("4"), date(2020, 1, 1)),
+                ev.OpeningPart(
+                    1_000, D("6.000"), date(2020, 1, 1), received=date(2021, 1, 1), loss_basis=D("5.0")
+                ),
+            ),
+        ),
     ]
     for e in entered:
         ev.add_event(conn, e, at=AT)
     inputs = ledger.run().inputs
     stored_kinds = [e for e in inputs if isinstance(e, Acquisition | Disposal | Transfer)]
-    assert len(stored_kinds) == len(inputs) == len(entered)
-    assert {e.kind for e in stored_kinds} == ev.ACQUISITIONS | ev.MOVEMENTS | ev.DISPOSALS  # every kind
+    openings = [e for e in inputs if isinstance(e, engine.OpeningAllocation)]
+    assert len(stored_kinds) + len(openings) == len(inputs) == len(entered)
+    every = {e.kind for e in stored_kinds} | {ev.OPENING for _ in openings}
+    assert every == ev.ACQUISITIONS | ev.MOVEMENTS | ev.DISPOSALS | {ev.OPENING}  # every kind
     amounts = _decimals(inputs)
-    # each amount entered reaches the engine, at the cent: 5 bases (a 6th unknown), 2 FMVs, 4 proceeds and
-    # a missing basis, `str` showing the exponent and the sign
+    # each amount entered reaches the engine, at the cent: 5 bases (a 6th unknown), 2 FMVs, 4 proceeds,
+    # a missing basis and an opening's lots, `str` showing the exponent and the sign
     entered_as = ["10.00", "7.50", "0.00", "4.00", "100.00", "12.30", "5.10"]
     entered_as += ["-3.00", "0.00", "20.00", "0.00", "3.00"]
+    entered_as += ["4.00", "6.00", "5.00"]  # the opening's lots: two bases and a loss basis
     assert sorted(str(a) for a in amounts) == sorted(entered_as)
     for amount in amounts:
         assert amount.as_tuple().exponent == -2, amount

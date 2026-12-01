@@ -243,7 +243,6 @@ def test_the_schema_holds_the_lots_to_their_allocation_t408(conn: sqlite3.Connec
     ]:
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(sql, args)
-    conn.execute("PRAGMA foreign_keys = ON")
     assert ev.read_event(conn, event_id) == opening(wallet)
 
 
@@ -299,3 +298,58 @@ def test_the_upgrade_from_schema_20_keeps_every_event_adr0038(tmp_path: Path) ->
         assert [s.id for s in ev.events(conn)] == [bought, made]
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "UPDATE event SET kind = 'buy' WHERE kind = 'opening_allocation_2025'",  # its lots on a buy
+        "DELETE FROM event WHERE kind = 'opening_allocation_2025'",  # its lots on no event
+        "DELETE FROM opening_lot; UPDATE event SET kind = 'buy' WHERE kind = 'opening_allocation_2025'",
+    ],
+)
+def test_rows_left_on_another_kind_or_no_event_are_refused_t408(
+    conn: sqlite3.Connection, wallet: int, damage: str
+) -> None:
+    """The only opening allocation changed outside the app: never read as a buy without its lots."""
+    event_id = ev.add_event(conn, opening(wallet), at=AT)
+    conn.executescript("DROP TRIGGER event_opening_keeps_its_kind; PRAGMA foreign_keys = OFF;")
+    conn.executescript(damage)
+    with pytest.raises(ev.EventError, match="a stored event is damaged"):
+        ev.events(conn)
+    if conn.execute("SELECT 1 FROM event WHERE id = ?", (event_id,)).fetchone() is not None:
+        with pytest.raises(ev.EventError, match="a stored event is damaged"):
+            ev.read_event(conn, event_id)
+
+
+def test_an_opening_lot_s_number_names_no_event(conn: sqlite3.Connection, wallet: int) -> None:
+    """A choice of `<id>@1` names the allocation's first lot, not event 1; a move after it still counts."""
+    first = ev.add_event(
+        conn, ev.Event("buy", wallet, datetime(2024, 6, 1, tzinfo=UTC), 10, D("1.00")), at=AT
+    )
+    event_id = ev.add_event(conn, opening(wallet), at=AT)
+    other = ac.add_tax_account(conn, "Other", "self_custody")
+    when = datetime(2025, 3, 1, tzinfo=UTC)
+    move = ev.add_event(conn, ev.Event("self_transfer", wallet, when, 600, to=other), at=AT)
+    later = datetime(2025, 4, 1, tzinfo=UTC)
+    sale = ev.add_event(conn, ev.Event("sell", other, later, 600, D("90.00")), at=AT)
+    assert first == 1
+    ev.identify(conn, sale, (ev.Choice(f"{event_id}@{first}@{move}", 600),), later, at=AT)
+    ev.remove_event(conn, first, at=AT)  # named only as a lot's number
+    with pytest.raises(ev.EventError, match="other events' choices name this event's lots"):
+        ev.remove_event(conn, move, at=AT)
+    with pytest.raises(ev.EventError, match="other events' choices name this event's lots"):
+        ev.remove_event(conn, event_id, at=AT)
+
+
+def test_its_attested_moment_can_be_corrected_while_its_lots_are_chosen(
+    conn: sqlite3.Connection, wallet: int
+) -> None:
+    """When it was made changes none of its lots, so a choice naming them doesn't hold it."""
+    event_id = ev.add_event(conn, opening(wallet), at=AT)
+    when = datetime(2025, 3, 1, tzinfo=UTC)
+    sale = ev.add_event(conn, ev.Event("sell", wallet, when, 600, D("90.00")), at=AT)
+    ev.identify(conn, sale, (ev.Choice(f"{event_id}@1", 600),), when, at=AT)
+    corrected = opening(wallet, at=datetime(2025, 1, 4, 9, tzinfo=UTC))
+    ev.update_event(conn, event_id, corrected, at=AT)
+    assert ev.read_event(conn, event_id) == corrected

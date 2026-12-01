@@ -911,7 +911,8 @@ def _spends(
     by_id = {s.id: s.event for s in stored}
     for s in sorted(stored, key=lambda s: s.id):
         e = s.event
-        if e.account not in chain.self_custody or e.kind in ACQUISITIONS:
+        # an opening allocation leaves nothing: in a traced wallet the engine blocks it (ADR 0041 §5)
+        if e.account not in chain.self_custody or e.kind in ACQUISITIONS or e.kind == OPENING:
             continue
         if e.account in chain.other_method:
             left_out.add(e.account)
@@ -967,6 +968,8 @@ def _index(
     when = {s.id: moved[s.id].start if s.id in moved else s.event.at for s in stored}
     by_account: dict[int, list[tuple[datetime, int]]] = {}
     for s in stored:
+        if s.event.kind == OPENING:  # it runs on 2025-01-01, not at its attested moment: no crossing
+            continue
         for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
             by_account.setdefault(account, []).append((when[s.id], s.id))
     for rows in by_account.values():
@@ -1159,7 +1162,7 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
     by_id = {s.id: s.event for s in stored}
     by_account: dict[int, list[tuple[datetime, int]]] = {}
     for s in stored:
-        if s.id not in spends:
+        if s.id not in spends and s.event.kind != OPENING:  # it runs on 2025-01-01, not when attested
             for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
                 by_account.setdefault(account, []).append((s.event.at, s.id))
     for rows in by_account.values():
