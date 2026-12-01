@@ -472,12 +472,14 @@ class Moved:
 @dataclass(frozen=True)
 class FeeBasis:
     """Where the basis of a coin-traced wallet's fee sats went, for the audit trail (ADR 0043): a
-    consolidation's, from `lot` onto `onto`, the lot on the change that keeps it (the same lot where the
-    fee's own fragment stays on it); nowhere (`onto` None, not recovered) for a gift's, and for an
+    consolidation's, from `lot` onto `onto`: a traced one's, the lot on the change that keeps it (the same
+    lot where the fee's own fragment stays on it); an untraceable one's (by FIFO), the same lot or the
+    wallet's oldest lot left; nowhere (`onto` None, not recovered) for a gift's, and for an
     untraceable consolidation's (by FIFO) where no lot is left in the wallet to take it. `basis` is the
-    basis added to `onto`: from another lot, the lower of a gift lot's two (ADR 0043), the lot's other
-    basis not recorded; from the fee's own lot (`onto` is `lot`, or its split-off fragment), its gain
-    basis, and with no `onto`, the lot's own gain basis, lost. By FIFO a lot may hold basis an earlier
+    basis that went to `onto`: from another lot, added to it, the lower of a gift lot's two (ADR 0043),
+    the lot's other basis not recorded; from the fee's own lot, its gain basis, kept where `onto` is
+    `lot` (nothing is added: the lot's sats shrink) and added to its split-off fragment otherwise; with
+    no `onto`, the lot's own gain basis, lost. By FIFO a lot may hold basis an earlier
     fee lot of the same transaction passed to it, so the records' bases can't be summed. `loss_basis`
     is the loss basis that went with it: None where `onto` has none; where `onto` is None, the lot's own
     (None where it had none). Transfers and sales record theirs on the part or row that carries it

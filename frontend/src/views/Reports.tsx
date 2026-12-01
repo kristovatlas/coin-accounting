@@ -528,7 +528,7 @@ function MovementEntry({ m }: { m: Movement }) {
     lines.push([
       "Fee basis",
       m.fees
-        .map((f) => `${f.lot}, ${btc(f.sats)} BTC, basis ${f.basis}${f.loss_basis !== null ? ` (loss basis ${f.loss_basis})` : ""}: ${f.onto === null ? "not recovered" : f.onto === f.lot ? "stays with the lot" : `joined ${f.onto}`}`)
+        .map((f) => `${f.lot}, ${btc(f.sats)} BTC, basis ${f.basis}${f.loss_basis !== null ? ` (loss basis ${f.loss_basis})` : ""}: ${f.onto === null ? "not recovered" : f.onto === f.lot ? "stays with the lot" : f.onto.startsWith(`${f.lot}@`) ? `stays with the lot, split off as ${f.onto}` : `joined ${f.onto}`}`)
         .join("; "),
     ]);
   if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
