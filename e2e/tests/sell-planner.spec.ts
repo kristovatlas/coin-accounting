@@ -41,7 +41,7 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       await expect(
         page.locator("#planner-basis-blocked, #planner-basis-changed, #planner-basis-error, #planner-basis-note"),
       ).toHaveCount(1, { timeout: 2_000 });
-      await expect(page.locator("#planner-basis-changed")).toHaveCount(0, { timeout: 2_000 });
+      await expect(page.locator("#planner-basis-changed, #planner-basis-error")).toHaveCount(0, { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
 
     // 101 coinbase outputs, none linked to anyone: "No known link", never "private" or "clean" (T-505).
@@ -199,6 +199,24 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     expect(order).toEqual(["holdings>", "holdings<", "plan>", "plan<", "holdings>", "holdings<"]);
     await page.unroute("**/api/reports/holdings**");
     await page.unroute("**/api/sell-planner");
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
+
+    // The date isn't in the hash: a second read on another date (as across midnight) doesn't agree either.
+    // (The Miner's reports are blocked, with no date of their own: the second reply is given one.)
+    let dated = 0;
+    await page.route("**/api/reports/holdings**", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as { as_of: string };
+      dated += 1;
+      if (dated === 2) body.as_of = "1999-12-31";
+      await route.fulfill({ response, json: body });
+    });
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-changed")).toContainText("your data changed while the plan loaded");
+    await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
+    expect(dated).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
     await page.locator("#planner-refresh").click();
     await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
     await expect(page.locator("#planner-basis-changed")).toHaveCount(0);

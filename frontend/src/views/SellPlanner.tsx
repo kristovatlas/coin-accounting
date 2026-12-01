@@ -401,8 +401,8 @@ export function SellPlanner({ session }: { session: string }) {
     setError(null);
     setHeld(null);
     // The bases come from the holdings report on the server's today, a run apart from the plan (#551):
-    // the holdings are read before and after the plan, and shown only where both carry one input hash,
-    // so nothing the hash covers differs between the two reads (T-503; it doesn't cover all chain data,
+    // the holdings are read before and after the plan, and shown only where both carry one input hash
+    // and one date, so nothing the hash covers differs between the two reads (T-503; it doesn't cover all chain data,
     // #460, and a change undone in between isn't seen). Each request starts once the one before has
     // answered. The previous plan stays, without figures, until the new one arrives; its bases follow
     // once the second read agrees. A refusal or a blocked run shows no figures, and leaves the plan shown.
@@ -427,13 +427,21 @@ export function SellPlanner({ session }: { session: string }) {
     if (mine !== loads.current) return;
     // shown now, with its bases still loading (held is null): never an older load's figures against it
     setPlan(p);
-    const after = await holdings(); // always read: a first read's failure may have been passing
+    const after = await holdings(); // always read: a first read's failure may have passed, so refresh
     if (mine !== loads.current) return;
     let next: Held;
     try {
+      // a blocked reply has no date; one with figures has the date they're for
+      const dated = (r: object) => ("as_of" in r ? String(r.as_of) : null);
+      // a hash is 64 hex digits: a reply without one never counts as agreeing
+      const hash = (h: unknown) => (typeof h === "string" && /^[0-9a-f]{64}$/.test(h) ? h : null);
       if ("error" in after) next = { error: after.error };
-      else if ("error" in before) next = { error: before.error };
-      else if (before.ok.input_hash !== after.ok.input_hash) next = { changed: true };
+      else if ("error" in before) next = { changed: true }; // the first read failed, the second didn't
+      else if (hash(before.ok.input_hash) === null || hash(after.ok.input_hash) === null)
+        next = { error: "the holdings report carries no input hash" };
+      // the date isn't in the hash: reads either side of midnight don't agree either
+      else if (before.ok.input_hash !== after.ok.input_hash || dated(before.ok) !== dated(after.ok))
+        next = { changed: true };
       else if (isBlocked(after.ok)) next = { blocked: true };
       else {
         const r = after.ok;
