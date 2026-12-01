@@ -239,6 +239,12 @@ _PARTS: Final = [
         "leaving_kind", T, optional=True
     ),  # a wallet transaction's leaving event: sell, spend, gift_out, ...
     Column("on", DAY),
+    # the event's own, as the JSON trail shows them: a disposal's or transfer's exact moment (UTC), which a
+    # late choice's timeliness is judged against (ADR 0008 §4), its total sats (a transfer's with its fee)
+    # and a disposal's proceeds
+    Column("event_at", T, optional=True),
+    Column("event_sats", INT),
+    Column("event_proceeds", D, optional=True),
     Column("txid", T, optional=True),
     # a chain event's block time, and the user's override of it that set its tax date (ADR 0046 §6)
     Column("block_time", T, optional=True),
@@ -353,6 +359,10 @@ def _head(m: Any) -> dict[str, object]:
         "kind": m.kind,
         "leaving_kind": None if leaving is None else leaving.kind,
         "on": e.on,
+        # a received coin and an unnamed transaction show no moment of their own, as in the JSON trail
+        "event_at": None if outpoint is not None or unnamed else _at(getattr(shown, "at", None)),
+        "event_sats": shown.sats,
+        "event_proceeds": getattr(shown, "proceeds", None),
         "txid": outpoint.rsplit(":", 1)[0] if outpoint is not None else e.txid if unnamed else m.txid,
         "block_time": _at(None if place is None else place.block_time),
         "block_time_override": _at(None if place is None else place.override),
@@ -477,15 +487,22 @@ def _opening_differs(r: AuditTrail) -> Rendered:
     )
 
 
+def _maybe_yes(part: Any, name: str) -> str | None:
+    value = getattr(part, name, None)
+    return None if value is None else _yes(value)
+
+
 def _late(report: Any) -> Rendered:
     """Every late warning with the standing method's figures it is judged against (ADR 0008 §4, ADR
-    0040): one row per part the standing method would have used, as the JSON route's `late` lists."""
+    0040): one row per part the standing method would have used, with what the JSON route's `late`
+    shows of it: an allocation's lot bases and Form 8949 inputs, a fee carry, a gift's term."""
     rows: list[list[object]] = []
     for late in report.late:
         head = [late.disposal, _at(late.identified_at), _yes(late.replayed)]
         for p in late.standing:
             proceeds = getattr(p, "proceeds", None)
             unknown = getattr(p, "unknown_basis", False)
+            carried = getattr(p, "carried_from", None)
             rows.append(
                 [
                     *head,
@@ -500,6 +517,13 @@ def _late(report: Any) -> Rendered:
                     getattr(p, "disposed", None),  # an allocation's sale date and term (ADR 0040)
                     _term(p.long_term) if hasattr(p, "long_term") else None,
                     getattr(p, "rule", None),
+                    getattr(p, "lot_basis", None),
+                    getattr(p, "lot_loss_basis", None),
+                    _maybe_yes(p, "inherited"),
+                    _maybe_yes(p, "bought"),
+                    getattr(p, "carried_fee", None),  # fee sats whose basis it carries (ADR 0043)
+                    None if carried is None else _from(carried),
+                    _maybe_yes(p, "always_long"),  # a gift's
                 ]
             )
     return render(
@@ -518,6 +542,13 @@ def _late(report: Any) -> Rendered:
             Column("disposed", DAY, optional=True),
             Column("term", T, optional=True),
             Column("rule", T, optional=True),
+            Column("lot_basis", D, optional=True),
+            Column("lot_loss_basis", D, optional=True),
+            Column("inherited", T, optional=True),
+            Column("bought", T, optional=True),
+            Column("carried_fee", INT, optional=True),
+            Column("carried_from", T, optional=True),
+            Column("always_long", T, optional=True),
         ],
         rows,
     )

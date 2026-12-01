@@ -74,6 +74,14 @@ class Exporting(World):
     def exported(self) -> list[str]:
         return sorted(os.listdir(self.data.root / "exports"))
 
+    def trail_csv(self) -> Any:
+        """The 2025 audit trail's CSV download, checked to carry every field its JSON route shows (#446)."""
+        reply = self.post("/api/exports/audit-trail/download", {"year": "2025"})
+        if reply.status == 200:
+            parts = _parts(reply.body.decode("utf-8"))
+            _every_json_field_has_a_column(self.get("/api/reports/audit-trail?year=2025").json(), parts)
+        return reply
+
     def sale(self) -> int:
         """A 2025 buy and a sale at a loss on the exchange (which issues a 1099-DA: box H, short)."""
         self.add("buy", self.exchange, "2025-01-02T12:00:00Z", 100_000, usd="50.00")
@@ -186,7 +194,7 @@ def test_the_audit_trail_exports_as_json_the_routes_reply_and_as_csv(w: Exportin
         json.loads((w.data.root / "exports" / name).read_text())
         == w.get("/api/reports/audit-trail?year=2025").json()
     )
-    as_csv = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    as_csv = w.trail_csv()
     parts, differs, pool, unrecorded, _, _ = _parts(as_csv.body.decode("utf-8"))
     assert len(differs) == 1  # no opening allocation, so only the header
     assert pool == [["pool_account", "pool_lot", "sats"]]  # no coin-traced wallet's lot is left over
@@ -205,7 +213,7 @@ def test_the_audit_trail_csv_names_a_wallet_transactions_leaving_kind_adr0041(w:
     _, coin = w.buy("2025-01-02T12:00:00+00:00", 1_000, "10.00")
     sent = w.spend_tx("2025-02-01T12:00:00+00:00", [coin], 1_000)
     spend = w.add("spend", w.wallet, "2025-02-01T12:00:00Z", 1_000, usd="9.00", txid=sent)
-    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    reply = w.trail_csv()
     assert reply.status == 200, reply.body
     parts, *_ = _parts(reply.body.decode("utf-8"))
     rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
@@ -223,7 +231,7 @@ def test_the_audit_trail_csv_names_a_received_coin_by_its_outpoint_adr0041(w: Ex
     tx = w._tx("2025-02-01T12:00:00+00:00", [source], [TxOut(700, WALLET_SCRIPT, KEYHASH)])
     row = chain_cache.Activity("receive", WALLET_SCRIPT, tx.txid, 0, 700, tx.blockhash or "", 101)
     chain_cache.put_activity(w.db, [row], TIP)
-    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    reply = w.trail_csv()
     assert reply.status == 200, reply.body
     parts, *_ = _parts(reply.body.decode("utf-8"))
     rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
@@ -238,13 +246,104 @@ def test_the_audit_trail_csv_names_a_received_coin_by_its_outpoint_adr0041(w: Ex
 def test_the_audit_trail_csv_names_a_transaction_no_event_records_by_its_txid_adr0041(w: Exporting) -> None:
     """Its rows leave `event` empty (it names no stored event) and give its txid (T-503)."""
     _buy, tx = consolidate(w)
-    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    reply = w.trail_csv()
     assert reply.status == 200, reply.body
     parts, *_ = _parts(reply.body.decode("utf-8"))
     rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
     mine = [r for r in rows if r["txid"] == tx.txid]
     assert mine and all((r["event"], r["kind"]) == ("", "wallet_tx") for r in mine)
     assert not [r for r in rows if r["event"].startswith("cx")]
+
+
+# Each key of the JSON trail's movements, and of their parts, and the CSV column that carries it (#446).
+# A key the JSON route shows that isn't named here fails every audit-trail export test, so a field
+# added to one can't be left out of the other. A list of parts is a `part` column's rows.
+_MOVEMENT_COLUMNS: dict[str, str] = {
+    "kind": "kind",
+    "event": "event",
+    "outpoint": "outpoint",  # a received coin's
+    "transaction": "txid",  # a transaction no stored event names: its txid names it
+    "account": "account",
+    "on": "on",
+    "at": "event_at",
+    "sats": "event_sats",
+    "proceeds": "event_proceeds",
+    "basis": "basis",  # an acquisition's: its own row's
+    "fmv": "fmv",
+    "donor_acquired": "donor_acquired",
+    "donor_always_long": "donor_always_long",
+    "recorded_at": "recorded_at",
+    "picks": "picks",
+    "identified_at": "identified_at",
+    "to": "to_account",
+    "fee_sats": "fee_sats",
+    "missing_basis": "missing_basis",
+    "missing_acquired": "missing_acquired",
+    "txid": "txid",
+    "leaving_kind": "leaving_kind",
+    "method": "method",
+    "late": "late_choice",  # and the `late` part's rows
+    "stale": "stale_choice",
+    "dropped_picks": "dropped_picks",
+    "dropped_at": "dropped_at",
+    "ignored_by_automatic": "ignored_by_automatic",
+    "standing_order": "standing_order",
+    "block_time": "block_time",
+    "block_time_override": "block_time_override",
+}
+_PART_LISTS = {"allocations", "gifts", "moves", "created", "replaced", "draws", "lots"}
+_PART_COLUMNS: dict[str, str] = {
+    "lot": "lot",
+    "sats": "sats",
+    "basis": "basis",
+    "unknown_basis": "basis",  # shown as an empty basis
+    "acquired": "acquired",
+    "event": "event",
+    "proceeds": "proceeds",
+    "disposed": "disposed",
+    "long_term": "term",
+    "rule": "rule",
+    "lot_basis": "lot_basis",
+    "lot_loss_basis": "lot_loss_basis",
+    "inherited": "inherited",
+    "bought": "bought",
+    "carried_fee": "carried_fee",
+    "carried_from": "carried_from",
+    "always_long": "always_long",
+    "into": "into",
+    "outpoint": "into",  # a draw's: the coin it went onto
+    "to": "part_account",
+    "account": "part_account",
+    "loss_basis": "loss_basis",
+    "loss_from": "loss_from",
+    "received": "received",
+}
+_LATE_COLUMNS: dict[str, str] = {
+    "event": "late_event",
+    "identified_at": "identified_at",
+    "replayed": "replayed",
+}
+_STANDING_COLUMNS = _PART_COLUMNS | {"event": "late_event", "to": "to_account"}
+
+
+def _every_json_field_has_a_column(trail: dict[str, Any], parts: list[list[list[str]]]) -> None:
+    """Every key of the JSON trail's movements (with their parts) and late warnings is a column of
+    the CSV's lot parts or its `late` part."""
+    rows, late = parts[0][0], parts[4][0]
+    for m in trail["movements"]:
+        for key, value in m.items():
+            if key in _PART_LISTS:
+                for part in value:
+                    assert {_PART_COLUMNS[k] for k in part} <= set(rows), (key, part)
+            else:
+                assert _MOVEMENT_COLUMNS[key] in rows, key
+    for warning in trail["late"]:
+        for key, value in warning.items():
+            if key == "standing":
+                for part in value:
+                    assert {_STANDING_COLUMNS[k] for k in part} <= set(late), part
+            else:
+                assert _LATE_COLUMNS[key] in late, key
 
 
 _LATE = [
@@ -262,6 +361,13 @@ _LATE = [
     "disposed",
     "term",
     "rule",
+    "lot_basis",
+    "lot_loss_basis",
+    "inherited",
+    "bought",
+    "carried_fee",
+    "carried_from",
+    "always_long",
 ]
 
 
@@ -279,7 +385,7 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
     deposit = w.add("deposit", w.wallet, "2025-02-01T12:00:00Z", 1_001, to=x, fee_sats=1, txid=sent)
     sale = w.add("sell", x, "2025-03-01T12:00:00Z", 500, usd="30.00")
     w.identify(sale, (c, 500))
-    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    reply = w.trail_csv()
     assert reply.status == 200, reply.body
     parts, _, _, _, late, envelope = _parts(reply.body.decode("utf-8"))
     rows = {(r["event"], r["part"]): r for r in (dict(zip(parts[0], v, strict=True)) for v in parts[1:])}
@@ -293,6 +399,12 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
     assert (moved["basis"], moved["carried_fee"], moved["carried_from"]) == ("11.00", "1", str(b))
     # the transfer's destination and fee, and the moved part's account: where the coins went
     assert (moved["to_account"], moved["fee_sats"], moved["part_account"]) == (str(x), "1", str(x))
+    # the event's own moment and total, fee included, as the JSON trail shows them (#446)
+    assert (moved["event_at"], moved["event_sats"], moved["event_proceeds"]) == (
+        "2025-02-01T12:00:00+00:00",
+        "1001",
+        "",
+    )
     sold = rows[(str(sale), "allocation")]
     assert (sold["account"], sold["method"], sold["picks"], sold["identified_at"]) == (
         str(x),
@@ -307,6 +419,12 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
         "0",
     )
     assert (sold["dropped_picks"], sold["dropped_at"], sold["ignored_by_automatic"]) == ("", "", "no")
+    # the moment a late choice is judged against, and the sale's own sats and proceeds (#446)
+    assert (sold["event_at"], sold["event_sats"], sold["event_proceeds"]) == (
+        "2025-03-01T12:00:00+00:00",
+        "500",
+        "30.00",
+    )
     shown_sale = next(
         m for m in w.get("/api/reports/audit-trail?year=2025").json()["movements"] if m["event"] == sale
     )
@@ -328,11 +446,20 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
             "2025-03-01",
             "long",
             "cost",
+            "",
+            "",
+            "no",
+            "no",
+            "0",
+            "",
+            "",
         ],
     ]
     assert ["late_choice", f"event {sale}"] in envelope
     shown = w.get("/api/reports/audit-trail?year=2025").json()
-    assert shown["late"][0]["standing"][0]["basis"] == "5.50"  # the CSV's figures are the JSON's
+    standing = shown["late"][0]["standing"][0]
+    assert standing["basis"] == "5.50"  # the CSV's figures are the JSON's
+    _same_allocation(dict(zip(late[0], late[1], strict=True)), standing)
     form = w.post("/api/exports/8949/download", {"year": "2025"})
     rows_8949, _, late_8949, _ = _parts(form.body.decode("utf-8"))
     row = dict(zip(rows_8949[0], rows_8949[1], strict=True))
@@ -374,7 +501,7 @@ def test_a_received_gifts_csv_rows_carry_the_donors_date_and_the_dual_basis_t503
         donor_acquired="2020-01-01",
     )
     sale = w.add("sell", w.exchange, "2025-03-01T12:00:00Z", 1_000, usd="5.00")
-    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    reply = w.trail_csv()
     assert reply.status == 200, reply.body
     parts, *_ = _parts(reply.body.decode("utf-8"))
     rows = {(r["event"], r["part"]): r for r in (dict(zip(parts[0], v, strict=True)) for v in parts[1:])}
@@ -516,7 +643,7 @@ def test_a_withdrawals_created_lot_names_its_account_in_the_csv_adr0009(w: Expor
         missing_basis="3.00",
         missing_acquired="2023-01-01",
     )
-    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    reply = w.trail_csv()
     assert reply.status == 200, reply.body
     parts, *_ = _parts(reply.body.decode("utf-8"))
     rows = {(r["event"], r["part"]): r for r in (dict(zip(parts[0], v, strict=True)) for v in parts[1:])}
@@ -555,7 +682,7 @@ def test_the_audit_trail_csv_lists_an_opening_allocation_s_lots_adr0008(w: Expor
     method = "=HYPERLINK(1)"  # escaped, were it exported; it isn't
     body = {"usd": "10.00", "method": method, "lots": lots}
     opening = w.add("opening_allocation_2025", w.exchange, "2025-01-03T12:00:00Z", 1_000, **body)
-    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    reply = w.trail_csv()
     assert reply.status == 200, reply.body
     assert "HYPERLINK" not in reply.body.decode("utf-8")
     parts, *_ = _parts(reply.body.decode("utf-8"))
@@ -598,7 +725,7 @@ def test_the_audit_trail_csv_carries_a_late_and_differing_opening_allocation_t50
     lots = [{"sats": 1_000, "basis": "10.00", "acquired": "2022-06-01", "received": "2023-01-01"}]
     body = {"usd": "10.00", "method": "by account", "lots": lots}
     opening = w.add("opening_allocation_2025", w.exchange, "2025-03-02T12:00:00Z", 1_000, **body)
-    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    reply = w.trail_csv()
     assert reply.status == 200, reply.body
     parts, differs, _, _, _, envelope = _parts(reply.body.decode("utf-8"))
     rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
