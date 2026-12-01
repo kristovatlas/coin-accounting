@@ -79,9 +79,11 @@ def test_a_record_that_fails_never_reaches_stderr_unredacted_t403(
     dd: DataDir, capsys: pytest.CaptureFixture[str]
 ) -> None:
     handler = open_log_handler(dd)
-    logger = logging.getLogger("test.logfile.error")
+    # Not logging.getLogger(): a registered logger that doesn't propagate outlives the run, and a
+    # second pytest run in one process (mutmut's) attaches its capture handlers to it, which raise
+    # on the bad format below before this handler sees the record.
+    logger = logging.Logger("test.logfile.error")
     logger.addHandler(handler)
-    logger.propagate = False
     try:
         logger.warning("tx %d", TXID)  # wrong format: logging's default error path prints msg and args
         handler.stream.close()
