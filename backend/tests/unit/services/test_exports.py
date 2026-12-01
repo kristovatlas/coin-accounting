@@ -110,14 +110,17 @@ def test_the_audit_trail_csv_has_a_row_for_each_fee_basis_record_293() -> None:
     fees = (
         engine.FeeBasis("tx1", "L1", 100, D("10.00"), D("8.00"), "L2"),
         engine.FeeBasis("g", "L3", 50, D("1.50"), None, None),
+        engine.FeeBasis("tx1", "L4", 10, D("0.10"), None, "L4@tx1#0", kept=True),
     )
     trail = reports.AuditTrail(
         2025, (reports.Movement(tx, "wallet_tx", method="coins", txid="t1", fees=fees),)
     )
     header, *rows = list(csv.reader(io.StringIO(exports._rows_audit(trail)[0].text)))
     got = [dict(zip(header, row, strict=True)) for row in rows]
-    assert [(r["part"], r["lot"], r["sats"], r["basis"], r["loss_basis"], r["into"]) for r in got] == [
-        ("fee", "L1", "100", "10.00", "8.00", "L2"),
-        ("fee", "L3", "50", "1.50", "", ""),
+    shown = [(r["part"], r["lot"], r["sats"], r["basis"], r["loss_basis"], r["into"], r["kept"]) for r in got]
+    assert shown == [
+        ("fee", "L1", "100", "10.00", "8.00", "L2", "no"),
+        ("fee", "L3", "50", "1.50", "", "", "no"),
+        ("fee", "L4", "10", "0.10", "", "L4@tx1#0", "yes"),  # its own fragment: kept, not joined
     ]
     assert {r["kind"] for r in got} == {"wallet_tx"}

@@ -1239,6 +1239,7 @@ def _movement(m: Any) -> dict[str, Any]:
                 "basis": str(f.basis),
                 "loss_basis": None if f.loss_basis is None else str(f.loss_basis),
                 "onto": f.onto,
+                "kept": f.kept,
             }
             for f in m.fees
         ],

@@ -165,7 +165,9 @@ def test_a_consolidation_keeps_the_fee_basis_in_the_wallet() -> None:
         "L2": (1_000, D("30.00")),
     }
     assert set(result.coins) == {CoinLot("t1:0", "L1", 900), CoinLot("t1:0", "L2", 1_000)}
-    assert result.fees == (FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1"),)  # the audit record (#293)
+    assert result.fees == (
+        FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1", kept=True),
+    )  # the audit record (#293)
 
 
 def test_a_withdrawal_links_its_moved_lots_to_the_wallets_coin() -> None:
@@ -766,7 +768,7 @@ def test_a_consolidations_fee_basis_stays_on_the_change_output_tracing_names() -
     }
     assert set(result.coins) == {CoinLot("t1:0", "L1@tx1#0", 500), CoinLot("t1:1", "L1", 450)}
     # the fee's basis joined the split-off fragment, the lot of its own on that coin (#293)
-    assert result.fees == (FeeBasis("tx1", "L1", 150, D("1.50"), None, "L1@tx1#0"),)
+    assert result.fees == (FeeBasis("tx1", "L1", 150, D("1.50"), None, "L1@tx1#0", kept=True),)
 
 
 def test_links_from_several_events_over_the_outputs_value_block_at_once() -> None:
@@ -1073,7 +1075,9 @@ def test_an_untraceable_consolidations_fee_basis_stays_in_the_wallet() -> None:
     ]
     result = run(events, wallets=WALLETS)
     assert {lot.id: (lot.sats, lot.basis) for lot in result.holdings} == {"L1": (1_900, D("20.00"))}
-    assert result.fees == (FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1"),)  # stays with L1 (#293)
+    assert result.fees == (
+        FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1", kept=True),
+    )  # stays with L1 (#293)
 
 
 def test_a_sales_rows_take_their_basis_before_the_fee_so_no_cent_moves_to_the_change() -> None:
@@ -1177,7 +1181,7 @@ def test_an_untraceable_consolidations_fee_that_uses_up_a_lot_joins_the_oldest_r
     # L1's $0.50 joins L2; L2's own 50 fee sats stay with it, their share of its $20.50 then
     assert result.fees == (
         FeeBasis("tx1", "L1", 50, D("0.50"), None, "L2"),
-        FeeBasis("tx1", "L2", 50, D("0.51"), None, "L2"),
+        FeeBasis("tx1", "L2", 50, D("0.51"), None, "L2", kept=True),
     )
 
 
@@ -1395,7 +1399,7 @@ def test_a_consolidations_fee_takes_its_basis_before_the_change_fragments() -> N
         "L": (1, D("0.01")),
         "L@tx1#0": (1, D("0.00")),
     }
-    assert result.fees == (FeeBasis("tx1", "L", 2, D("0.00"), None, "L@tx1#0"),)
+    assert result.fees == (FeeBasis("tx1", "L", 2, D("0.00"), None, "L@tx1#0", kept=True),)
 
 
 @pytest.mark.parametrize(("kind", "bought"), [("buy", True), ("p2p_buy", False)])
@@ -1434,7 +1438,7 @@ _UNTRACEABLE = (Spent("b:0", 1_000, "w"),)  # a coin the wallet's lots aren't on
     [
         pytest.param(  # its own fragment stays on the change, with both its bases' shares
             [_gift_lot(1_000, (Coin("c:0", 1_000, 1_000),)), wtx(None, [change(0, 900)], inputs=_TRACED)],
-            [FeeBasis("tx1", "G", 100, D("2.00"), D("0.80"), "G")],
+            [FeeBasis("tx1", "G", 100, D("2.00"), D("0.80"), "G", kept=True)],
             id="traced_stays",
         ),
         pytest.param(  # its other coin keeps the lot's name, so the change splits off: both bases go with it
@@ -1442,12 +1446,32 @@ _UNTRACEABLE = (Spent("b:0", 1_000, "w"),)  # a coin the wallet's lots aren't on
                 _gift_lot(2_000, (Coin("c:0", 1_000, 1_000), Coin("c:1", 1_000, 1_000))),
                 wtx(None, [change(0, 900)], inputs=_TRACED),
             ],
-            [FeeBasis("tx1", "G", 100, D("1.00"), D("0.40"), "G@tx1#0")],
+            [FeeBasis("tx1", "G", 100, D("1.00"), D("0.40"), "G@tx1#0", kept=True)],
             id="traced_splits",
+        ),
+        pytest.param(  # a later fee uses up G's coin and joins G's earlier fragment: another lot, so the
+            # lower of G's two bases goes to both of its bases, not kept (the view goes by `kept`)
+            [
+                _gift_lot(2_000, (Coin("c:0", 1_000, 1_000), Coin("c:1", 1_000, 1_000))),
+                wtx(None, [change(0, 900)], inputs=_TRACED),
+                wtx(
+                    None,
+                    [change(0, 800)],
+                    inputs=(Spent("c:1", 1_000, "w"), Spent("t1:0", 900, "w")),
+                    id="tx2",
+                    txid="t2",
+                ),
+            ],
+            [
+                FeeBasis("tx1", "G", 100, D("1.00"), D("0.40"), "G@tx1#0", kept=True),
+                FeeBasis("tx2", "G@tx1#0", 100, D("1.11"), D("0.44"), "G@tx1#0", kept=True),
+                FeeBasis("tx2", "G", 1_000, D("4.00"), D("4.00"), "G@tx1#0"),
+            ],
+            id="joins_an_earlier_fragment",
         ),
         pytest.param(
             [_gift_lot(2_000), wtx(None, [change(0, 900)], inputs=_UNTRACEABLE)],
-            [FeeBasis("tx1", "G", 100, D("1.00"), D("0.40"), "G")],
+            [FeeBasis("tx1", "G", 100, D("1.00"), D("0.40"), "G", kept=True)],
             id="fifo_stays",
         ),
         pytest.param(  # L1 used up: its basis joins both of G's bases; then G's own 50 stay, L1's included
@@ -1458,7 +1482,7 @@ _UNTRACEABLE = (Spent("b:0", 1_000, "w"),)  # a coin the wallet's lots aren't on
             ],
             [
                 FeeBasis("tx1", "L1", 50, D("0.50"), D("0.50"), "G"),
-                FeeBasis("tx1", "G", 50, D("0.51"), D("0.21"), "G"),
+                FeeBasis("tx1", "G", 50, D("0.51"), D("0.21"), "G", kept=True),
             ],
             id="fifo_joins_a_lot_with_two_bases",
         ),

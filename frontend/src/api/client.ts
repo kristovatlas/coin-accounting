@@ -586,8 +586,10 @@ export type Movement = {
   draws: { lot: string; sats: number; outpoint: string }[]; // a received coin's pool draws (ADR 0041 §4)
   // where a consolidation's or a wallet gift's fee basis went (ADR 0043): `basis` is what went to `onto`
   // (the lower of a gift lot's two where it joins another lot); `onto` null where it isn't recovered (a
-  // gift's; an untraceable consolidation's with no lot left only behind a block, which builds no trail); the fee's own lot, or its split-off fragment, where it stays
-  fees: { lot: string; sats: number; basis: string; loss_basis: string | null; onto: string | null }[];
+  // gift's; an untraceable consolidation's with no lot left only behind a block, which builds no trail);
+  // `kept` where it stays with the fee's own lot (`onto` is the lot, or the fragment this transaction
+  // split off from it), as the engine records it, not read from the lots' names
+  fees: { lot: string; sats: number; basis: string; loss_basis: string | null; onto: string | null; kept: boolean }[];
   method: string | null;
   late: Late | null;
   stale: boolean;

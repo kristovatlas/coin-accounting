@@ -474,16 +474,18 @@ class FeeBasis:
     """Where the basis of a coin-traced wallet's fee sats went, for the audit trail (ADR 0043): a
     consolidation's, from `lot` onto `onto`: a traced one's, the lot on the change that keeps it (the same
     lot where the fee's own fragment stays on it); an untraceable one's (by FIFO), the same lot or the
-    wallet's oldest lot left; nowhere (`onto` None, not recovered) for a gift's, and for an
-    untraceable consolidation's (by FIFO) where no lot is left in the wallet to take it. `basis` is the
-    basis that went to `onto`: from another lot, added to it, the lower of a gift lot's two (ADR 0043),
-    the lot's other basis not recorded; from the fee's own lot, its gain basis, kept where `onto` is
-    `lot` (nothing is added: the lot's sats shrink) and added to its split-off fragment otherwise; with
-    no `onto`, the lot's own gain basis, lost. By FIFO a lot may hold basis an earlier
-    fee lot of the same transaction passed to it, so the records' bases can't be summed. `loss_basis`
-    is the loss basis that went with it: None where `onto` has none; where `onto` is None, the lot's own
-    (None where it had none). Transfers and sales record theirs on the part or row that carries it
-    (`Moved.carried_fee`, `Allocation.carried_fee`)."""
+    wallet's oldest lot left; nowhere (`onto` None, not recovered) for a gift's, and for an untraceable
+    consolidation's (by FIFO) where no lot is left in the wallet to take it. `basis` is the basis that
+    went to `onto`: from another lot, added to it, the lower of a gift lot's two (ADR 0043), the lot's
+    other basis not recorded; from the fee's own lot, its gain basis, kept where `onto` is `lot` (nothing
+    is added: the lot's sats shrink) and added to its split-off fragment otherwise; with no `onto`, the
+    lot's own gain basis, lost. By FIFO a lot may hold basis an earlier fee lot of the same transaction
+    passed to it, so the records' bases can't be summed. `loss_basis` is the loss basis that went with it:
+    None where `onto` has none; where `onto` is None, the lot's own (None where it had none). `kept`: the
+    basis stayed with the fee's own lot (`onto` is `lot`, or the fragment of it this transaction split
+    off), both bases as they were, rather than joining another lot; the view and the CSV tell the two
+    apart by it, not by the lots' names. Transfers and sales record theirs on the part or row that carries
+    it (`Moved.carried_fee`, `Allocation.carried_fee`)."""
 
     event: str  # the consolidation's wallet transaction, or the gift
     lot: str
@@ -491,6 +493,7 @@ class FeeBasis:
     basis: Decimal
     loss_basis: Decimal | None
     onto: str | None
+    kept: bool = False
 
 
 @dataclass(frozen=True)
@@ -1489,7 +1492,7 @@ class _Engine:
             if o.sats > pick.sats:
                 stays = (share(o.basis, pick.sats, o.sats), _share_or_none(o.loss_basis, pick.sats, o.sats))
                 o.sats -= pick.sats
-                self._fees.append(FeeBasis(tx, pick.lot, pick.sats, *stays, pick.lot))
+                self._fees.append(FeeBasis(tx, pick.lot, pick.sats, *stays, pick.lot, kept=True))
                 continue
             basis, loss = self._take(pick.lot, pick.sats)
             rest = next((r for r in self._open.get(account, []) if r.sats), None)
@@ -1555,7 +1558,7 @@ class _Engine:
                 o = self._lots[k.lot]
                 stays = (share(o.basis, k.sats, o.sats), _share_or_none(o.loss_basis, k.sats, o.sats))
                 o.sats -= k.sats
-                self._fees.append(FeeBasis(c.id, k.lot, k.sats, *stays, k.lot))
+                self._fees.append(FeeBasis(c.id, k.lot, k.sats, *stays, k.lot, kept=True))
                 continue
             basis, loss = self._take(k.lot, k.sats)
             taken.append((k, basis, loss))
@@ -1577,7 +1580,7 @@ class _Engine:
             if entry.loss_basis is not None:
                 joined = loss if same and loss is not None else _lower(basis, loss)
                 entry.loss_basis = add(entry.loss_basis, joined)
-            self._fees.append(FeeBasis(c.id, k.lot, k.sats, gain, joined, onto))
+            self._fees.append(FeeBasis(c.id, k.lot, k.sats, gain, joined, onto, kept=same))
 
     def _split_off(self, account: str, lot_id: str, sats: int, new: str) -> None:
         """`sats` of a lot become a lot of their own in the same account, with its FIFO date (placed after

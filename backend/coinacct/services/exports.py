@@ -263,6 +263,7 @@ _PARTS: Final = [
     Column("part", T),
     Column("lot", T),
     Column("into", T, optional=True),  # a moved part's lot, a draw's coin, or the lot a fee's basis joined
+    Column("kept", T, optional=True),  # a `fee` row's: the basis stayed with the fee's own lot (`FeeBasis`)
     Column("sats", INT),
     Column("basis", D, optional=True),
     Column("acquired", DAY, optional=True),  # the lot's date (a received gift's: the donor's)
@@ -409,7 +410,8 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
             rows.append(_part("drawn", d.lot, d.sats, None, None) | {"into": d.outpoint})
         for f in m.fees:  # a consolidation's or wallet gift's fee basis: onto a lot, or none (a gift's)
             rows.append(
-                _part("fee", f.lot, f.sats, f.basis, None) | {"into": f.onto, "loss_basis": f.loss_basis}
+                _part("fee", f.lot, f.sats, f.basis, None)
+                | {"into": f.onto, "kept": _yes(f.kept), "loss_basis": f.loss_basis}
             )
         if not rows:
             basis = getattr(e, "basis", None)

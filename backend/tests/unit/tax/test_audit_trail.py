@@ -501,7 +501,7 @@ def test_a_consolidations_and_a_wallet_gifts_fee_basis_are_on_their_movement_293
     # recovered. Either way the trail says where it went (ADR 0043)
     (_, _, kept) = built(fee_events(gift=False), wallets=WALLETS).movements
     assert kept.kind == "wallet_tx"
-    assert kept.fees == (FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1"),)
+    assert kept.fees == (FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1", kept=True),)
     (_, _, given) = built(fee_events(gift=True), wallets=WALLETS).movements
     assert given.fees == (FeeBasis("g", "L2", 100, D("3.00"), None, None),)
     assert [g.lot for g in given.gifts] == ["L1", "L2"]

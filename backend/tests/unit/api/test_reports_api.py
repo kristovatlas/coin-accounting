@@ -851,6 +851,6 @@ def test_the_audit_trail_shows_where_a_fee_basis_went_293() -> None:
     )
     shown = api._movement(reports.Movement(tx, "wallet_tx", method="coins", txid="t1", fees=fees))
     assert shown["fees"] == [
-        {"lot": "L1", "sats": 100, "basis": "10.00", "loss_basis": "8.00", "onto": "L2"},
-        {"lot": "L3", "sats": 50, "basis": "1.50", "loss_basis": None, "onto": None},
+        {"lot": "L1", "sats": 100, "basis": "10.00", "loss_basis": "8.00", "onto": "L2", "kept": False},
+        {"lot": "L3", "sats": 50, "basis": "1.50", "loss_basis": None, "onto": None, "kept": False},
     ]
