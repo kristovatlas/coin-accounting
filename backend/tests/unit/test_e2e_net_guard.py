@@ -211,27 +211,42 @@ def test_a_finding_that_cant_be_logged_ends_the_app_494(tmp_path: Path) -> None:
     assert ended == [net_guard.WRITE_FAILED]
 
 
+class _RaisingRepr:
+    def __repr__(self) -> str:
+        raise ValueError("the app's own repr")
+
+
 @pytest.mark.parametrize(
-    ("event", "args"),
+    ("event", "args", "error", "types"),
     [
-        ("socket.connect", ()),
-        ("socket.getaddrinfo", ()),
-        ("subprocess.Popen", ()),
-        ("socket.getnameinfo", ()),
+        ("socket.connect", (), "IndexError", "none"),
+        ("socket.getaddrinfo", (), "IndexError", "none"),
+        ("subprocess.Popen", (), "IndexError", "none"),
+        ("socket.getnameinfo", (), "IndexError", "none"),
+        ("socket.bind", (INET,), "IndexError", "_Sock"),  # fails after picking its branch
+        ("subprocess.Popen", (_RaisingRepr(),), "ValueError", "_RaisingRepr"),  # the app's repr raises
     ],
 )
 def test_an_event_the_guard_cant_judge_is_logged_not_raised_into_the_app_511(
-    tmp_path: Path, event: str, args: tuple[Any, ...]
+    tmp_path: Path, event: str, args: tuple[Any, ...], error: str, types: str
 ) -> None:
     log = tmp_path / "net.log"
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     ended: list[int] = []
     try:
-        net_guard.hook(fd, die=ended.append)(event, args)  # an argument shape it doesn't know: no raise
+        net_guard.hook(fd, die=ended.append)(event, args)  # no raise into the app's call
     finally:
         os.close(fd)
     assert ended == []
-    assert log.read_text() == f"{event}: the guard couldn't judge it (IndexError)\n"
+    assert log.read_text() == f"{event}: the guard couldn't judge it ({error}; arguments: {types})\n"
+
+
+def test_an_unjudged_event_that_cant_be_logged_still_ends_the_app_511(tmp_path: Path) -> None:
+    fd = os.open(tmp_path / "net.log", os.O_WRONLY | os.O_CREAT, 0o600)
+    os.close(fd)  # writes to it now fail
+    ended: list[int] = []
+    net_guard.hook(fd, die=ended.append)("socket.connect", ())
+    assert ended == [net_guard.WRITE_FAILED]
 
 
 def test_a_short_write_ends_the_app_too_494(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

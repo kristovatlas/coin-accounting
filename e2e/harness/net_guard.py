@@ -14,8 +14,10 @@ spawn and forkserver modes), a socket the kernel binds implicitly (a listen or s
 bind), and whatever runs before the hook goes on (interpreter start-up,
 including `site` and `.pth` files), other interpreters in the process (each subinterpreter
 has its own hooks), and `localhost` itself, which is trusted to resolve to loopback without a
-resolver, as the pytest guard trusts it. An event the guard can't judge (an argument shape it
-doesn't know) is logged as unjudged, so the spec fails but the app's call goes on. A failed
+resolver, as the pytest guard trusts it. An event whose arguments make the judgement fail (a
+missing argument, a repr that raises) is logged as unjudged, so the spec fails but the app's call
+goes on; a shape that still parses, such as a target moved to another position, is judged as
+parsed and may pass unlogged. A failed
 log write ends the app, so a finding can't be lost while the spec passes. Like the pytest guard, it
 catches accidental phoning home, not malicious code in the process (R-4). Harness-only: never imported
 by the app.
@@ -93,7 +95,9 @@ def hook(fd: int, die: Callable[[int], object] = os._exit) -> Callable[[str, tup
         except Exception as e:  # any error raised here would refuse the app's own call
             # An argument shape the guard doesn't know (a future CPython's): record that the event
             # went unjudged, so the spec fails, rather than raise into the app's call and log nothing.
-            line = f"{event}: the guard couldn't judge it ({type(e).__name__})"
+            # Argument types, never their reprs: a repr is the app's code and may be what raised.
+            types = ", ".join(type(a).__name__ for a in args)
+            line = f"{event}: the guard couldn't judge it ({type(e).__name__}; arguments: {types or 'none'})"
         if line is not None:
             data = (line + "\n").encode("utf-8", "backslashreplace")  # each target is a repr: one line
             try:

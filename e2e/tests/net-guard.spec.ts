@@ -52,11 +52,15 @@ test("netFindings: lists the findings of an armed log", () => {
   }
 });
 
-for (const [name, log] of [["no log", null], ["a log that never armed", "socket.connect to '203.0.113.7'\n"]] as const) {
+const throwing = [
+  ["no log", null, "the network guard left no log"],
+  ["a log that never armed", "socket.connect to '203.0.113.7'\n", "the network guard didn't arm"],
+] as const;
+for (const [name, log, message] of throwing) {
   test(`netFindings: throws on ${name}`, () => {
     const workdir = workdirWith(log);
     try {
-      expect(() => netFindings(running(workdir))).toThrow(/the network guard /);
+      expect(() => netFindings(running(workdir))).toThrow(message);
     } finally {
       rmSync(workdir, { recursive: true, force: true });
     }
