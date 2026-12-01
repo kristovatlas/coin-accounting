@@ -377,9 +377,9 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
     """One row per lot part an event moved: a disposal's allocation, a gift's lot, a transfer's moved
     part, a lot it created, a received coin's draw or a replaced lot, or a consolidation's or wallet
     gift's fee sats (`fee`: the basis added to `into`, the lower of a gift lot's two where it joins
-    another lot, with the loss basis that went with it, and `into` the lot that took it, empty where it isn't recovered, as a gift's isn't: ADR 0043, `FeeBasis`); and
-    one row for an acquisition, whose lot is the event itself. Each row carries what the JSON trail shows
-    of its event and part."""
+    another lot, with the loss basis that went with it, and `into` the lot that took it, empty where it
+    isn't recovered, as a gift's isn't: ADR 0043, `FeeBasis`); and one row for an acquisition, whose lot
+    is the event itself. Each row carries what the JSON trail shows of its event and part."""
     names = [c.name for c in _PARTS]
     for m in trail.movements:
         e = m.event

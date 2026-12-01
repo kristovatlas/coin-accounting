@@ -505,5 +505,8 @@ def test_a_consolidations_and_a_wallet_gifts_fee_basis_are_on_their_movement_293
     (_, _, given) = built(fee_events(gift=True), wallets=WALLETS).movements
     assert given.fees == (FeeBasis("g", "L2", 100, D("3.00"), None, None),)
     assert [g.lot for g in given.gifts] == ["L1", "L2"]
-    # so the trail no longer lists them among what the engine doesn't record
-    assert not [line for line in NOT_RECORDED if "consolidation" in line or "wallet gift" in line]
+    # so the trail no longer lists them among what the engine doesn't record: only, where a gift lot's fee
+    # joins another lot, the gift lot's other basis (ADR 0043)
+    named = [line for line in NOT_RECORDED if "consolidation" in line or "wallet gift" in line]
+    assert len(named) == 1
+    assert named[0].endswith("for a consolidation's fee that joins another lot, the gift lot's other basis")
