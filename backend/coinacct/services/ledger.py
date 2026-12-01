@@ -444,12 +444,14 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
     no sync can settle them; `no_transaction` while the next sync still can, as for a spend.
     - `bad_link`: one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in
       more than one block (only BIP30's duplicates are, so the cache is damaged); a copy, whole or not,
-      whose outputs or block time contradict the links (`_coins`); a placed whole copy or coinbase
+      whose outputs or block time contradict the links (`_coins`), or whose output a link claims more
+      sats of than it holds; a placed whole copy or coinbase
       (a traced spend's, `_place`, since its outputs hold that spend's lots).
     - `no_transaction`: the transaction isn't cached yet, or its copy isn't whole (nor a coinbase) yet,
       or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or the
       node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
-      wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6)."""
+      wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
+      is traced: if its wallet stays out of tracing, the link may stand, so it waits."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -458,6 +460,8 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
         return "no_transaction"  # the next sync caches it
     if len(copies) != 1 or _coins(e, wallet, held, copies[0], chain.owners) is None:
         return "bad_link"
+    if any(h.link.sats > copies[0].outputs[h.link.vout].sats for h in held):  # vouts checked by `_coins`
+        return "bad_link"  # over its output's value, which the engine would block (ADR 0041 §1)
     if not (copies[0].whole or copies[0].coinbase):
         return "no_transaction"  # the next sync completes it
     return "bad_link" if txid in chain.places else "no_transaction"  # else the next sync places it
