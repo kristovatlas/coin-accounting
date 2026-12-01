@@ -192,8 +192,9 @@ function receivedCoin(outpoint: string, reason: string): string {
 }
 
 // Allocations can't be edited, and a removal is refused while a choice of lots names their lots (ADR 0008 §6).
-// Entered again, an allocation keeps the moment it was made: its deadline is judged by it (T-508).
-const AGAIN = "enter it again with the date and time you made it (not today's)";
+// Entered again, an allocation is dated when the user made the allocation it records: its deadline is
+// judged by that moment (T-508), so the text takes no position on which moment a correction has.
+const AGAIN = "enter it again, dated when you made the allocation it records";
 const REDO = (event: string | null) =>
   event === null
     ? `Allocations can't be edited yet: for each allocation, clear any choice of lots naming its lots (its event's id, then @1, @2 and so on), remove it under Events, ${AGAIN}, then choose its lots again by the new id.`
@@ -239,7 +240,7 @@ function blocking(b: Blocking): string {
     case "opening_mismatch":
       return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's earlier events, or the allocation. ${REDO(String(b.event))}`;
     case "opening_basis_added":
-      return `The 2025 opening allocations add basis: leaving out the groups of lots (by acquisition date, inheritance, and a gift's received date) whose replaced lots have an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations. ${REDO(null)}`;
+      return `The 2025 opening allocations add basis: leaving out the groups the audit trail's list of differing dates marks as of unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations. ${REDO(null)}`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }
@@ -263,7 +264,7 @@ function openingLateText(w: LateOpening): string {
     w.first === null
       ? `the 2025 return's due date, April 15, 2026 (counted from when that day begins anywhere, ${w.deadline})`
       : `your first 2025 sale, disposition or transfer (${typeof w.first === "number" ? `event ${w.first}` : "outpoint" in w.first ? `coin ${w.first.outpoint}` : `transaction ${w.first.transaction}`}, ${w.deadline})`;
-  return `Event ${w.event}, the 2025 opening allocation, was made ${w.recorded_at}, not before ${deadline}. It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).`;
+  return `Event ${w.event}, the 2025 opening allocation, was made ${w.recorded_at}, not before ${deadline}. Lateness alone doesn't stop the app using it, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).`;
 }
 
 /** The warnings and the envelope every report shows, blocked or not, before anything else. */
@@ -301,10 +302,10 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
         </div>
       )}
       {r.opening_late.map((w) => (
-          <p key={`late-${w.event}`} className="report-warning report-opening-late">
-            {openingLateText(w)}
-          </p>
-        ))}
+        <p key={`late-${w.event}`} className="report-warning report-opening-late">
+          {openingLateText(w)}
+        </p>
+      ))}
       {adr0040 !== undefined && <p className="report-position-late">{adr0040}</p>}
       {r.replay_stopped !== undefined && r.replay_stopped !== null && (
         <p className="report-warning report-replay-stopped">

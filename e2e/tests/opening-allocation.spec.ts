@@ -168,7 +168,7 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
       at: "2025-03-01T10:00:00Z",
       sats: 1_000,
       usd: "1.00",
-      method: "one lot",
+      method: "<i>a second</i> broker's single lot",
       lots: lateLots,
     });
     expect(lateStatus).toBe(201);
@@ -176,12 +176,12 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     const warning =
       `Event ${(late as { id: number }).id}, the 2025 opening allocation, was made 2025-03-01T10:00:00+00:00, not before ` +
       `your first 2025 sale, disposition or transfer (event ${(sold as { id: number }).id}, 2025-02-01T10:00:00+00:00). ` +
-      "It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).";
+      "Lateness alone doesn't stop the app using it, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).";
     for (const report of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"])
       await expect(page.locator(`${report} .report-opening-late`)).toHaveText([warning]); // exactly one, on each
-    for (const route of ["8949?year=2025", "income?year=2025", "summary?year=2025", "holdings?as_of=2025-12-31"]) {
+    for (const route of ["8949?year=2025", "income?year=2025", "summary?year=2025", "holdings?as_of=2025-12-31", "audit-trail?year=2025"]) {
       const [, report] = await api(page, "GET", `/api/reports/${route}`);
-      expect(JSON.stringify(report)).not.toContain("one lot"); // the stated method stays out (T-702)
+      expect(JSON.stringify(report)).not.toContain("broker's single lot"); // the stated method stays out (T-702)
     }
 
     // Last, as a wallet with no tracking start blocks the reports: the form warns of a coin-traced wallet's allocation.
