@@ -265,7 +265,9 @@ type Check = Literal[
 @dataclass(frozen=True, slots=True)
 class Unchecked:
     """Blocking: what the ledger's own checks of the chain data found (ADR 0041 §1, §3, §5; T-207),
-    naming the stored event. `bad_link`: its links were left out (`traced_wallets`).
+    naming the stored event. `bad_link`: its links were left out (`traced_wallets`), unless the only
+    thing missing is their transaction's position in its block, which the next sync fetches: then it is
+    `no_transaction`, as for a spend (#527).
     `identical_outputs`: its links were left out, since an output they name shares value and script
     with another linked output of its transaction, and more than one event, or one that isn't an
     acquisition, links them (§3).
@@ -435,6 +437,18 @@ def _usable(chain: Chain, txid: str) -> Tx | None:
     return copies[0]
 
 
+def _link_block(chain: Chain, held: Sequence[Linked]) -> Check:
+    """Why an arrival's links were left out: `no_transaction` when their transaction is usable but for
+    its position, which the next sync fetches (`services.named_txs`): one copy, whole or a coinbase, not
+    one of BIP30's duplicate txids, and not positioned yet (`_usable`, `_linked`); `bad_link` otherwise."""
+    txid = held[0].link.txid if held else None
+    copies = () if txid is None else chain.txs.get(txid, ())
+    if txid is None or len(copies) != 1 or txid in chain.places:
+        return "bad_link"
+    copy = copies[0]
+    return "no_transaction" if copy.whole or (copy.coinbase and txid not in BIP30_OVERWRITTEN) else "bad_link"
+
+
 def _linked(chain: Chain, txid: str) -> Tx | None:
     """A link's transaction (`_usable`), or None. A link names a txid, not a block, so it can't tell
     BIP30's duplicate coinbases apart: a link to either txid blocks, whichever copy is cached (T-208)."""
@@ -515,7 +529,9 @@ def traced_wallets(
         # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
         checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
         if tx is None or checked is None:
-            unchecked.append(Unchecked(event_id, "bad_link"))
+            # a link waiting only for the next sync to fetch its transaction's position says so, as a
+            # spend does, so a correct link isn't taken for a wrong one (#527)
+            unchecked.append(Unchecked(event_id, _link_block(chain, held)))
             continue
         arrivals[event_id] = (tx, held, checked)
     same = _identical({i: (tx, held) for i, (tx, held, _) in arrivals.items()}, by_id)

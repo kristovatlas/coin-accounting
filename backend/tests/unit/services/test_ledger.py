@@ -1165,11 +1165,12 @@ def test_a_link_to_a_coinbase_whose_position_isnt_known_yet_blocks_372(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
     """A coinbase has no inputs to vouch for its copy, so it counts only once its place is known, and
-    checked to be its block's first (ADR 0046 §5): until the next sync fetches it, the link blocks."""
+    checked to be its block's first (ADR 0046 §5): until the next sync fetches it, the link blocks, as a
+    spend waiting for its position does (`no_transaction`, #527)."""
     conn, ledger = db
     mined(conn, chain, 100, BOUGHT, positioned=False)
     mined_id = income(conn, chain)
-    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "no_transaction"),)
 
 
 @pytest.mark.parametrize("txid", sorted(BIP30_OVERWRITTEN))
@@ -1180,6 +1181,17 @@ def test_a_link_to_a_bip30_duplicate_coinbase_blocks_t208(
     block: whichever copy is cached, the link can't say which coin it means, so it blocks (T-208, #372)."""
     conn, ledger = db
     mined(conn, chain, 100, BOUGHT, txid=txid)
+    mined_id = income(conn, chain, txid=txid)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
+
+
+@pytest.mark.parametrize("txid", sorted(BIP30_OVERWRITTEN))
+def test_a_link_to_a_bip30_duplicate_coinbase_is_wrong_even_before_its_position_is_known_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, txid: str
+) -> None:
+    """A sync can't settle a link to a BIP30 duplicate txid, so it isn't reported as waiting for one."""
+    conn, ledger = db
+    mined(conn, chain, 100, BOUGHT, positioned=False, txid=txid)
     mined_id = income(conn, chain, txid=txid)
     assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
 
@@ -1800,7 +1812,8 @@ def test_a_link_to_a_whole_copy_whose_position_isnt_known_yet_blocks_524(
 ) -> None:
     """A whole copy cached before a sync fetched its position can't be ordered against the wallet's other
     transactions, so its arrival blocks until the next sync places it (ADR 0046 §5, #524), as a spend or
-    a coinbase does, rather than running at its recorded time."""
+    a coinbase does, rather than running at its recorded time. It blocks as `no_transaction`, the remedy
+    being a sync, not a changed link (#527). Once placed, it reaches the engine with its coin (#528)."""
     conn, ledger = db
     chain.tx(
         h(1),
@@ -1812,9 +1825,12 @@ def test_a_link_to_a_whole_copy_whose_position_isnt_known_yet_blocks_524(
     )
     arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 1_000, D("10.00")), at=AT)
     tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
-    assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
+    assert ledger.run().unchecked == (Unchecked(arrival, "no_transaction"),)
     cc.put_position(conn, h(1), h(10_140), 1, chain.tip)
-    assert ledger.run().unchecked == ()
+    run = ledger.run()
+    assert run.unchecked == ()
+    [acq] = [e for e in run.inputs if isinstance(e, Acquisition) and e.id == str(arrival)]
+    assert acq.coins == (Coin(f"{h(1)}:0", 1_000, 1_000),)  # traced: its lot is on the coin
 
 
 def test_a_date_change_is_judged_in_the_users_zone_adr0046(
