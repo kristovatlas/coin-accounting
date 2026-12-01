@@ -530,7 +530,7 @@ class HeldCoin:
     lot's bases (`share`, by sats) and the lot's holding periods on the date asked about: what a sale of
     that coin alone would take, for the sell planner (PLAN M4). Each share is rounded to the cent on its
     own, as the engine's for a sale of that part, so a lot's shares on two or more coins may differ
-    from its basis by a cent."""
+    from its basis by up to half a cent per coin."""
 
     outpoint: str  # txid:vout
     lot: str
