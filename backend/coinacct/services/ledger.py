@@ -534,12 +534,11 @@ def traced_wallets(
     §3, §5, §6). A spend that can't be traced leaves its account out, blocking (`_spends`). Refused: a
     coin two cached spends name (T-207)."""
     unchecked: list[Blocked] = []
-    spends, left_out = _spends(stored, chain, unchecked)
-    blocks = _Blocks(unchecked, left_out)
+    causes: dict[int, set[str]] = {}  # why each account is left out (`_Blocks.settling`)
+    spends, left_out = _spends(stored, chain, unchecked, causes)
+    several = frozenset(t for t, copies in chain.txs.items() if len(copies) > 1)
+    blocks = _Blocks(unchecked, left_out, causes, several)
     by_id = {s.id: s.event for s in stored}
-    for u in unchecked:  # why `_spends` left each account out
-        if isinstance(u, Unchecked):
-            blocks.causes.setdefault(by_id[u.event].account, set()).add(u.reason)
     _unscanned(chain, frozenset(starts), blocks)
     _unconfirmed(chain, frozenset(starts), blocks)
     # first: a transaction spending the wallet's coins blocks as such (`spends`), not as a receipt
@@ -688,16 +687,26 @@ class _Blocks:
     unchecked: list[Blocked]
     left_out: set[int]
     causes: dict[int, set[str]] = field(default_factory=dict)
+    # txids the cache holds several copies of (BIP30's duplicates, or damage): no sync settles them
+    several: frozenset[str] = frozenset()
 
     def add(self, found: Blocked, account: int) -> None:
         self.unchecked.append(found)
         self.left_out.add(account)
-        self.causes.setdefault(account, set()).add(found.reason)
+        stuck = isinstance(found, UncheckedCoin) and found.txid in self.several
+        self.causes.setdefault(account, set()).add("unsettled" if stuck else found.reason)
 
     def settling(self) -> set[int]:
-        """The wallets left out only by a transaction the next sync can cache, complete or place
-        (`no_transaction`): their arrivals' links are judged all the same, for what already contradicts
-        them (#538)."""
+        """The wallets every reason found for leaving out is a transaction the next sync can cache,
+        complete or place (`no_transaction`; not one the cache holds several copies of, BIP30's or damage,
+        nor a spend naming a coinbase, which is never whole: `unsettled`): their arrivals' links are
+        judged all the same, for what already contradicts them (#538, #545). The causes are recorded where
+        an account is left out, never inferred from other blocks: a self-transfer into a wallet tracing
+        can't follow blocks but leaves its source traced. Only the reasons found: most checks after
+        `_spends` (receipts, unnamed transactions, moves, chain order) skip a wallet already left out, so
+        one may hide a reason the user must act on, which leaves the wallet out once the sync settles the
+        first; its links are then no longer judged, and the verdicts shown before go. It fails closed
+        either way: the wallet blocks, and each verdict shown is one the cached copy bears out."""
         # an account left out with no recorded cause (a wallet whose method tracing can't follow, §3)
         # isn't one
         return {a for a in self.left_out if self.causes.get(a, {"other"}) <= {"no_transaction"}}
@@ -993,7 +1002,7 @@ def _ranks(tx: Tx) -> dict[int, int | None]:
 
 
 def _spends(
-    stored: Sequence[Stored], chain: Chain, unchecked: list[Blocked]
+    stored: Sequence[Stored], chain: Chain, unchecked: list[Blocked], causes: dict[int, set[str]]
 ) -> tuple[dict[int, Tx], set[int]]:
     """Each spend from a self-custody account that can be traced, if every spend from that account can,
     and the accounts left out. A spend can't be traced if it names no txid (`no_txid`), its
@@ -1015,25 +1024,35 @@ def _spends(
             continue
         if e.account in chain.other_method:
             left_out.add(e.account)
+            causes.setdefault(e.account, set()).add("other_method")
             unchecked.append(Unchecked(s.id, "other_method"))
             continue
         tx = _one(chain.txs, e.txid)
         if tx is None or tx.txid not in chain.places:  # no place in the chain yet: the next sync's
             left_out.add(e.account)
             # with no txid, no sync can find it: the user enters it
-            unchecked.append(Unchecked(s.id, "no_txid" if e.txid is None else "no_transaction"))
+            reason: Check = "no_txid" if e.txid is None else "no_transaction"
+            copies = () if e.txid is None else chain.txs.get(e.txid, ())
+            # a sync settles it unless the cache holds several copies (BIP30's duplicates, or damage) or a
+            # coinbase, which is never whole: no spend's transaction (`_settles`)
+            settles = len(copies) == 0 or (len(copies) == 1 and not copies[0].coinbase)
+            causes.setdefault(e.account, set()).add(reason if settles else "unsettled")
+            unchecked.append(Unchecked(s.id, reason))
         else:
             found[s.id] = tx
     named = _leaving_events(stored, found)
     for i, tx in found.items():
         if len(named[tx.txid]) > 1:  # more than one leaving event, perhaps of several accounts (§3)
             left_out.add(by_id[i].account)
+            causes.setdefault(by_id[i].account, set()).add("shared_transaction")
             unchecked.append(Unchecked(i, "shared_transaction"))
         elif by_id[i].kind not in DISPOSALS and by_id[i].fee_sats != _fee(tx):
             left_out.add(by_id[i].account)
+            causes.setdefault(by_id[i].account, set()).add("fee_mismatch")
             unchecked.append(Unchecked(i, "fee_mismatch"))
         elif not any(_pays(by_id[i], o, chain.owners) for o in tx.outputs):
             left_out.add(by_id[i].account)
+            causes.setdefault(by_id[i].account, set()).add("unpaid_output")
             unchecked.append(Unchecked(i, "unpaid_output"))
     spends = {i: tx for i, tx in found.items() if by_id[i].account not in left_out}
     spent: set[str] = set()
@@ -1536,13 +1555,15 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
 ) -> tuple[dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]], dict[int, tuple[Tx, Sequence[Linked]]]]:
     """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a
     sync may still settle (`waiting`, with their one cached copy), which the caller judges across events
-    (#534), with those of them over an output's value in `over_value` (#539), unless their transaction
-    may be a wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`). An
-    arrival into a wallet left out only until a sync (`settling`) is checked too, and put in `shadow`:
-    its wallet blocks already, so only what contradicts its links is reported (`bad_link`, and, with
-    the other links, `identical_outputs` and an over-fill), never that they wait, and its coins are
-    known only for judging the other links (#538). A wallet left out for any other reason blocks until
-    the user acts, so its arrivals aren't judged."""
+    (#534), with those of them over an output's value in `over_value` (#539), unless their transaction may
+    be a wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`). An arrival
+    into a wallet left out only until a sync (`settling`) is checked too, and put in `shadow`: its wallet
+    blocks already, so only what contradicts its links is reported (`bad_link`, and, with the other links,
+    `identical_outputs` and an over-fill), never that they wait, and its coins are known only for judging
+    the other links (#538). Not a link to a transaction a wallet may spend in (`spending`): the left-out
+    wallet's own spend isn't in `spent_txs`, and once it is traced its outputs' links are `bad_link`
+    (§2.6), so such a link waits (#545). A wallet left out for any other reason blocks until the user
+    acts, so its arrivals aren't judged."""
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
     waiting: dict[int, tuple[Tx, Sequence[Linked]]] = {}
     for event_id, held in sorted(links.items()):
@@ -1554,6 +1575,8 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
         if wallet is None or (wallet in left_out and wallet not in settling):  # it blocks already
             continue
         if wallet in left_out:
+            if held and held[0].link.txid in spending:  # a left-out spend's outputs: its lots, maybe (§2.6)
+                continue
             shadow.add(event_id)
         tx = _linked(chain, held[0].link.txid) if held else None
         # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
@@ -1613,29 +1636,32 @@ def _overfilled(
 ) -> dict[int, int | None]:
     """The arrivals whose links, with the links before them, claim more sats of an output than it holds
     (ADR 0041 §1), each with the first earlier event whose links count toward that output: it runs the
-    engine's link check ahead of the sync, so the engine blocks just those once the copy is placed (if
-    the wallet is still traced then), and the first, correct link isn't taken for a wrong one (#534,
-    #527). The order is the engine's for arrivals into a wallet, by recorded time and then id, and, as
-    the engine does, an arrival that over-fills any output takes none of its links' sats, so the links
-    after it are judged without it.
-    The check runs only on a transaction whose every link here is an acquisition's: an acquisition's
-    links hold exactly their sats, or none when it over-fills, so the run is exact. A withdrawal's or
-    self-transfer's hold only the lots its account has (all its sats as an unrecorded lot, from an
-    account whose buys were never entered; part or none, short of lots, when the rest blocks as missing
-    lots), so what it holds isn't known before the run, and it can make the engine drop an acquisition,
-    on any output they share, freeing room on the others: a transaction one links is left to the sync.
-    The caller left out the arrivals on identical outputs, which never reach the engine, and those over
-    an output's value, which hold none of it there (#539: so such a withdrawal's links, judged with the
-    waiting ones, don't make the others unknown), and checked each vout is its transaction's. A reorg
-    that moves the transaction before it is placed can change the verdict; its txid then blocks
-    reports while it is in the review queue (#540)."""
-    unsure = {tx.txid for i, (tx, _) in arrivals.items() if by_id[i].kind not in ACQUISITIONS}
+    engine's link check ahead of the sync, so the engine blocks just those once the copy is placed (if the
+    wallet is still traced then), and the first, correct link isn't taken for a wrong one (#534, #527).
+    The order is the engine's for arrivals into a wallet, by recorded time and then id, and, as the engine
+    does, an arrival that over-fills any output takes none of its links' sats, so the links after it are
+    judged without it. The check runs only on a transaction whose every link here into the same wallet is
+    an acquisition's (each link names an output of its own wallet's, so arrivals into another wallet share
+    none): an acquisition's links hold exactly their sats, or none when it over-fills, so the run is
+    exact. A withdrawal's or self-transfer's hold only the lots its account has (all its sats as an
+    unrecorded lot, from an account whose buys were never entered; part or none, short of lots, when the
+    rest blocks as missing lots), so what it holds isn't known before the run, and it can make the engine
+    drop an acquisition, on any output they share, freeing room on the others: a wallet's arrivals on a
+    transaction one links into that wallet are left to the sync (#545). The caller left out the arrivals
+    on identical outputs, which never reach the engine, and those over an output's value, which hold none
+    of it there (#539: so such a withdrawal's links, judged with the waiting ones, don't make the others
+    unknown), and checked each vout is its transaction's. A reorg that moves the transaction before it is
+    placed can change the verdict; its txid then blocks reports while it is in the review queue (#540)."""
+    # by wallet: a link names an output of its own wallet's (`_coins`), so a move can drop only an
+    # acquisition into the same wallet
+    unsure = {(tx.txid, by_id[i].to) for i, (tx, _) in arrivals.items() if by_id[i].kind not in ACQUISITIONS}
     held: dict[tuple[str, int], int] = {}
     first: dict[tuple[str, int], int] = {}
     out: dict[int, int | None] = {}
     for event_id in sorted(arrivals, key=lambda i: (by_id[i].at, i)):
         tx, links = arrivals[event_id]
-        if tx.txid in unsure:
+        e = by_id[event_id]
+        if (tx.txid, e.account if e.kind in ACQUISITIONS else e.to) in unsure:
             continue
         keys = [(tx.txid, h.link.vout) for h in links]
         over = [
