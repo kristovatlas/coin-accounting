@@ -526,7 +526,7 @@ def _marks(marks: Sequence[AfterTheFact], trail: bool) -> list[tuple[str, str]]:
     return [
         (
             "after_the_fact",
-            f"{len(marks)} coin tracing record(s) entered after the fact (change log {rows}):"
+            f"{len(marks)} coin tracing record(s) changed after the fact (change log {rows}):"
             " the audit trail names each",
         )
     ]

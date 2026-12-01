@@ -1,5 +1,6 @@
 ---
 status: proposed
+amends: 0041
 date: 2026-11-30
 deciders: repository owner (human), drafted by Claude Code
 ---
@@ -29,11 +30,11 @@ Read literally, §5 marks nearly everything a new user enters. Users record thei
 Chosen option: **(c)**.
 
 - **Not marked, however late:**
-  - **a link's first row:** the first change-log row of a link record (one event's link to one output, `event:txid:vout`). Another event's link to the same output is its own record, and its first row isn't marked either.
-  - **an account's first tracking start.**
+  - **a link's first entry:** the first change-log row of a link record (one event's link to one output, `event:txid:vout`), when it adds the link. Another event's link to the same output is its own record, and its first entry isn't marked either.
+  - **an account's first tracking start:** its first change-log row, when it names no earlier start.
 - **Marked, as §5 says:**
-  - **a link's later rows,** after its coin's first confirmed spend: its removal, or the link entered again after a removal. A removal is always a change, even with no row before it.
-  - **a later tracking start,** set or changed after a coin it reclassifies arrived. It is judged against the last start the account had: for a change, the old start; for a start set again after a removal, the start removed. The coins between the two are the ones reclassified.
+  - **a link's later rows,** after its coin's first confirmed spend: its removal, or the link entered again after a removal. A removal is always a change, even with no row before it (the log was changed outside the app, T-408's trust limit).
+  - **a later tracking start,** set or changed after a coin it reclassifies arrived. It is judged against the last start the account had: for a change, the old start; for a start set again after a removal, the start removed; for a first logged row that names an earlier start, the start it names. The coins between the two are the ones reclassified.
 - **Unchanged:** a removal of a tracking start classifies no coin, since the wallet then blocks (§3). The whole-wallet FIFO setting's late change is still flagged late with the choices (§5). Figures use the current records.
 
 ### Why
@@ -45,5 +46,5 @@ Gaming the figures means changing a record that was already there, after its res
 ### Consequences
 
 - **Good:** onboarding shows no marks. A mark now means a record was changed after the fact, which is what the audit reader needs to see.
-- **Bad:** a first link entered after a coin was spent, for a coin before the tracking start, is no longer marked. It still shows in the audit trail with its entry time, and its effect on the figures is the same as any link's.
+- **Bad:** a first link entered after a coin was spent, for a coin before the tracking start (a pool draw until linked), is no longer marked, and neither is another event's first link to an output already linked in part. Such a link can move a coin's basis from the pool to a lot chosen after the sale, and **no report shows that it came late**: the reports and the audit trail don't list links or when they were entered. Only the change log (and so the input hash) and the coin tracing view's link list, which shows each link's entry time, record it.
 - **Input hash:** a report's input hash covers its marks (T-503). The input-hash format that adds them is new in the same PR as this ADR (#505), so no released format changes meaning.

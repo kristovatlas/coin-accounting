@@ -456,8 +456,9 @@ export type AccountSetting = {
   automatic: boolean;
   issues_1099da: boolean;
 };
-/** A coin tracing record entered after the chain had settled what it changes (ADR 0041 §5): a link added or
- * removed after its output was spent, or a tracking start set or changed after a coin it classifies arrived. */
+/** A coin tracing record changed after the chain had settled what it changes (ADR 0041 §5, as ADR 0050
+ * amends it): a link removed or entered again after its output was spent, or a later tracking start set
+ * or changed after a coin it classifies arrived. A record's first entry is never one. */
 export type AfterTheFact = {
   log: number;
   at: string;

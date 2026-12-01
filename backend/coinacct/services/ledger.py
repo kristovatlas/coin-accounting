@@ -1664,7 +1664,7 @@ type Blocking = (
 @dataclass(frozen=True, slots=True)
 class AfterTheFact:
     """A coin tracing record entered after the chain had settled what it changes (ADR 0041 §5, T-508).
-    `link`: change-log row `log` added or removed a link, at `at`, after transaction `txid` spent the
+    `link`: change-log row `log` removed a link, or entered it again, at `at`, after transaction `txid` spent the
     linked output (`subject`, `txid:vout`), at block time `coin_at`. `tracking_start`: row `log` set or
     changed account `subject`'s tracking start after a coin it classifies arrived: `txid`, the first such,
     at block time `coin_at`. The figures use the current records (§5); this marks them."""
@@ -1712,8 +1712,9 @@ def after_the_fact(
             if not first and hit is not None and hit[0] < recorded:
                 marks.append(AfterTheFact(row.id, row.at, "link", outpoint, hit[1], hit[0]))
         elif row.kind == "tracking_start":
-            account, _, after = tracing.logged_starts(row)
-            earlier = last_start.get(account)
+            account, before, after = tracing.logged_starts(row)
+            # the last start set; else the row's own: one that names a start before it changed one
+            earlier = last_start.get(account, before)
             if after is None:
                 continue
             last_start[account] = after

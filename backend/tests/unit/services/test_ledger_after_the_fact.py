@@ -1,6 +1,7 @@
-"""After-the-fact coin tracing records (ADR 0041 §5; THREAT_MODEL T-508): the audit trail and the report
-mark a link edit made after its coin was spent, and a tracking start set or changed after a coin it
-classifies arrived. The figures use the current records; these only mark them."""
+"""After-the-fact coin tracing records (ADR 0041 §5, as ADR 0050 amends it; THREAT_MODEL T-508): the audit
+trail and the report mark a link removed or entered again after its coin was spent, and a later tracking
+start set or changed after a coin it classifies arrived; never a record's first entry. The figures use
+the current records; these only mark them."""
 
 from __future__ import annotations
 
@@ -460,3 +461,27 @@ def test_a_change_log_time_not_written_as_the_app_writes_one_is_refused_t408(at:
     row = tr.Logged(1, "2025-01-01T00:00:00+00:00", "tracking_start", str(WALLET), None, state, "user")
     with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
         after_the_fact([row], chain(coin(), receipts=(receipt(),)))
+
+
+def test_a_later_start_is_judged_against_the_last_start_not_the_first_adr0050() -> None:
+    """2020, then July 2024 (past June's coin: marked), then September 2024: June's coin isn't between
+    July and September, so the third row reclassifies nothing. Judged against 2020 it would be marked."""
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    first = start_row(at, None, datetime(2020, 1, 1, tzinfo=UTC), 1)
+    july = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC), 2)
+    september = start_row(at, datetime(2024, 7, 1, tzinfo=UTC), datetime(2024, 9, 1, tzinfo=UTC), 3)
+    c = chain(coin(), receipts=(receipt(),))
+    assert [m.log for m in after_the_fact([first, july, september], c)] == [2]
+    # removed after the change and set again to 2020: judged against July (the start removed), it
+    # reclassifies June's coin back; judged against the first start, 2020, it wouldn't
+    cleared = start_row(at, datetime(2024, 7, 1, tzinfo=UTC), None, 3)
+    again = start_row(at, None, datetime(2020, 1, 1, tzinfo=UTC), 4)
+    assert [m.log for m in after_the_fact([first, july, cleared, again], c)] == [2, 4]
+
+
+def test_a_first_logged_start_that_names_an_old_one_is_judged_as_a_change_adr0050() -> None:
+    """A row that changed a start names it (`before`): with no row before it in the log (removed outside
+    the app, T-408's trust limit), it is still judged against the start it names, never taken as a first."""
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    row = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC), 5)
+    assert [m.log for m in after_the_fact([row], chain(coin(), receipts=(receipt(),)))] == [5]

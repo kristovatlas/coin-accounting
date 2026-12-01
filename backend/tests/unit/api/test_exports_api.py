@@ -559,7 +559,7 @@ def test_a_csv_export_names_each_coin_tracing_record_entered_after_the_fact_adr0
     body = reply.body.decode("utf-8")
     *_, envelope = _parts(body)
     assert [v for k, v in envelope[1:] if k == "after_the_fact"] == [
-        "2 coin tracing record(s) entered after the fact (change log 12, 13): the audit trail names each"
+        "2 coin tracing record(s) changed after the fact (change log 12, 13): the audit trail names each"
     ]
     assert not any(t in body for t in ("aa" * 32, "bb" * 32, "cc" * 32))
     reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
