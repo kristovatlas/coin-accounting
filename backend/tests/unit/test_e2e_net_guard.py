@@ -89,6 +89,14 @@ INET, INET6 = _Sock(socket.AF_INET), _Sock(socket.AF_INET6)
         pytest.param("os.system", (b"true",), "os.system: b'true'", id="system"),
         pytest.param("os.exec", ("/bin/sh", [], None), "os.exec: '/bin/sh'", id="exec"),
         pytest.param("os.posix_spawn", ("/bin/sh", [], None), "os.posix_spawn: '/bin/sh'", id="spawn"),
+        pytest.param("os.spawn", (0, "/bin/sh", [], None), "os.spawn: '/bin/sh'", id="os-spawn"),
+        pytest.param("os.fork", (), "os.fork", id="fork"),
+        pytest.param("os.forkpty", (), "os.forkpty", id="forkpty"),
+        pytest.param("socket.bind", (INET, ("0.0.0.0", 8080)), "socket.bind to '0.0.0.0'", id="bind-any"),
+        pytest.param("socket.bind", (INET6, ("::", 8080, 0, 0)), "socket.bind to '::'", id="bind-any6"),
+        pytest.param(
+            "socket.bind", (INET, ("192.168.1.5", 8080)), "socket.bind to '192.168.1.5'", id="bind-lan"
+        ),
     ],
 )
 def test_traffic_off_loopback_and_child_processes_are_recorded_494(
@@ -111,6 +119,8 @@ def test_traffic_off_loopback_and_child_processes_are_recorded_494(
         pytest.param("socket.getaddrinfo", (None, 0, 0, 0, 0), id="passive"),
         pytest.param("socket.getnameinfo", (("127.0.0.1", 0), 0), id="nameinfo-loopback"),
         pytest.param("socket.bind", (INET, ("127.0.0.1", 0)), id="bind"),
+        pytest.param("socket.bind", (INET6, ("::1", 0, 0, 0)), id="bind6"),
+        pytest.param("socket.bind", (_Sock(socket.AF_UNIX), "/tmp/x.sock"), id="bind-unix"),
         pytest.param("open", ("/tmp/x", "r", 0), id="other-event"),
     ],
 )
@@ -142,7 +152,7 @@ def test_the_hook_appends_one_line_per_finding_and_nothing_else_494(tmp_path: Pa
 _FAKE_LAUNCHER = """
 import socket, subprocess, sys
 print("args", sys.argv[1:], flush=True)
-subprocess.run(["/bin/true"], check=True)
+subprocess.run([sys.executable, "-c", "pass"], check=True)
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
     s.connect(("0.0.0.0", 1))  # refused on this machine: nothing leaves it
@@ -188,3 +198,36 @@ def test_the_guard_refuses_a_log_that_already_exists_494(tmp_path: Path) -> None
     assert done.returncode != 0
     assert "FileExistsError" in done.stderr
     assert log.read_text() == "net_guard: armed\n"
+
+
+def test_a_finding_that_cant_be_logged_ends_the_app_494(tmp_path: Path) -> None:
+    fd = os.open(tmp_path / "net.log", os.O_WRONLY | os.O_CREAT, 0o600)
+    os.close(fd)  # writes to it now fail
+    ended: list[int] = []
+    record = net_guard.hook(fd, die=ended.append)
+    record("socket.connect", (INET, ("127.0.0.1", 1)))
+    assert ended == []  # nothing to log: nothing written
+    record("socket.connect", (INET, ("203.0.113.7", 443)))
+    assert ended == [net_guard.WRITE_FAILED]
+
+
+def test_a_short_write_ends_the_app_too_494(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fd = os.open(tmp_path / "net.log", os.O_WRONLY | os.O_CREAT, 0o600)
+    ended: list[int] = []
+    try:
+        monkeypatch.setattr(os, "write", lambda _fd, _data: 1)  # a full disk mid-line
+        net_guard.hook(fd, die=ended.append)("socket.connect", (INET, ("203.0.113.7", 443)))
+    finally:
+        monkeypatch.undo()
+        os.close(fd)
+    assert ended == [net_guard.WRITE_FAILED]
+
+
+def test_only_the_live_hook_writes_the_armed_line_494(tmp_path: Path) -> None:
+    log = tmp_path / "net.log"
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        net_guard.hook(fd)(net_guard.PROBE, ())
+    finally:
+        os.close(fd)
+    assert log.read_text() == net_guard.ARMED

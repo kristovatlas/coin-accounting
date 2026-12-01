@@ -39,28 +39,33 @@ export async function startApp(): Promise<Started> {
     if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
     return { proc, launchFile: info.launch_file, port: info.port, workdir };
   } catch (error) {
-    await stop({ proc, launchFile: "", port: 0, workdir });
+    await stop({ proc, launchFile: "", port: 0, workdir }, false);
     throw error;
   }
 }
 
 /** Stop the app (if it still runs) and remove its workdir, whose launch file held a bootstrap token.
  * It waits for the harness to exit: the harness stops the launcher and the node before it does, so
- * nothing still runs in the workdir when it is removed (a stuck teardown is the test's timeout). */
-export async function stop(app: Started): Promise<void> {
+ * nothing still runs in the workdir when it is removed (a stuck teardown is the test's timeout).
+ * Then, for an app that started, it fails the spec if the network guard recorded anything, shutdown
+ * included (#494): every spec runs the app under the guard. */
+export async function stop(app: Started, checkNetwork = true): Promise<void> {
+  let findings: string[] = [];
   try {
     if (app.proc.exitCode === null && app.proc.signalCode === null) {
       const exited = new Promise((done) => app.proc.once("exit", done));
       app.proc.kill("SIGTERM");
       await exited;
     }
+    if (checkNetwork) findings = netFindings(app);
   } finally {
     rmSync(app.workdir, { recursive: true, force: true });
   }
+  if (findings.length > 0) throw new Error(`the network guard recorded: ${findings.join("; ")}`);
 }
 
-/** What the network guard recorded (e2e/harness/net_guard.py, #494): each connection, datagram or
- * name lookup off loopback, and each child process, of the app under test so far. Throws if the guard
+/** What the network guard recorded (e2e/harness/net_guard.py, #494): each connection, datagram,
+ * listening socket or name lookup off loopback, and each child process, of the app under test so far. Throws if the guard
  * never armed, so a launcher started without it can't pass as clean. */
 export function netFindings(app: Started): string[] {
   const [first, ...rest] = readFileSync(join(app.workdir, "net-guard.log"), "utf-8").split("\n");
