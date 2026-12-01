@@ -6,9 +6,8 @@
 // Coin tracing view first, so coin tracing doesn't block the reports (ADR 0041). The production build under
 // the real CSP. Synthetic regtest data only: the harness mines to a public test address.
 // The network guard's log must show no connection, name lookup or child process off loopback (F1–F3,
-// T-305): the flow needs none. Not covered yet, for want of harness support (#494): expanding a graph
-// edge (the harness's coinbases are never spent), and a deposit to the exchange-tagged address feeding
-// the sale.
+// T-305): the flow needs none. The graph expands forward along a spend the harness makes for it
+// (e2e/harness/spend.py). Not covered yet (#494): a deposit to the exchange-tagged address feeding the sale.
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
@@ -45,7 +44,7 @@ test("a descriptor is imported, a transaction opened and tagged, and a sale's Fo
 }) => {
   test.setTimeout(240_000); // the two waits below take up to 150 s, on top of start-up and import
   const violations = await watchCsp(page);
-  const app = await startApp();
+  const app = await startApp({ withSpend: true });
   try {
     await page.goto(pathToFileURL(app.launchFile).href);
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
@@ -94,6 +93,21 @@ test("a descriptor is imported, a transaction opened and tagged, and a sale's Fo
     await page.locator("#tag-save").click();
     await expect(page.locator("#tag-result")).toHaveText("Tag saved.");
     await expect(page.locator("#graph-panel-owner")).toContainText("An exchange");
+
+    // 3b. Expand the graph forward along an edge: from a coinbase output the harness spent (to a script no
+    // wallet imports, so the reports don't change) to the transaction that spent it.
+    const spend = app.spend;
+    if (!spend) throw new Error("the harness made no spend");
+    const [fundingTxid, fundingVout] = spend.funding.split(":");
+    await page.locator("#graph-txid").fill(fundingTxid);
+    await page.locator("#graph-open").click();
+    await expect(page.locator("#graph-panel-txid")).toHaveText(fundingTxid);
+    await page.locator(`#graph-nodes [data-node="out:${fundingTxid}:${fundingVout}"]`).click();
+    await page.locator("#graph-spender").click();
+    await expect(page.locator("#graph-spender-state")).toHaveText("Spent");
+    await page.locator("#graph-open-spender").click();
+    await expect(page.locator(`#graph-nodes [data-node="tx:${spend.spending_txid}"]`)).toBeVisible();
+    await expect(page.locator(`#graph-nodes [data-node="tx:${fundingTxid}"]`)).toBeVisible(); // the edge: both ends shown
 
     // 4. Each wallet's tracking start, in the Coin tracing view.
     await page.locator("#tracing-refresh").click();

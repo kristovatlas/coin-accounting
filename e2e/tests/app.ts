@@ -11,16 +11,28 @@ import { expect, type Page } from "@playwright/test";
 const python = process.env.COINACCT_E2E_PYTHON;
 const root = resolve(__dirname, "..", "..");
 
-export type Started = { proc: ChildProcessWithoutNullStreams; launchFile: string; port: number; workdir: string };
+/** A confirmed spend the harness made for the graph to expand (e2e/harness/spend.py, #494): block 1's
+ * coinbase output (`funding`, "txid:vout", to a script no wallet imports) and the transaction that spent it. */
+export type HarnessSpend = { funding: string; spending_txid: string };
+
+export type Started = {
+  proc: ChildProcessWithoutNullStreams;
+  launchFile: string;
+  port: number;
+  workdir: string;
+  spend?: HarnessSpend;
+};
 
 /** The harness's regtest node mines its first 101 blocks to this public test address
  * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. */
 export const MINED_TO = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
 
-export async function startApp(): Promise<Started> {
+/** `withSpend`: the chain also holds a confirmed spend (`Started.spend`), and ends one block later. */
+export async function startApp(options: { withSpend?: boolean } = {}): Promise<Started> {
   if (!python) throw new Error("COINACCT_E2E_PYTHON is not set: run the E2E tests with `make e2e`");
   const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-"));
-  const proc = spawn(python, ["-m", "harness.app_under_test", workdir], {
+  const args = ["-m", "harness.app_under_test", workdir, ...(options.withSpend ? ["--with-spend"] : [])];
+  const proc = spawn(python, args, {
     cwd: join(root, "e2e"),
     env: {
       PATH: "/usr/bin:/bin",
@@ -35,9 +47,10 @@ export async function startApp(): Promise<Started> {
       lines.once("line", done);
       proc.once("exit", (code) => fail(new Error(`the harness exited (${code}) before the app served`)));
     });
-    const info = JSON.parse(line) as { launch_file?: string; port?: number; error?: string };
+    const info = JSON.parse(line) as { launch_file?: string; port?: number; error?: string; spend?: HarnessSpend };
     if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
-    return { proc, launchFile: info.launch_file, port: info.port, workdir };
+    if (options.withSpend && !info.spend) throw new Error(`the harness made no spend: ${line}`);
+    return { proc, launchFile: info.launch_file, port: info.port, workdir, spend: info.spend };
   } catch (error) {
     await stop({ proc, launchFile: "", port: 0, workdir }, false);
     throw error;

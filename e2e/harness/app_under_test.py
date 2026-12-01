@@ -3,9 +3,11 @@ and the real launcher against it, exactly as a user starts it but with `--no-bro
 network guard (`harness.net_guard`), which logs any non-loopback traffic to `<workdir>/net-guard.log`.
 
 Run as `python -m harness.app_under_test <workdir>` (with `e2e/` and `backend/` on PYTHONPATH). It
-prints one JSON line, `{"launch_file": "...", "port": N}`, once the app serves, then waits until
-the launcher exits (the spec quits it through the UI) and exits with the launcher's status. On
-SIGTERM it stops the launcher and the node. Synthetic regtest data only.
+prints one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `--with-spend`,
+also `"spend": {"funding": "txid:vout", "spending_txid": "..."}`: a confirmed spend on the chain for
+the graph to expand, from `harness.spend`), then waits until the launcher exits (the spec quits it
+through the UI) and exits with the launcher's status. On SIGTERM it stops the launcher and the node.
+Synthetic regtest data only.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from pathlib import Path
 from types import FrameType
 
 from harness.regtest import regtest_node
+from harness.spend import mine_with_spend
 
 E2E = Path(__file__).resolve().parents[1]
 BACKEND = E2E.parent / "backend"
@@ -33,12 +36,14 @@ def announce(info: dict[str, object]) -> None:
     sys.stdout.flush()
 
 
-def main(workdir: Path) -> int:
+def main(workdir: Path, *, with_spend: bool = False) -> int:
     workdir.mkdir(parents=True, exist_ok=True)
     data = workdir / "data"
     data.mkdir(mode=0o700)
     with regtest_node(workdir / "regtest") as node:
-        node.mine(101)
+        spend = mine_with_spend(node, 101) if with_spend else None
+        if spend is None:
+            node.mine(101)
         config = data / "config.toml"
         config.write_text(
             f'[rpc]\nhost = "127.0.0.1"\nport = {node.port}\n'
@@ -78,9 +83,20 @@ def main(workdir: Path) -> int:
             return 2
         launch_file = Path(match.group(1))
         port = URL.search(launch_file.read_text())
-        announce({"launch_file": str(launch_file), "port": int(port.group(1)) if port else None})
+        info: dict[str, object] = {
+            "launch_file": str(launch_file),
+            "port": int(port.group(1)) if port else None,
+        }
+        if spend is not None:
+            info["spend"] = {
+                "funding": f"{spend.funding_txid}:{spend.funding_vout}",
+                "spending_txid": spend.spending_txid,
+            }
+        announce(info)
         return launcher.wait()
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1])))
+    if sys.argv[2:] not in ([], ["--with-spend"]):
+        sys.exit("usage: python -m harness.app_under_test <workdir> [--with-spend]")
+    sys.exit(main(Path(sys.argv[1]), with_spend=sys.argv[2:] == ["--with-spend"]))
