@@ -347,6 +347,13 @@ def _same_part(columns: dict[str, str], part: dict[str, Any], row: dict[str, str
             assert row["basis"] == "" if value else row["basis"] != "", (part, row)
         elif not (key == "basis" and part.get("unknown_basis")):
             assert row[columns[key]] == _cell(key, value), (key, part, row)
+    # and a part's columns the JSON doesn't show for it are empty, but for its event's (shared with the
+    # movement's) and an allocated lot's `loss_from`, which the engine's lot takes from its received date
+    shown = {columns[key] for key in part} | {"event", "late_event"}
+    if row.get("part") == "allocated":
+        shown.add("loss_from")
+    for column in set(columns.values()) - shown:
+        assert row.get(column, "") == "", (column, part, row)
 
 
 def _every_json_field_has_a_column(trail: dict[str, Any], parts: list[list[list[str]]]) -> None:
@@ -378,11 +385,12 @@ def _every_json_field_has_a_column(trail: dict[str, Any], parts: list[list[list[
     late_header, *late_values = parts[4]
     late_rows = iter([dict(zip(late_header, v, strict=True)) for v in late_values])
     for warning in trail["late"]:
+        keys = [key for key in warning if key != "standing"]
+        assert {_LATE_COLUMNS[key] for key in keys} <= set(late_header)  # a key not named fails here
         for part in warning["standing"]:
             row = next(late_rows)
-            for key, value in warning.items():
-                if key != "standing":  # a key not named in the map fails here
-                    assert row[_LATE_COLUMNS[key]] == _cell(key, value), (key, warning, row)
+            for key in keys:
+                assert row[_LATE_COLUMNS[key]] == _cell(key, warning[key]), (key, warning, row)
             _same_part(_STANDING_COLUMNS, part, row)
     assert next(late_rows, None) is None
 

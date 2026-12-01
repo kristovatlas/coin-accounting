@@ -36,7 +36,36 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
     moved = engine.LateIdentification(
         "10", AT, (engine.Moved("10", "1", "1@10", "4", 20, D("0.20"), date(2024, 1, 2), 1, ("5", "6")),)
     )
-    header, *rows = _rows((sold, given, unknown, moved))
+    # an inherited gift lot sold, with each of its Form 8949 inputs and a fee carry set, so no column
+    # can stand in for another
+    donated = engine.LateIdentification(
+        "11",
+        AT,
+        (
+            engine.Allocation(
+                "11",
+                "5",
+                30,
+                D("6.00"),
+                D("2.00"),
+                date(2023, 5, 6),
+                date(2025, 4, 1),
+                True,
+                rule="donor",
+                lot_basis=D("7.00"),
+                lot_loss_basis=D("4.00"),
+                inherited=True,
+                bought=False,
+                carried_fee=2,
+                carried_from=("x", "y"),
+            ),
+            # and a lot bought in the sale's own account
+            engine.Allocation(
+                "11", "6", 10, D("1.00"), D("0.50"), date(2025, 1, 6), date(2025, 4, 1), False, bought=True
+            ),
+        ),
+    )
+    header, *rows = _rows((sold, given, unknown, moved, donated))
     assert header[:4] == ["late_event", "identified_at", "replayed", "standing_part"]
     assert header[-7:] == [
         "lot_basis",
@@ -89,6 +118,14 @@ def test_each_kind_of_standing_part_and_whether_it_was_replayed_adr0040() -> Non
             *("10", AT.isoformat(), "yes", "moved", "1", "1@10", "20", "0.20", "2024-01-02", "", "4"),
             *([""] * 7),
             *("1", "5;6", ""),
+        ],
+        [
+            *("11", AT.isoformat(), "yes", "allocation", "5", "", "30", "6.00", "2023-05-06", "2.00", ""),
+            *("2025-04-01", "long", "donor", "7.00", "4.00", "yes", "no", "2", "x;y", ""),
+        ],
+        [
+            *("11", AT.isoformat(), "yes", "allocation", "6", "", "10", "1.00", "2025-01-06", "0.50", ""),
+            *("2025-04-01", "short", "cost", "", "", "no", "yes", "0", "", ""),
         ],
     ]
 
