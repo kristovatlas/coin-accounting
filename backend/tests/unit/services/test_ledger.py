@@ -21,6 +21,7 @@ from coinacct.services import chain_sync, imports
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
     DEFAULT_CONFIRMATIONS,
+    Check,
     Ledger,
     Run,
     Traced,
@@ -1919,6 +1920,68 @@ def test_a_link_an_unplaced_copy_already_contradicts_is_a_bad_link_527(
     arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, at, sats, D("10.00"), txid=txid), at=AT)
     tr.add_link(conn, arrival, tr.Link(h(1), 0, sats), at=AT)
     assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
+
+
+def _waiting_copy(conn: sqlite3.Connection, chain: Chain, whole: bool, *outputs: TxOut) -> None:
+    """Tx 1 paying `outputs`, cached before a sync placed it (`whole`) or completed it."""
+    when = SPENT - timedelta(minutes=30)
+    if whole:
+        chain.tx(
+            h(1), 140, when, ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),), outputs, position=-1
+        )
+        return
+    partial = Tx(
+        h(1),
+        h(10_140),
+        Chain.TIP_HEIGHT - 140 + 1,
+        int(when.timestamp()),
+        (TxIn(Outpoint(h(99), 0), 0),),
+        outputs,
+    )
+    assert not partial.whole
+    cc.put_tx(conn, partial, 140, chain.tip)
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
+@pytest.mark.parametrize(("second_sats", "expected"), [(400, "bad_link"), (200, "no_transaction")])
+def test_links_that_overfill_an_output_together_are_a_bad_link_before_a_sync_534(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool, second_sats: int, expected: Check
+) -> None:
+    """Two buys' links on one 600-sat output each fit, but 400 and 400 claim 800 together: the copy shows
+    it before a sync completes or places it, so both block as `bad_link` now, not `no_transaction`
+    (#534). Links that fit together, 400 and 200, still wait for the sync."""
+    conn, ledger = db
+    _waiting_copy(conn, chain, whole, TxOut(600, WALLET_SCRIPT, KEYHASH))
+    first = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 400, D("10.00")), at=AT)
+    second = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, second_sats, D("5.00")), at=AT)
+    tr.add_link(conn, first, tr.Link(h(1), 0, 400), at=AT)
+    tr.add_link(conn, second, tr.Link(h(1), 0, second_sats), at=AT)
+    assert ledger.run().unchecked == (Unchecked(first, expected), Unchecked(second, expected))
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["unplaced", "partial"])
+@pytest.mark.parametrize("buys", [2, 1])
+def test_links_to_identical_outputs_are_identical_outputs_before_a_sync_534(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool, buys: int
+) -> None:
+    """Two buys linked to two outputs of one transaction with the same value and script: the canonical
+    order can't tell them apart (ADR 0041 §3), and the copy shows it before a sync completes or places
+    it, so both block as `identical_outputs` now (#534). One buy linking both is one lot, and waits."""
+    conn, ledger = db
+    _waiting_copy(conn, chain, whole, TxOut(500, WALLET_SCRIPT, KEYHASH), TxOut(500, WALLET_SCRIPT, KEYHASH))
+    if buys == 2:
+        named = [
+            ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 500, D("10.00")), at=AT) for _ in range(2)
+        ]
+        for vout, arrival in enumerate(named):
+            tr.add_link(conn, arrival, tr.Link(h(1), vout, 500), at=AT)
+        reason: Check = "identical_outputs"
+    else:
+        named = [ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 1_000, D("20.00")), at=AT)]
+        for vout in (0, 1):
+            tr.add_link(conn, named[0], tr.Link(h(1), vout, 500), at=AT)
+        reason = "no_transaction"
+    assert ledger.run().unchecked == tuple(Unchecked(i, reason) for i in named)
 
 
 def test_a_date_change_is_judged_in_the_users_zone_adr0046(

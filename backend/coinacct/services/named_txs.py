@@ -46,9 +46,9 @@ of every chain sync (`services.chain_sync.sync`), caches the rest of what the le
   skipped (`not_found`), and so is one whose reply couldn't be read or is over a budget, or that the
   user DB refuses to cache (a cached copy that can't change, a height it won't take): `refused`.
   The ledger then blocks the event, or the arrival its link names, as `no_transaction`, unless what is
-  cached already shows the link wrong (`bad_link`, #527). A node that fails, is syncing or garbles its
-  tip, a cancel, a busy user DB, or one that refuses a read (a `DbError`, or a raw SQLite error,
-  logged by its SQLite code name) stops the step. Every one is
+  known already shows the link wrong (`bad_link`, #527), across events too (#534). A node that fails, is
+  syncing or garbles its tip, a cancel, a busy user DB, or one that refuses a read (a `DbError`, or a raw
+  SQLite error, logged by its SQLite code name) stops the step. Every one is
   logged by its class name only, never the node's or SQLite's text, which can name the user's
   transactions (T-201, T-403). The step never fails the sync: confirmed progress is kept, and the next
   sync goes on.

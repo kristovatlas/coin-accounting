@@ -451,7 +451,12 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
       or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or the
       node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
       wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
-      is traced: if its wallet stays out of tracing, the link may stand, so it waits."""
+      is traced: if its wallet stays out of tracing, the link may stand, so it waits.
+    This judges one event's links. `traced_wallets` then judges a waiting link against every other
+    link to the same copy, so what is known already contradicts it across events too (#534): links that
+    together claim more of an output than it holds are `bad_link`, and links to identical outputs
+    `identical_outputs` (`_overfilled`, `_identical`). A link to a coin already spent is the engine's,
+    once the copy is placed, since only then is it known which came first."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -534,25 +539,12 @@ def traced_wallets(
     spent_txs = {tx.txid for tx in spends.values()} | {
         u.tx.txid for k, u in unnamed.items() if k in order.received
     }
-    arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
-    for event_id, held in sorted(links.items()):
-        e = by_id[event_id]
-        wallet = e.account if e.kind in ACQUISITIONS else e.to
-        if wallet is not None and wallet in chain.other_method:  # an untraced method: its arrivals block too
-            unchecked.append(Unchecked(event_id, "other_method"))
-            continue
-        if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
-            continue
-        tx = _linked(chain, held[0].link.txid) if held else None
-        # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
-        checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
-        if tx is None or checked is None:
-            # a link the next sync can still settle says so, as a spend does, so a correct link isn't
-            # taken for a wrong one (#527)
-            unchecked.append(Unchecked(event_id, _link_block(chain, held, e, wallet)))
-            continue
-        arrivals[event_id] = (tx, held, checked)
-    same = _identical({i: (tx, held) for i, (tx, held, _) in arrivals.items()}, by_id)
+    arrivals, waiting = _arrivals(
+        links, by_id, chain, left_out=left_out, spent_txs=spent_txs, unchecked=unchecked
+    )
+    known = {**{i: (tx, held) for i, (tx, held, _) in arrivals.items()}, **waiting}
+    same = _identical(known, by_id)
+    unchecked.extend(_waiting(waiting, known, same))
     coins: dict[int, tuple[Coin, ...]] = {}
     for event_id, (tx, _, checked) in arrivals.items():
         if event_id in same:
@@ -1468,6 +1460,79 @@ def _identical(
         named = set().union(*by_vout.values())
         if len(named) > 1 or by_id[min(named)].kind not in ACQUISITIONS:
             out |= named
+    return out
+
+
+def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what the run left out
+    links: Mapping[int, Sequence[Linked]],
+    by_id: Mapping[int, events.Event],
+    chain: Chain,
+    *,
+    left_out: set[int],
+    spent_txs: set[str],
+    unchecked: list[Blocked],
+) -> tuple[dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]], dict[int, tuple[Tx, Sequence[Linked]]]]:
+    """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a
+    sync may still settle (`waiting`, with their one cached copy), which the caller judges across events
+    (#534). Every other left-out link blocks here (`_link_block`)."""
+    arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
+    waiting: dict[int, tuple[Tx, Sequence[Linked]]] = {}
+    for event_id, held in sorted(links.items()):
+        e = by_id[event_id]
+        wallet = e.account if e.kind in ACQUISITIONS else e.to
+        if wallet is not None and wallet in chain.other_method:  # an untraced method: its arrivals block too
+            unchecked.append(Unchecked(event_id, "other_method"))
+            continue
+        if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
+            continue
+        tx = _linked(chain, held[0].link.txid) if held else None
+        # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
+        checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
+        if tx is None or checked is None:
+            # a link the next sync can still settle says so, as a spend does, so a correct link isn't
+            # taken for a wrong one (#527)
+            reason = _link_block(chain, held, e, wallet)
+            copies = chain.txs.get(held[0].link.txid, ()) if held else ()
+            if reason == "no_transaction" and len(copies) == 1:  # its one copy's outputs are known
+                waiting[event_id] = (copies[0], held)
+            else:
+                unchecked.append(Unchecked(event_id, reason))
+            continue
+        arrivals[event_id] = (tx, held, checked)
+    return arrivals, waiting
+
+
+def _waiting(
+    waiting: Mapping[int, tuple[Tx, Sequence[Linked]]],
+    known: Mapping[int, tuple[Tx, Sequence[Linked]]],
+    same: set[int],
+) -> list[Unchecked]:
+    """The links waiting for a sync, judged against every link to the same copy (#534): what is known
+    already contradicts them across events (`bad_link`: they over-fill an output with others;
+    `identical_outputs`), or they still wait (`no_transaction`)."""
+    over = _overfilled(known)
+    return [
+        Unchecked(i, "bad_link" if i in over else "identical_outputs" if i in same else "no_transaction")
+        for i in sorted(waiting)
+    ]
+
+
+def _overfilled(arrivals: Mapping[int, tuple[Tx, Sequence[Linked]]]) -> set[int]:
+    """The arrivals whose links, across events, claim more sats of an output than it holds (ADR 0041 §1):
+    the engine blocks the link that over-fills it once the copy is placed, so a link waiting for a sync
+    that already over-fills it with others is `bad_link` at once (#534). The caller checked each vout is
+    its transaction's."""
+    claimed: dict[tuple[str, int], int] = {}
+    named: dict[tuple[str, int], set[int]] = {}
+    for event_id, (tx, held) in arrivals.items():
+        for h in held:
+            claimed[tx.txid, h.link.vout] = claimed.get((tx.txid, h.link.vout), 0) + h.link.sats
+            named.setdefault((tx.txid, h.link.vout), set()).add(event_id)
+    out: set[int] = set()
+    for (txid, vout), sats in claimed.items():
+        tx = arrivals[min(named[txid, vout])][0]
+        if sats > tx.outputs[vout].sats:
+            out |= named[txid, vout]
     return out
 
 
