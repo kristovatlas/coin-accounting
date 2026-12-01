@@ -91,7 +91,7 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "arrival_order" && otherTxid !== undefined)
     return `Event ${event} is recorded after its coin's block time, so it must run just before the coin, but that would change its order with transaction ${otherTxid}, which touches one of its accounts. Correct its timestamp (or a block-time override), or unlink it.`;
   if (reason === "arrival_date")
-    return `Event ${event} is recorded after its coin's block time, on a later date, so it can't run before the coin as a linked arrival must. Correct its timestamp to the date of the coin's block (or the block-time override), or unlink it.`;
+    return `Event ${event} is recorded at or after its coin's block time, but on another date than the coin's (its block time's, or your block-time override's), so it can't run just before the coin as a linked arrival must. Under Coin tracing, set a block-time override within two hours of the block's time that puts the coin on the event's date (in your time zone; the override is entered in UTC), or change or withdraw the one it has; correct the event's timestamp if it is wrong; or unlink it.`;
   if (reason === "no_txid")
     return `Event ${event} spends from a coin-traced wallet but names no transaction. Remove the event and add it again with its transaction ID (events can't be edited yet).`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");

@@ -1,7 +1,8 @@
 """ADR 0046 §3's move: an allowed linked arrival recorded after its coin's block time runs just before
 its coin's transaction, with its own tax date and the earlier of its two times as its recorded time;
-it blocks where its tax date is later than its coin's, or the move would reorder it against another
-event of its accounts (THREAT_MODEL T-508, T-501)."""
+it blocks where its tax date isn't its coin's start's (a later one, §3; an earlier one under a later
+override across midnight, #486), or the move would reorder it against another event of its accounts
+(THREAT_MODEL T-508, T-501)."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -486,3 +488,32 @@ def test_a_bad_link_across_midnight_blocks_as_a_bad_link_not_a_date(
     unchecked = ledger.run().unchecked
     assert Unchecked(out, "bad_link") in unchecked
     assert Unchecked(out, "arrival_date") not in unchecked
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo"])
+def test_an_arrival_dated_before_its_coins_overridden_start_blocks_486(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, zone: str
+) -> None:
+    """The coin's block is at 23:30 local, the user's override at 00:30 the next day, the withdrawal
+    recorded at 23:45: moved to its coin's start it would run after another exchange's buy at 00:15, a
+    date earlier, out of date order, which the engine refuses for the whole run. So it blocks as
+    `arrival_date` (ADR 0046 §3 names the later date; #486 keeps the earlier one too), leaving only its
+    wallet out: the other buy still runs."""
+    conn, ledger = db
+    settings.set_time_zone(conn, zone)
+    block = datetime(2025, 3, 1, 23, 30, tzinfo=ZoneInfo(zone)).astimezone(UTC)
+    _funded(chain, block)
+    override = bt.set_block_time(conn, h(1), block + timedelta(hours=1), made_at=AT)
+    _, out, _ = _withdrawal(chain, block + timedelta(minutes=15))
+    other = ac.add_tax_account(conn, "Other", "custodial", entity_id=ac.add_entity(conn, "Other", "exchange"))
+    buy = ev.add_event(conn, ev.Event("buy", other, block + timedelta(minutes=45), 1_000, D("10.00")), at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(out, "arrival_date"),)
+    assert wallet_txs(run) == []
+    assert str(buy) in {e.id for e in run.inputs}
+    bt.withdraw_block_time(conn, override, at=AT)  # the text's remedy: the arrival moves, takes its coin
+    run = ledger.run()
+    assert (run.unchecked, run.blocking) == ((), ())
+    (moved,) = [e for e in run.inputs if isinstance(e, Transfer) and e.id == str(out)]
+    assert (moved.at, moved.raw_at) == (block, block)
+    assert [c.outpoint for c in run.result.coins] == [f"{h(1)}:0"]
