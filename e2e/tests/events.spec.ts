@@ -83,10 +83,11 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await page.locator("#event-add").click();
     await expect(page.locator("#events-error")).toHaveText("A transaction id is 64 hex characters.");
     await expect(rows).toHaveCount(1);
-    // the form's own check, not only the API's: 64 characters that aren't hex, and 63 or 65 hex ones (#515).
-    // Before each, a good txid with an over-long source shows another refusal, so each is seen afresh.
-    for (const bad of ["g".repeat(64), "a".repeat(63), "a".repeat(65)]) {
-      await page.locator("#event-txid").fill("ef".repeat(32));
+    // the form's own check, not only the API's: 64 characters with one that isn't hex (last or first), and 63
+    // or 65 hex ones (#515). Before each, a good txid with an over-long source shows another refusal, so each
+    // is seen afresh.
+    for (const bad of [`${"ab".repeat(31)}ag`, `g${"a".repeat(63)}`, "a".repeat(63), "a".repeat(65)]) {
+      await page.locator("#event-txid").fill("ef".repeat(32)); // synthetic
       await page.locator("#event-valuation-source").fill("x".repeat(201));
       await page.locator("#event-add").click();
       await expect(page.locator("#events-error")).toHaveText("Keep the valuation source to 200 characters or fewer.");
@@ -128,6 +129,7 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
       ["spend", spendTxid, astral],
       ["gift_out", giftTxid, null],
     ]);
+    await expect(rows.filter({ hasText: "Gift given" }).locator(".txid")).toHaveText(giftTxid);
     await expect(rows.filter({ hasText: "Spend" }).locator(".choose")).toHaveCount(0);
     for (const kind of ["Gift given", "Spend", "Buy (exchange)"]) {
       await rows.filter({ hasText: kind }).locator(".remove").click();
