@@ -43,12 +43,13 @@ export PYTEST_DISABLE_PLUGIN_AUTOLOAD := 1
 # The pinned Python's tree is verified file by file, bytecode included; don't write into it.
 export PYTHONDONTWRITEBYTECODE := 1
 
-# PKG/DEV/WORKSPACE/BASE reach recipes only as environment variables and are validated or
+# PKG/DEV/WORKSPACE/BASE/MUTANTS reach recipes only as environment variables and are validated or
 # quoted there, never pasted into shell text (no injection).
 export PKG
 export DEV
 export WORKSPACE
 export BASE
+export MUTANTS
 # A package spec must be name@version (JS) or name==version (Python), nothing else.
 PKG_RE := ^(@[a-z0-9._-]+/)?[A-Za-z0-9._-]+(@|==)[A-Za-z0-9.+_-]+$$
 
@@ -221,6 +222,26 @@ test: require-toolchain ## Run the backend tests with coverage (socket guard on;
 	    "$(ROOT)/.venv/bin/python" -m coverage report --include="backend/coinacct/$$m/*" --fail-under=$(COV_FLOOR_STRICT) || exit 1; \
 	  fi; \
 	done
+
+.PHONY: mutation
+mutation: require-toolchain ## Mutation-test tax/ and doxx/ with mutmut (ENGINEERING §3.4; config in backend/setup.cfg). Limit a run: MUTANTS='coinacct.tax.engine.* coinacct.doxx.cospend.*'
+	@[ -x "$(ROOT)/.venv/bin/mutmut" ] || { echo "mutmut isn't installed: run 'make bootstrap' (the dev group)." >&2; exit 1; }
+	@# The integration tests run too (§3.4: unit and integration tests); they need the regtest bitcoind.
+	@"$(SYS_PYTHON)" scripts/toolchain.py verify bitcoind >/dev/null || { echo "Run 'make test-tools' first: the integration tests need the pinned regtest bitcoind." >&2; exit 1; }
+	@# MUTANTS is a space-separated list of mutmut name patterns: module-name characters and `*`
+	@# only, so no word can be a mutmut option. Checked here as well as by the agent guard, which
+	@# sees only the make command line (an exported MUTANTS would bypass it).
+	@set -f; for w in $$MUTANTS; do case "$$w" in *[!A-Za-z0-9._*]*|"") echo "MUTANTS: each pattern may hold only letters, digits, '.', '_' and '*'" >&2; exit 1;; esac; done
+	@# mutmut re-tests a mutant only when its function changes, not when the tests do, so a kept
+	@# mutants/ could report stale kills or survivors: every run starts fresh (gitignored).
+	rm -rf "$(ROOT)/backend/mutants"
+	@# mutmut runs from backend/, so mutant names match the modules the tests import (see
+	@# backend/setup.cfg). PYTHONPATH adds only e2e/ (the regtest harness, never mutated): never
+	@# backend/, which would put the unmutated code back on the path.
+	@# `set -f` (here and in the check): the patterns are mutant names, not file names, so the shell
+	@# mustn't glob them; the check sees exactly the words mutmut gets.
+	set -f; cd "$(ROOT)/backend" && PYTHONPATH="$(ROOT)/e2e" "$(ROOT)/.venv/bin/mutmut" run $$MUTANTS
+	cd "$(ROOT)/backend" && "$(ROOT)/.venv/bin/mutmut" results
 
 .PHONY: lint
 lint: require-toolchain ## Lint, format check and strict typing for the backend and test harness (ruff, mypy --strict)

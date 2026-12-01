@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 
@@ -16,6 +15,7 @@ from coinacct.api.app import create_app
 from coinacct.api.security import CSP, MAX_BODY_BYTES, ASGIApp
 from coinacct.api.session import ALREADY_CLAIMED, MAX_LOGGED_REFUSALS, Sessions
 from coinacct.services.startup import NodeStatus
+from tests.paths import repo_root
 
 from .asgi import HOST, PORT, Reply, call
 
@@ -129,7 +129,7 @@ def test_every_response_has_the_security_headers(world: World, method: str, path
 def test_the_csp_is_the_strict_one_t104() -> None:
     # Pinned in full and to THREAT_MODEL's T-104 text, so a widened source (img-src *, style-src https:)
     # or a change to either side alone fails.
-    threat_model = (Path(__file__).parents[4] / "docs" / "THREAT_MODEL.md").read_text()
+    threat_model = (repo_root() / "docs" / "THREAT_MODEL.md").read_text()
     t104 = next(line for line in threat_model.splitlines() if line.startswith("| T-104 |"))
     assert f"Strict CSP: `{CSP}`" in t104
     assert CSP == (

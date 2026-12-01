@@ -323,11 +323,12 @@ def test_an_arrival_recorded_between_an_earlier_override_and_the_block_time_isnt
     assert (kept.at, kept.raw_at) == (at, None)
 
 
-def test_a_move_onto_a_coin_with_an_earlier_override_is_recorded_no_later_than_it_runs_adr0046(
+def test_a_move_onto_a_coin_with_an_earlier_override_is_recorded_at_the_block_time_adr0046(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """With the coin's block time overridden an hour earlier, the moved withdrawal runs at the override;
-    its recorded time is the override too, never after its moment, so the run doesn't refuse it."""
+    """With the coin's block time overridden an hour earlier, the moved withdrawal runs at the override,
+    but is recorded at the earlier of its own time and the block time (§3), not at the override, so a
+    choice made between the two isn't late (§6, #485); the engine allows it."""
     conn, ledger = db
     _funded(chain)
     override = FUNDED - timedelta(hours=1)
@@ -337,7 +338,7 @@ def test_a_move_onto_a_coin_with_an_earlier_override_is_recorded_no_later_than_i
     run = ledger.run()
     assert run.unchecked == ()
     (moved,) = [e for e in run.inputs if isinstance(e, Transfer) and e.id == str(out)]
-    assert (moved.at, moved.raw_at) == (override, override)
+    assert (moved.at, moved.raw_at) == (override, FUNDED)
 
 
 def test_a_received_coin_of_the_arrivals_own_transaction_doesnt_stop_the_move_adr0046(

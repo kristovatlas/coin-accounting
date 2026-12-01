@@ -93,9 +93,9 @@ run (THREAT_MODEL T-501, T-507, T-508).
     positioned, or not paying what the sync recorded), one below the confirmation threshold (ADR 0041 §5), a
     wallet with a method tracing doesn't support (§3), two identical outputs to the wallet, or a crossing
     (of its own wallet's events only) or date change blocks (`UncheckedCoin`), and the wallet is left out. A
-    provably unspendable output is burned, never a coin. Not yet checked: that the chain sync's scan reaches
-    the reference tip for every script of the wallet; a coin in a range not scanned yet isn't seen until it
-    is (#465).
+    provably unspendable output is burned, never a coin. A wallet with a script the chain sync hasn't
+    scanned through the reference tip blocks too, so a coin in a range not scanned yet is never silently
+    missing (`_unscanned`, `scan_incomplete`; ADR 0048, #465).
 
   - **wallet transactions no stored event names** (§2, `_unnamed`): a consolidation, or an unrecorded
     spend, goes to the engine as a wallet transaction with no leaving event.
@@ -117,7 +117,7 @@ from zoneinfo import ZoneInfo
 
 from coinacct.chain.mempool import MempoolView
 from coinacct.domain.chain import Outpoint, Tx, TxOut
-from coinacct.services.imports import ImportRefused, db_errors
+from coinacct.services.imports import ImportRefused, db_errors, scanned_scripts
 from coinacct.storage import accounts, block_times, chain_cache, events, settings, tracing
 from coinacct.storage.db import Connection, DbBusy, DbError
 from coinacct.storage.events import ACQUISITIONS, DISPOSALS, Choice, Stored
@@ -347,11 +347,14 @@ class UncheckedWallet:
     T-205): no mempool pass holds yet, or the last one didn't cover one of its scripts (a busy script
     over the limit, a pass the node refused or garbled, or a script added since), so a spend or receipt
     below the threshold could be missed. A later sync's pass clears it, once every script is covered and
-    under the limit; a busy script's stays until its transactions confirm. The account isn't traced in
-    this run."""
+    under the limit; a busy script's stays until its transactions confirm. `scan_incomplete` (#465,
+    T-210): the chain sync hasn't scanned one of its scripts through the reference tip (the first sync,
+    a new address, a grown descriptor window, or a catch-up under way), so a coin it received could be
+    missing from its holdings and pool draws; the sync clears it once it finishes. The account isn't
+    traced in this run."""
 
     account: int
-    reason: Literal["mempool_unchecked"] = "mempool_unchecked"
+    reason: Literal["mempool_unchecked", "scan_incomplete"] = "mempool_unchecked"
 
 
 Blocked = Unchecked | UncheckedCoin | UncheckedWallet
@@ -436,6 +439,9 @@ class Chain:
     receipts: Sequence[Receipt] = ()  # every output the chain sync saw paying a self-custody script
     spendings: Sequence[Spending] = ()  # every coin of a self-custody script the chain sync saw spent
     mempool: MempoolView | None = None  # the last mempool pass a sync finished; None: none known yet
+    # the self-custody scripts the chain sync hasn't scanned through the reference tip (#465, T-210):
+    # every owned script outside `imports.scanned_scripts`, from the run's own snapshot
+    unscanned: frozenset[str] = frozenset()
     # the user's block time overrides that hold, by txid (ADR 0046 §6)
     overrides: Mapping[str, block_times.BlockTime] = field(default_factory=dict)
     # the user's time zone, for a chain event's tax date and the date check (ADR 0046 §1): required, so
@@ -455,6 +461,7 @@ def traced_wallets(
     unchecked: list[Blocked] = []
     spends, left_out = _spends(stored, chain, unchecked)
     blocks = _Blocks(unchecked, left_out)
+    _unscanned(chain, frozenset(starts), blocks)
     _unconfirmed(chain, frozenset(starts), blocks)
     # first: a transaction spending the wallet's coins blocks as such (`spends`), not as a receipt
     unnamed = _unnamed(chain, stored, frozenset(starts), blocks)
@@ -770,6 +777,15 @@ def _unnamed(
             continue
         out[f"{UNNAMED}{txid}"] = _Unnamed(account, tx)
     return out
+
+
+def _unscanned(chain: Chain, started: frozenset[int], blocks: _Blocks) -> None:
+    """A traced wallet with a script the chain sync hasn't scanned through the reference tip blocks
+    (`UncheckedWallet`, `scan_incomplete`; #465, T-210), online or offline: a coin it received in the
+    range not scanned yet would be missing. Traced as in `_unconfirmed`."""
+    traced = (started | chain.other_method) & chain.self_custody
+    for account in sorted({a for s, a in chain.owners.items() if a in traced and s in chain.unscanned}):
+        blocks.add(UncheckedWallet(account, "scan_incomplete"), account)
 
 
 def _unconfirmed(chain: Chain, started: frozenset[int], blocks: _Blocks) -> None:
@@ -1552,10 +1568,12 @@ def engine_events(
         # the recorded time a choice is judged against: the block time, whatever the override, so an
         # override never makes a late choice look on time, nor an on-time one late (ADR 0046 §2, §6)
         raw_at = None if place is None else place.block_time
-        if s.id in moved:  # a moved arrival runs at its coin's start; recorded at the earlier time (§3)
-            # never after its moment, which an earlier override of its coin's block time sets (§6)
+        # a moved arrival runs at its coin's start, recorded at the earlier of the exchange's time and the
+        # block time, whatever an override says (§3, §6: an override never makes an on-time choice late;
+        # the engine allows it, #485)
+        if s.id in moved:
             moment = moved[s.id].start
-            raw_at = min(e.at, moved[s.id].block_time, moment)
+            raw_at = min(e.at, moved[s.id].block_time)
         ident, account = str(s.id), str(e.account)
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
@@ -1659,6 +1677,9 @@ class Run:
     reorged_txids: tuple[str, ...] = ()
     # every block time override that holds, applied or stale, as stored (ADR 0046 §6; T-503: in the hash)
     overrides: tuple[block_times.BlockTime, ...] = ()
+    # coin tracing's change log, as stored: tracking starts, links and the whole-wallet FIFO setting, with
+    # their edits, removals and times (ADR 0041 §5; T-503: in the hash)
+    tracing_log: tuple[tracing.Logged, ...] = ()
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1730,6 +1751,10 @@ class Ledger:
                 except settings.SettingsError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
                 traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone, mempool)
+                try:
+                    logged = tracing.history(reader)
+                except tracing.TracingError as e:  # its fixed message names the remedy (T-408)
+                    raise ImportRefused(str(e)) from None
                 reader.execute("COMMIT")
             finally:
                 reader.close()
@@ -1771,6 +1796,7 @@ class Ledger:
                 confirmations,
                 unnamed,
                 traced.overrides,
+                logged,
             )
 
 
@@ -1809,6 +1835,7 @@ def _read_wallets(  # noqa: PLR0913, PLR0917 - the snapshot, what it holds, the 
         starts = tracing.tracking_starts(reader)
         overrides = {o.txid: o for o in block_times.holding(reader)}
         links = tracing.all_links(reader, stored)
+        scanned = scanned_scripts(reader)
         owners = {
             a.script_hex: a.tax_account_id for a in accounts.addresses(reader) if a.tax_account_id is not None
         }
@@ -1860,6 +1887,7 @@ def _read_wallets(  # noqa: PLR0913, PLR0917 - the snapshot, what it holds, the 
             receipts,
             spendings,
             mempool,
+            frozenset(owners) - scanned,
             overrides,
             zone=zone,
         ),

@@ -474,7 +474,7 @@ export type Blocking =
   | { kind: "unknown_basis"; lot: string }
   // a wallet with no tracking start, or whose unconfirmed transactions the last mempool pass couldn't
   // check, names its account; every other untraced block, its event (ADR 0041)
-  | { kind: "untraced"; account: number; reason: "no_tracking_start" | "mempool_unchecked" }
+  | { kind: "untraced"; account: number; reason: "no_tracking_start" | "mempool_unchecked" | "scan_incomplete" }
   // a chain-order or date block also names the other event (ADR 0046 §1)
   | { kind: "untraced"; event: number; reason: string; other?: number; other_txid?: string }
   // a transaction from outside paying a traced wallet coins the run can't pass (ADR 0041 §4)
@@ -651,3 +651,30 @@ export async function downloadExport(session: string, which: ExportWhich, year: 
   const name = EXPORT_NAME.exec(response.headers.get("Content-Disposition") ?? "")?.[1] ?? `export.${format}`;
   return { name, blob: await response.blob() };
 }
+
+// --- Coin tracing (ADR 0041, ADR 0046 §6; the routes in backend/coinacct/api/app.py) --------------
+// A txid travels only in a body or a response, never in a URL (T-105); an event id is opaque.
+
+export type TrackingStart = { account: number; start: string; entered_at: string };
+export const getTrackingStarts = (session: string) =>
+  call<{ tracking_starts: TrackingStart[] }>(session, "GET", "/api/tracking-starts");
+export const setTrackingStart = (session: string, account: number, start: string) =>
+  call<{ account: number }>(session, "POST", "/api/tracking-starts", { account, start });
+export const clearTrackingStart = (session: string, account: number) =>
+  call<{ account: number }>(session, "POST", "/api/tracking-starts/clear", { account });
+
+export type EventLink = { txid: string; vout: number; sats: number; source: string; linked_at: string };
+export const getLinks = (session: string, eventId: number) =>
+  call<{ id: number; links: EventLink[] }>(session, "GET", `/api/events/links?event_id=${eventId}`);
+export const addLink = (session: string, eventId: number, txid: string, vout: number, sats: number) =>
+  call<{ id: number }>(session, "POST", "/api/events/links", { id: eventId, txid, vout, sats });
+export const removeLink = (session: string, eventId: number, txid: string, vout: number) =>
+  call<{ id: number }>(session, "POST", "/api/events/links/remove", { id: eventId, txid, vout });
+
+export type BlockTime = { id: number; txid: string; blockhash: string; at: string; made_at: string };
+export const getBlockTimes = (session: string) =>
+  call<{ block_times: BlockTime[] }>(session, "GET", "/api/block-times");
+export const setBlockTime = (session: string, txid: string, at: string) =>
+  call<{ id: number }>(session, "POST", "/api/block-times", { txid, at });
+export const withdrawBlockTime = (session: string, id: number) =>
+  call<{ id: number }>(session, "POST", "/api/block-times/withdraw", { id });

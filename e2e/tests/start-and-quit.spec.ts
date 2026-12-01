@@ -1,40 +1,11 @@
 // The first user flow (M0.3): start the app against a regtest node, open the launch file as the
-// browser would, see the node's status, and quit. Any CSP violation fails the test (ENGINEERING §3.1).
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
+// browser would, see the node's status, and quit. Any CSP violation fails the test (ENGINEERING §3.1), and
+// so does anything the network guard logged, the in-app Quit's shutdown included (#494).
 import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-const python = process.env.COINACCT_E2E_PYTHON;
-const root = resolve(__dirname, "..", "..");
-
-type Started = { proc: ChildProcessWithoutNullStreams; launchFile: string; port: number };
-
-async function startApp(): Promise<Started> {
-  if (!python) throw new Error("COINACCT_E2E_PYTHON is not set: run the E2E tests with `make e2e`");
-  const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-"));
-  const proc = spawn(python, ["-m", "harness.app_under_test", workdir], {
-    cwd: join(root, "e2e"),
-    env: {
-      PATH: "/usr/bin:/bin",
-      HOME: workdir,
-      PYTHONPATH: [join(root, "e2e"), join(root, "backend")].join(":"),
-      PYTHONDONTWRITEBYTECODE: "1", // the pinned Python's tree is verified file by file (Makefile)
-    },
-  });
-  const line: string = await new Promise((done, fail) => {
-    const lines = createInterface({ input: proc.stdout });
-    lines.once("line", done);
-    proc.once("exit", (code) => fail(new Error(`the harness exited (${code}) before the app served`)));
-  });
-  const info = JSON.parse(line) as { launch_file?: string; port?: number; error?: string };
-  if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
-  return { proc, launchFile: info.launch_file, port: info.port };
-}
+import { startApp, stop } from "./app";
 
 test("the app starts online, shows the node's status and quits cleanly", async ({ page }) => {
   const violations: string[] = [];
@@ -70,7 +41,7 @@ test("the app starts online, shows the node's status and quits cleanly", async (
     await expect(page.locator("#status")).toHaveText("Coin Accounting has stopped. You can close this tab.");
     expect(await exited).toBe(0);
   } finally {
-    if (app.proc.exitCode === null) app.proc.kill("SIGTERM");
+    await stop(app); // after Quit: checks the network guard's log, shutdown included (#494), and removes the workdir
   }
   expect(violations).toEqual([]);
 });
