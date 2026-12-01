@@ -63,7 +63,7 @@ run (THREAT_MODEL T-501, T-507, T-508).
     a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
     the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
     links are left out and it blocks (`bad_link`; `no_transaction` while a sync can still settle it,
-    `_link_block`, #527): its lots stay in the wallet's pool, so spending
+    `_link_check`, #527): its lots stay in the wallet's pool, so spending
     the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
     transaction with the same value and script (`identical_outputs`, §3), whichever events link them:
     the canonical order can't tell them apart, and the lots they'd get may differ. A single
@@ -268,7 +268,7 @@ class Unchecked:
     """Blocking: what the ledger's own checks of the chain data found (ADR 0041 §1, §3, §5; T-207),
     naming the stored event. `bad_link`: its links were left out (`traced_wallets`), since the chain
     contradicts them or no sync can settle them; while the next sync still can (their transaction isn't
-    cached, whole or placed yet), it is `no_transaction` instead, as for a spend (#527, `_link_block`).
+    cached, whole or placed yet), it is `no_transaction` instead, as for a spend (#527, `_link_check`).
     `identical_outputs`: its links were left out, since an output they name shares value and script
     with another linked output of its transaction, and more than one event, or one that isn't an
     acquisition, links them (§3).
@@ -441,12 +441,6 @@ def _usable(chain: Chain, txid: str) -> Tx | None:
     return copies[0]
 
 
-def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int) -> Check:
-    """`_link_check`'s reason, a link over its output's value being `bad_link`."""
-    reason = _link_check(chain, held, e, wallet)
-    return "bad_link" if reason == "over_value" else reason
-
-
 def _link_check(
     chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int
 ) -> Check | Literal["over_value"]:
@@ -462,22 +456,25 @@ def _link_check(
       node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
       wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
       is traced: if its wallet stays out of tracing, the link may stand, so it waits.
-    This judges one event's links. `traced_wallets` then judges a waiting link against every other
-    link to the same copy, so what is known already contradicts it across events too (#534): a link that,
-    with the links before it in the engine's order, claims more of an output than it holds is `bad_link`,
-    naming the first earlier event whose links count (the wrong link may be another), while the earlier
-    links still wait, as the engine takes them once the copy is placed; and links to identical outputs
-    are `identical_outputs` unless one acquisition links them all (`_identical`). The over-fill check
-    (`_overfilled`) runs only on a transaction no withdrawal or self-transfer links, and leaves out the
-    links on identical outputs and those over an output's value, which hold none of it in the engine;
-    such a link (`over_value` here, `bad_link` to the caller of `_link_block`) is judged with the waiting
-    ones, so that one of identical outputs is `identical_outputs`, as once placed (#539), unless a wallet
-    may spend in its transaction, whose outputs' links are `bad_link` once it is placed (`_arrivals`). A
-    link to a coin already spent is the engine's, once the copy is placed, since only then is it known
-    which came first. These verdicts are the cached copy's: a reorg that moves the transaction before it
-    is placed may change them, and it puts the txid in the review queue, which blocks reports while it is
-    there (`Run.reorged` for a stored event's txid, `Run.reorged_txids` for another's; clearing it is
-    #359; #540)."""
+    This judges one event's links. `traced_wallets` then judges a waiting link against every other link to the
+    same copy, so what is known already contradicts it across events too (#534): a link that, with the links
+    before it in the engine's order, claims more of an output than it holds is `bad_link`, naming the first
+    earlier event whose links count (the wrong link may be another), while the earlier links still wait, as
+    the engine takes them once the copy is placed; and links to identical outputs are `identical_outputs`
+    unless one acquisition links them all (`_identical`). The over-fill check (`_overfilled`) runs only on a
+    transaction no withdrawal or self-transfer links, and leaves out the links on identical outputs and those
+    over an output's value, which hold none of it in the engine; such a link (`over_value` here, `bad_link` in
+    `_arrivals`) is judged with the waiting ones, so that one of identical outputs is `identical_outputs`, as
+    once placed (#539). Not when a wallet may spend in its transaction (a stored leaving event of a
+    self-custody wallet names it, or the sync saw it spend a wallet's coin; `_arrivals`): its outputs' links
+    are `bad_link` once it is placed if that spend is traced, so the link stays `bad_link`, its twin waiting.
+    That errs to the old verdict: if the spend isn't traced then, both are `identical_outputs`; and a spend
+    the sync hasn't seen yet (a wallet's scan short of the block) can turn them `bad_link` once it is. Only
+    the reason shown changes; every one blocks. A link to a coin already spent is the engine's, once the copy
+    is placed, since only then is it known which came first. These verdicts are the cached copy's: a reorg
+    that moves the transaction before it is placed may change them, and it puts the txid in the review queue,
+    which blocks reports while it is there (`Run.reorged` for a stored event's txid, `Run.reorged_txids` for
+    another's; clearing it is #359; #540)."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -568,7 +565,8 @@ def traced_wallets(
         left_out=left_out,
         spent_txs=spent_txs,
         # a transaction a wallet may spend in, though not placed yet: a stored leaving event's, or one the
-        # sync saw spend a wallet's coin; once placed and traced, links to its outputs are `bad_link`
+        # sync saw spend a wallet's coin; once placed, links to its outputs are `bad_link` if that spend
+        # is traced then, which isn't known yet, so an over-value link there keeps its `bad_link`
         spending={
             e.txid
             for e in by_id.values()
@@ -1613,7 +1611,7 @@ def _overfilled(
             if held.get(k, 0) + h.link.sats > tx.outputs[k[1]].sats
         ]
         if over:
-            out[event_id] = first.get(over[0])  # none: a link alone over its value (`_link_block`'s)
+            out[event_id] = first.get(over[0])  # none: the event's own links over-fill it
             continue
         for k, h in zip(keys, links, strict=True):
             held[k] = held.get(k, 0) + h.link.sats

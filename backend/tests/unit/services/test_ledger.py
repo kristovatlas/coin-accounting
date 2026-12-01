@@ -2265,10 +2265,10 @@ def test_an_over_value_link_that_wont_be_identical_outputs_stays_a_bad_link_539(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain, whole: bool, why: str
 ) -> None:
     """As above, but A's link is left out for more than its value: its transaction is one a wallet may
-    spend in (a stored spend names it, or the sync saw it spend a wallet's coin), whose outputs' links
-    are `bad_link` once it is placed and traced (ADR 0041 §2.6); or A names another txid; or the output
-    pays another script than the wallet's. A stays `bad_link`, and isn't judged with the waiting links,
-    so B waits as before (#539)."""
+    spend in (a stored leaving event names it, or the sync saw it spend a wallet's coin), whose outputs'
+    links are `bad_link` once it is placed if that spend is traced then (ADR 0041 §2.6), which the ledger
+    doesn't predict; or A names another txid; or the output pays another script than the wallet's. A
+    stays `bad_link`, and isn't judged with the waiting links, so B waits as before (#539)."""
     conn, ledger = db
     script = OTHER_SCRIPT if why == "another_script" else WALLET_SCRIPT
     _waiting_copy(conn, chain, whole, TxOut(500, script, KEYHASH), TxOut(500, script, KEYHASH))
