@@ -120,7 +120,10 @@ date (time zones run from UTC-12 to UTC+14), and disposals come in the order of 
   orders chain events by their place in the chain (`ChainPlace`: height, then position in the block,
   then a received coin's rank among those one transaction pays) and gives each one an ordering moment
   no earlier than the last (ADR 0046 §1), with its block time as its recorded time (`raw_at`, §2), even
-  where the user's override of it (§6) starts the moment earlier.
+  where the user's override of it (§6) starts the moment earlier. A linked arrival moved to its coin
+  (§3) runs at the coin's start, recorded at the earlier of its own time and the block time, which may
+  be up to `OVERRIDE_RANGE` after that start (#485); the engine can't see the coin's block time, so it
+  checks only that range.
   The engine checks that order, that each moment is at or after its block time, and that every chain
   event carries its place or none does; it blocks a chain event run after an off-chain event of an
   account it touches recorded after its block time (`chain_order`), and judges a late choice and the
@@ -242,7 +245,9 @@ class Disposal:
     picks: tuple[Pick, ...] | None = None  # None: the account's standing method
     identified_at: datetime | None = None  # when the user chose `picks`, timezone-aware UTC
     # the recorded time a late choice is judged against, where it isn't `at` (ADR 0046 §2): a wallet
-    # transaction's leaving event's block time; never after `at`
+    # transaction's leaving event's block time; never after `at`, except a moved linked arrival's
+    # (`Transfer` with `coins`, ADR 0046 §3), which an earlier override of its coin's block time can put
+    # up to `OVERRIDE_RANGE` after it (§6, #485)
     raw_at: datetime | None = None
 
 
@@ -2099,7 +2104,8 @@ def _raw(event: Disposal | Transfer | WalletTx | Received) -> datetime:
 
 def _deadline_time(event: Disposal | Transfer | WalletTx | Received) -> datetime:
     """The time an event counts at for the opening allocation's deadline (ADR 0046 §2, §6): its raw
-    time, or a chain event's override if earlier."""
+    time, or a chain event's override if earlier, or for a linked arrival moved to its coin (§3) its
+    moment (the coin's override) if earlier."""
     raw = _raw(event)
     if (
         isinstance(event, WalletTx | Received)
@@ -2107,6 +2113,10 @@ def _deadline_time(event: Disposal | Transfer | WalletTx | Received) -> datetime
         and event.place.override is not None
     ):
         return min(raw, event.place.override)
+    if isinstance(event, Transfer) and event.coins and event.raw_at is not None:
+        # a moved arrival (§3) runs at its coin's start, its override where an earlier one holds: the
+        # deadline takes the earlier of that and its recorded time, as for chain events (#485)
+        return min(raw, event.at)
     return raw
 
 
@@ -2181,7 +2191,9 @@ def _checked_place(
 
 def _checked_moment(event: Disposal | Transfer | WalletTx | Received, last: datetime | None) -> datetime:
     """An event's moment, checked against its tax date and the last moment; it becomes the last. A
-    leaving event's recorded time, where given, is a moment no later than its own."""
+    leaving event's recorded time, where given, is a moment no later than its own, but for a wallet
+    transaction's under an earlier override (no later than its block time) and a moved linked
+    arrival's (no more than `OVERRIDE_RANGE` later, #485)."""
     _check_moment(event.at, f"event {event.id!r}: its moment")
     leaving = (event.leaving, *event.also) if isinstance(event, WalletTx) else (event,)
     # a wallet transaction's leaving events are recorded at its block time, which an earlier override
@@ -2191,10 +2203,21 @@ def _checked_moment(event: Disposal | Transfer | WalletTx | Received, last: date
         if isinstance(event, WalletTx) and isinstance(event.place, ChainPlace)
         else None
     )
+    # a linked arrival moved to its coin (ADR 0046 §3) is recorded at the earlier of its own time and
+    # its coin's block time, which an earlier override of that block time (§6, at most two hours off)
+    # can put after the moment (#485)
+    moved = isinstance(event, Transfer) and bool(event.coins) and event.raw_at is not None
     for e in leaving:
         if isinstance(e, Disposal | Transfer) and e.raw_at is not None:
             _check_moment(e.raw_at, f"event {e.id!r}: its recorded time")
-            if e.raw_at > e.at and (latest is None or e.raw_at > max(latest, e.at)):
+            # differences, not sums: a moment near the calendar's end can't overflow
+            allowed = OVERRIDE_RANGE if moved else None
+            past = e.raw_at > e.at and (
+                e.raw_at - e.at > allowed
+                if allowed is not None
+                else latest is None or e.raw_at > max(latest, e.at)
+            )
+            if past:
                 raise EngineError(f"event {e.id!r}: its recorded time is after its moment")
     if abs((event.on - event.at.date()).days) > 1:
         raise EngineError(f"event {event.id!r}: its tax date is more than a day from its moment")
