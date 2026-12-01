@@ -240,7 +240,7 @@ function blocking(b: Blocking): string {
     case "opening_mismatch":
       return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's earlier events, or the allocation. ${REDO(String(b.event))}`;
     case "opening_basis_added":
-      return `The 2025 opening allocations add basis: leaving out the groups the audit trail's list of differing dates marks as of unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations. ${REDO(null)}`;
+      return `The 2025 opening allocations add basis: leaving out every group of lots (those of one acquisition date, inheritance, gift and received date) in which a lot replaced has an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations. ${REDO(null)}`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }
