@@ -240,6 +240,19 @@ def test_holdings_are_the_lots_held_on_the_date(world: World) -> None:
     ]
 
 
+def test_a_script_the_sync_hasnt_scanned_blocks_every_report_t210_518(world: World) -> None:
+    """An address added to a traced wallet since the last scan: every route names the wallet with the
+    exact reason the Reports view's text depends on (ADR 0048, #465); a finished scan clears it."""
+    added = "0014" + "55" * 20  # synthetic
+    ac.add_addresses(world.db, [(added, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
+    for route in ROUTES:
+        out = world.get(route).json()
+        assert out["blocked"] == [{"kind": "untraced", "account": world.wallet, "reason": "scan_incomplete"}]
+    cover(world.db)
+    for route in ROUTES:
+        assert "blocked" not in world.get(route).json(), route
+
+
 def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
     gift = world.add(
         "gift_in", world.wallet, "2024-01-02T12:00:00Z", 1_000, fmv="10.00", donor_acquired="2020-01-01"

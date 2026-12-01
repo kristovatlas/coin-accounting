@@ -1041,7 +1041,7 @@ def _blocking(item: Any) -> dict[str, Any]:
         }
     if isinstance(item, ledger_service.UnknownBasis):
         return {"kind": "unknown_basis", "lot": item.lot}
-    if isinstance(item, ledger_service.UncheckedWallet):  # its unconfirmed transactions aren't known
+    if isinstance(item, ledger_service.UncheckedWallet):  # unconfirmed ones not known, or a script unscanned
         return {"kind": "untraced", "account": item.account, "reason": item.reason}
     if isinstance(item, ledger_service.Untraced | ledger_service.Unchecked | ledger_service.UncheckedCoin):
         return _untraced(item)
