@@ -1715,7 +1715,9 @@ def after_the_fact(
             account, before, after = tracing.logged_starts(row)
             # the last start set; else the row's own: one that names a start before it changed one
             earlier = last_start.get(account, before)
-            if after is None:
+            if after is None:  # a removal: kept as the start removed, so setting one again is a change
+                if earlier is not None:
+                    last_start[account] = earlier
                 continue
             last_start[account] = after
             if earlier is None:  # the account's first start: a first entry (ADR 0050)

@@ -485,3 +485,16 @@ def test_a_first_logged_start_that_names_an_old_one_is_judged_as_a_change_adr005
     at = datetime(2025, 1, 1, tzinfo=UTC)
     row = start_row(at, datetime(2020, 1, 1, tzinfo=UTC), datetime(2024, 7, 1, tzinfo=UTC), 5)
     assert [m.log for m in after_the_fact([row], chain(coin(), receipts=(receipt(),)))] == [5]
+
+
+def test_a_start_set_after_a_first_logged_removal_is_judged_against_the_start_removed_adr0050() -> None:
+    """A removal names the start it removed (`before`): with no row before it in the log (T-408's trust
+    limit), a start set after it is still a change, judged against the start removed, never a first."""
+    at = datetime(2025, 1, 1, tzinfo=UTC)
+    old = datetime(2020, 1, 1, tzinfo=UTC)
+    cleared = start_row(at, old, None, 1)
+    c = chain(coin(), receipts=(receipt(),))
+    assert [
+        m.log for m in after_the_fact([cleared, start_row(at, None, datetime(2024, 7, 1, tzinfo=UTC), 2)], c)
+    ] == [2]
+    assert after_the_fact([cleared, start_row(at, None, old, 2)], c) == ()
