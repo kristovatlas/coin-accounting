@@ -151,7 +151,8 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await expect(page.locator("#report-audit-trail")).not.toContainText(method); // the method stays out of the trail
     await expect(page.locator(".report-opening-late")).toHaveCount(0); // on no report: made in time
 
-    // An allocation made after its account's first 2025 sale is late: every report warns of it (T-508).
+    // An allocation made after the user's first 2025 sale (here, the second broker's) is late: every report
+    // warns of it (T-508).
     const [, other] = await api(page, "POST", "/api/tax-accounts", {
       name: "Second broker",
       kind: "custodial",
@@ -182,6 +183,45 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     for (const route of ["8949?year=2025", "income?year=2025", "summary?year=2025", "holdings?as_of=2025-12-31", "audit-trail?year=2025"]) {
       const [, report] = await api(page, "GET", `/api/reports/${route}`);
       expect(JSON.stringify(report)).not.toContain("broker's single lot"); // the stated method stays out (T-702)
+    }
+
+    // An allocation of fewer sats than its account held leaves the rest with no basis: every report is
+    // blocked, and says either the earlier events or the allocation may be wrong (#559). A blocked report
+    // still warns of the late allocation, which needs no figures (T-508).
+    const [, third] = await api(page, "POST", "/api/tax-accounts", {
+      name: "Third broker",
+      kind: "custodial",
+      entity_id: (exchange as { id: number }).id,
+    });
+    const thirdBroker = (third as { id: number }).id;
+    const [boughtStatus] = await api(page, "POST", "/api/events", {
+      account: thirdBroker,
+      kind: "buy",
+      at: "2024-03-01T10:00:00Z",
+      sats: 2_000,
+      usd: "2.00",
+    });
+    expect(boughtStatus).toBe(201);
+    const [shortStatus, short] = await api(page, "POST", "/api/events", {
+      account: thirdBroker,
+      kind: "opening_allocation_2025",
+      at: "2025-01-03T10:00:00Z",
+      sats: 1_000,
+      usd: "1.00",
+      method: "half of it",
+      lots: [{ sats: 1_000, basis: "1.00", acquired: "2024-03-01" }],
+    });
+    expect(shortStatus).toBe(201);
+    const shortId = (short as { id: number }).id;
+    await page.locator("#reports-refresh").click();
+    const shortfall =
+      `Event ${shortId}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, ` +
+      "so the rest has no basis. Correct the account's earlier events, or the allocation. " +
+      `Allocations can't be edited yet: clear any choice of lots naming event ${shortId}'s lots (such as ${shortId}@1), ` +
+      "remove it under Events, enter it again, dated when you made the allocation it records, then choose its lots again by the new id.";
+    for (const report of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"]) {
+      await expect(page.locator(`${report} .report-blocked li`).filter({ hasText: `Event ${shortId},` })).toHaveText(shortfall);
+      await expect(page.locator(`${report} .report-opening-late`)).toHaveText([warning]); // shown blocked too
     }
 
     // Last, as a wallet with no tracking start blocks the reports: the form warns of a coin-traced wallet's allocation.
