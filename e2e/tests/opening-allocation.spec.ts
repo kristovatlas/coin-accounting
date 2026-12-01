@@ -1,7 +1,7 @@
 // M6's 2025 opening allocation (ADR 0008 §6; PLAN §2 `opening_allocation_2025`): entered in the Events
 // view with the method the user states and its lots, refused when malformed before anything is sent,
 // listed with each lot's id, one of its lots chosen for a 2025 spend, and shown in the audit trail with the
-// lot it replaced, in the API and the Reports view. The production build under the real CSP. Synthetic data only.
+// lot it replaced, in the API and the Reports view; a late allocation warned of on every report. The production build under the real CSP. Synthetic data only.
 import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
@@ -157,10 +157,11 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
       kind: "custodial",
       entity_id: (exchange as { id: number }).id,
     });
-    const second = (other as { id: number }).id;
-    const event = (body: object) => api(page, "POST", "/api/events", { account: second, ...body });
+    const secondBroker = (other as { id: number }).id;
+    const event = (body: object) => api(page, "POST", "/api/events", { account: secondBroker, ...body });
     expect((await event({ kind: "buy", at: "2024-02-01T10:00:00Z", sats: 1_000, usd: "1.00" }))[0]).toBe(201);
-    const [, sold] = await event({ kind: "sell", at: "2025-02-01T10:00:00Z", sats: 100, usd: "1.00" });
+    const [soldStatus, sold] = await event({ kind: "sell", at: "2025-02-01T10:00:00Z", sats: 100, usd: "1.00" });
+    expect(soldStatus).toBe(201);
     const lateLots = [{ sats: 1_000, basis: "1.00", acquired: "2024-02-01" }];
     const [lateStatus, late] = await event({
       kind: "opening_allocation_2025",
@@ -172,13 +173,16 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     });
     expect(lateStatus).toBe(201);
     await page.locator("#reports-refresh").click();
-    const warned = page.locator(".report-opening-late");
-    await expect(warned).toHaveCount(5); // Form 8949, income, the summary, holdings and the audit trail
-    await expect(warned.first()).toHaveText(
+    const warning =
       `Event ${(late as { id: number }).id}, the 2025 opening allocation, was made 2025-03-01T10:00:00+00:00, not before ` +
-        `your first 2025 sale, disposition or transfer (event ${(sold as { id: number }).id}, 2025-02-01T10:00:00+00:00). ` +
-        "It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).",
-    );
+      `your first 2025 sale, disposition or transfer (event ${(sold as { id: number }).id}, 2025-02-01T10:00:00+00:00). ` +
+      "It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).";
+    for (const report of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"])
+      await expect(page.locator(`${report} .report-opening-late`)).toHaveText([warning]); // exactly one, on each
+    for (const route of ["8949?year=2025", "income?year=2025", "summary?year=2025", "holdings?as_of=2025-12-31"]) {
+      const [, report] = await api(page, "GET", `/api/reports/${route}`);
+      expect(JSON.stringify(report)).not.toContain("one lot"); // the stated method stays out (T-702)
+    }
 
     // Last, as a wallet with no tracking start blocks the reports: the form warns of a coin-traced wallet's allocation.
     const [walletStatus] = await api(page, "POST", "/api/tax-accounts", { name: "Wallet", kind: "self_custody" });

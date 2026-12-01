@@ -562,7 +562,7 @@ def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
     if report.replay_stopped is not None:
         fields.append(("late_choice_replay_stopped_at", _stopped_at(report.replay_stopped)))
     fields += [("late_choice", f"event {late.disposal}") for late in report.late]
-    for w in getattr(report, "opening_late", ()):  # an opening allocation recorded late (T-508)
+    for w in out.opening_late:  # an opening allocation recorded late (T-508), on every report
         first = "the 2025 return's due date" if w.first is None else _stopped_at(w.first)
         fields.append(
             (

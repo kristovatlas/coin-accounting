@@ -1423,6 +1423,8 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
             for s in out.stale
         ],
         "automatic": list(out.automatic),
+        # a 2025 opening allocation recorded after its deadline (ADR 0008 §6, T-508): blocked or not
+        "opening_late": [_late_opening(w) for w in out.opening_late],
         # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
         "app_version": out.app_version,
         "ruleset": out.ruleset,
@@ -1457,8 +1459,6 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         **_report_body(report),
         "positions": list(report.positions),
         "late": [_late(late) for late in report.late],
-        # a 2025 opening allocation recorded after its deadline (ADR 0008 §6, T-508), on every report
-        "opening_late": [_late_opening(w) for w in report.opening_late],
         "replay_stopped": _stopped(report.replay_stopped),
         **shown,
     }

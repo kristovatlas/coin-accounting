@@ -192,10 +192,12 @@ function receivedCoin(outpoint: string, reason: string): string {
 }
 
 // Allocations can't be edited, and a removal is refused while a choice of lots names their lots (ADR 0008 §6).
+// Entered again, an allocation keeps the moment it was made: its deadline is judged by it (T-508).
+const AGAIN = "enter it again with the date and time you made it (not today's)";
 const REDO = (event: string | null) =>
   event === null
-    ? "Allocations can't be edited yet: for each allocation, clear any choice of lots naming its lots (its event's id, then @1, @2 and so on), remove it under Events, enter it again, then choose its lots again by the new id."
-    : `Allocations can't be edited yet: clear any choice of lots naming event ${event}'s lots (such as ${event}@1), remove it under Events, enter it again, then choose its lots again by the new id.`;
+    ? `Allocations can't be edited yet: for each allocation, clear any choice of lots naming its lots (its event's id, then @1, @2 and so on), remove it under Events, ${AGAIN}, then choose its lots again by the new id.`
+    : `Allocations can't be edited yet: clear any choice of lots naming event ${event}'s lots (such as ${event}@1), remove it under Events, ${AGAIN}, then choose its lots again by the new id.`;
 
 // A placeholder lot: a received coin's, the wallet's pool fell short of it (ADR 0041 §4), or an opening
 // allocation's, for the sats it left out.
@@ -237,7 +239,7 @@ function blocking(b: Blocking): string {
     case "opening_mismatch":
       return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's earlier events, or the allocation. ${REDO(String(b.event))}`;
     case "opening_basis_added":
-      return `The 2025 opening allocations add basis: leaving out the groups of lots (by acquisition date, inheritance and gift) whose replaced lots have an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations. ${REDO(null)}`;
+      return `The 2025 opening allocations add basis: leaving out the groups of lots (by acquisition date, inheritance, and a gift's received date) whose replaced lots have an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations. ${REDO(null)}`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }
@@ -255,7 +257,7 @@ function lateText(l: Late): string {
   return `Event ${l.event}: your choice of lots was made late (${l.identified_at}), and it differs from what the account's standing order or FIFO would take. It is kept; under ${basis}, the lots would be ${standing}.`;
 }
 
-/** A 2025 opening allocation made after its deadline (T-508): every report shows it. */
+/** A 2025 opening allocation made after its deadline (T-508): every report shows it, blocked or not. */
 function openingLateText(w: LateOpening): string {
   const deadline =
     w.first === null
@@ -298,8 +300,7 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
           </ul>
         </div>
       )}
-      {r.opening_late !== undefined &&
-        r.opening_late.map((w) => (
+      {r.opening_late.map((w) => (
           <p key={`late-${w.event}`} className="report-warning report-opening-late">
             {openingLateText(w)}
           </p>

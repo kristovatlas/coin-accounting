@@ -481,6 +481,7 @@ export type AccountSetting = {
 export type Envelope = {
   stale: StaleWarning[];
   automatic: number[];
+  opening_late: LateOpening[]; // a 2025 opening allocation made after its deadline (T-508), blocked or not
   app_version: string;
   ruleset: string;
   settings: { time_zone: string; confirmations: number; accounts: AccountSetting[] };
@@ -546,7 +547,6 @@ export type Late = { event: number; identified_at: string; replayed: boolean; st
 // the replay stopped at a stored event, or at a coin received from outside (ADR 0041 §4)
 export type Built = {
   late: Late[];
-  opening_late: LateOpening[]; // a 2025 opening allocation made after its deadline (T-508), on every report
   replay_stopped: number | { outpoint: string } | { transaction: string } | null;
 };
 export type Blocked = { blocked: Blocking[] };

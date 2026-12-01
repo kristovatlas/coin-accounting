@@ -179,6 +179,18 @@ def test_an_allocation_made_after_the_first_2025_sale_is_late_t508(world: World)
         assert world.get(route).json()["opening_late"] == [late], route
 
 
+def test_a_late_allocation_is_warned_of_on_a_blocked_report_too_t508(world: World) -> None:
+    """Lateness needs no figures, so a blocked report shows it, as a stale choice's warning: the user
+    re-entering an allocation to clear a block learns it is late now."""
+    world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 500, usd="10.00")
+    sale = world.add("sell", world.exchange, "2025-03-01T12:00:00Z", 100, usd="3.00")
+    event = opening(world, "2025-03-02T12:00:00Z")  # 1,000 sats of the 500 held: blocks
+    for route in ROUTES:
+        out = world.get(route).json()
+        assert {"kind": "opening_mismatch", "event": event, "held": 500, "allocated": 1_000} in out["blocked"]
+        assert [(w["event"], w["first"]) for w in out["opening_late"]] == [(event, sale)], route
+
+
 def test_a_timely_allocation_warns_on_no_report_t508(world: World) -> None:
     world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
     opening(world, "2025-01-03T12:00:00Z")
@@ -227,8 +239,9 @@ def test_an_allocation_is_corrected_and_removed_through_the_api(world: World) ->
 def test_holdings_before_2025_leave_out_an_allocation_attested_in_2024(world: World) -> None:
     world.add("buy", world.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
     opening(world, "2024-12-30T12:00:00Z")  # attested before 2025, it applies on 2025-01-01
-    rows = world.get("/api/reports/holdings?as_of=2024-12-31").json()["rows"]
-    assert [(r["sats"], r["basis"], r["acquired"]) for r in rows] == [(1_000, "10.00", "2024-01-02")]
+    out = world.get("/api/reports/holdings?as_of=2024-12-31").json()
+    assert [(r["sats"], r["basis"], r["acquired"]) for r in out["rows"]] == [(1_000, "10.00", "2024-01-02")]
+    assert out["opening_late"] == []  # made before any 2025 disposal (the run of every event decides)
     rows = world.get("/api/reports/holdings?as_of=2025-01-01").json()["rows"]
     assert sorted(r["acquired"] for r in rows) == ["2020-06-01", "2022-06-01"]
 

@@ -254,6 +254,7 @@ def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
             "positions": list(POSITIONS),  # ADR 0040's among them (PLAN M7)
             "stale": [],
             "automatic": [],
+            "opening_late": [],  # a late 2025 opening allocation, shown blocked or not (T-508)
         }
         assert envelope["unsupported"] == list(UNSUPPORTED)
         assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 10)
