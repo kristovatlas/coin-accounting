@@ -25,6 +25,7 @@ from coinacct.storage.chain_state import Tip, record_chain, set_tip
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import DbBusy, open_db, open_reader
 from coinacct.tax import engine
+from tests.unit.services.test_ledger import cover
 
 from .asgi import PORT, Reply, call
 
@@ -259,6 +260,7 @@ def test_two_spends_naming_one_transaction_block_naming_each_event_adr0041(world
     ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
     tip = Tip(f"{200:064x}", 200)
     set_tip(world.db, tip)
+    cover(world.db)
     tx = Tx(
         f"{2:064x}",
         f"{150:064x}",
@@ -434,6 +436,7 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world
     ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
     tip = Tip(f"{200:064x}", 200)
     set_tip(world.db, tip)
+    cover(world.db)
     keyhash = "witness_v0_keyhash"
     bought = datetime(2024, 1, 2, 12, tzinfo=UTC)
     funding = Tx(
@@ -551,7 +554,9 @@ def test_unconfirmed_activity_and_an_uncovered_wallet_block_by_account_adr0041(w
     traced wallet blocks naming its txid; a wallet whose scripts the pass couldn't cover, its account."""
     script = "0014" + "77" * 20
     ac.add_addresses(world.db, [(script, None)], entity_id=1, tax_account_id=world.wallet, source="manual")
-    # no pass holds (no tip in this DB): every traced wallet is unchecked, and the pending one is named
+    set_tip(world.db, Tip(f"{200:064x}", 200))
+    cover(world.db)  # scanned through it (#465)
+    # no pass holds at that tip: every traced wallet is unchecked, and the pending one is named
     world.mempool.set(MempoolView((PendingActivity("receive", script, "ab" * 32, 0, 5_000),), None, None))
     reply = world.ledger()
     assert reply.status == 200
