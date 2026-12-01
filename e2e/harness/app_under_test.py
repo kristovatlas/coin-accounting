@@ -1,5 +1,6 @@
 """The app under test for the E2E specs (ENGINEERING §3.1): a regtest node set up as the app requires,
-and the real launcher against it, exactly as a user starts it but with `--no-browser`.
+and the real launcher against it, exactly as a user starts it but with `--no-browser`, under the
+network guard (`harness.net_guard`), which logs any non-loopback traffic to `<workdir>/net-guard.log`.
 
 Run as `python -m harness.app_under_test <workdir>` (with `e2e/` and `backend/` on PYTHONPATH). It
 prints one JSON line, `{"launch_file": "...", "port": N}`, once the app serves, then waits until
@@ -19,7 +20,9 @@ from types import FrameType
 
 from harness.regtest import regtest_node
 
-BACKEND = Path(__file__).resolve().parents[2] / "backend"
+E2E = Path(__file__).resolve().parents[1]
+BACKEND = E2E.parent / "backend"
+NET_LOG = "net-guard.log"  # in the workdir: harness.net_guard's record, read by the specs (#494)
 ANNOUNCE = re.compile(r"coinacct: launch file (.+)\n")
 URL = re.compile(r"http://127\.0\.0\.1:(\d+)/#bootstrap=")
 
@@ -46,7 +49,8 @@ def main(workdir: Path) -> int:
             [
                 sys.executable,
                 "-m",
-                "coinacct.launcher",
+                "harness.net_guard",  # the launcher, under the network guard
+                str(workdir / NET_LOG),
                 "--data-dir",
                 str(data),
                 "--allow-unencrypted-storage",
@@ -57,7 +61,7 @@ def main(workdir: Path) -> int:
             env={
                 "PATH": "/usr/bin:/bin",
                 "HOME": str(workdir),
-                "PYTHONPATH": str(BACKEND),
+                "PYTHONPATH": f"{E2E}:{BACKEND}",
                 "PYTHONDONTWRITEBYTECODE": "1",  # the pinned Python's tree is verified (Makefile)
             },
         )

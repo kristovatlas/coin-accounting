@@ -1,7 +1,7 @@
 // Shared E2E helpers (not a spec): start the app under test against regtest, stop it and remove its
 // workdir, and collect CSP violations (ENGINEERING §3.1). Synthetic regtest data only.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -57,6 +57,15 @@ export async function stop(app: Started): Promise<void> {
   } finally {
     rmSync(app.workdir, { recursive: true, force: true });
   }
+}
+
+/** What the network guard recorded (e2e/harness/net_guard.py, #494): each connection, datagram or
+ * name lookup off loopback, and each child process, of the app under test so far. Throws if the guard
+ * never armed, so a launcher started without it can't pass as clean. */
+export function netFindings(app: Started): string[] {
+  const [first, ...rest] = readFileSync(join(app.workdir, "net-guard.log"), "utf-8").split("\n");
+  if (first !== "net_guard: armed") throw new Error("the network guard didn't arm");
+  return rest.filter((line) => line !== "");
 }
 
 /** Collects securitypolicyviolation events and CSP console errors; call before navigating. */
