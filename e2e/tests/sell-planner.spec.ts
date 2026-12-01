@@ -36,6 +36,8 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       await expect(page.locator("#planner-as-of")).toHaveText("As of block 101.", { timeout: 2_000 });
       await expect(page.locator("#planner-incomplete")).toHaveCount(0, { timeout: 2_000 });
       await expect(groups).toHaveCount(1, { timeout: 2_000 });
+      // and the holdings read before and after the plan agree: no scan landed in between (#551)
+      await expect(page.locator("#planner-basis-changed")).toHaveCount(0, { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
 
     // 101 coinbase outputs, none linked to anyone: "No known link", never "private" or "clean" (T-505).
@@ -143,6 +145,28 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(page.locator("#planner-suppressed")).toHaveCount(0);
     await expect(row.locator(".planner-link", { hasText: "received from them" })).toHaveClass(/planner-certain/);
     await expect(row.locator(".planner-removed")).toHaveCount(0);
+
+    // #551: the bases come from holdings read before and after the plan, shown only where both carry one
+    // input hash. A change in between (here, the second reply's hash altered on its way to the page, as a
+    // sync landing would change it) shows no figures and says to refresh; a refresh with both agreeing
+    // shows the blocked notice again.
+    let replies = 0;
+    await page.route("**/api/reports/holdings**", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as { input_hash: string };
+      replies += 1;
+      if (replies === 2) body.input_hash = "0".repeat(64);
+      await route.fulfill({ response, json: body });
+    });
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-changed")).toContainText("your data changed while the plan loaded");
+    await expect(page.locator("#planner-basis-blocked, #planner-basis-note, #planner-basis-error")).toHaveCount(0);
+    await expect(unlinked.locator(".planner-basis, .planner-basis-none")).toHaveCount(0);
+    expect(replies).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
+    await expect(page.locator("#planner-basis-changed")).toHaveCount(0);
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);
