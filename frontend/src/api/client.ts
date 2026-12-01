@@ -604,7 +604,8 @@ export type Movement = {
   on: string;
   sats: number;
   at?: string;
-  // the time a choice of its lots is judged against (ADR 0046 §2), which `at` need not be (#561)
+  // its recorded time, the one a stored choice of its lots is judged against (ADR 0046 §2), which
+  // `at` need not be (#561); not an allocation's `recorded_at`
   recorded_time?: string;
   picks?: Pick[] | null;
   identified_at?: string | null;

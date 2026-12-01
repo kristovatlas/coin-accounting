@@ -246,7 +246,8 @@ _PARTS: Final = [
     # ran it (a chain event's ordering moment, ADR 0046 §1, not always the time a late choice is judged
     # against), its total sats (a transfer's with its fee) and a disposal's proceeds
     Column("event_at", T, optional=True),
-    # the time a choice of its lots is judged against (ADR 0046 §2), which `event_at` need not be (#561)
+    # its recorded time, the one a stored choice of its lots is judged against (ADR 0046 §2), which
+    # `event_at` need not be (#561); not an opening allocation's `recorded_at`, when the user attests it
     Column("event_recorded_time", T, optional=True),
     Column("event_sats", INT),
     Column("event_proceeds", D, optional=True),
