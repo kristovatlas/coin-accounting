@@ -730,7 +730,8 @@ def test_a_link_the_chain_doesnt_bear_out_is_left_out_and_blocks_adr0041(
     run = ledger.run()
     (bought,) = [e for e in run.inputs if isinstance(e, Acquisition)]
     assert bought.coins == ()
-    assert Unchecked(buy, "bad_link") in run.unchecked
+    # a sync can still cache a missing transaction; the others contradict the cached copy (#527)
+    assert Unchecked(buy, "no_transaction" if fault == "not_cached" else "bad_link") in run.unchecked
     assert (str(spend), "uncovered") in [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)]
 
 
@@ -1196,11 +1197,12 @@ def test_a_link_to_a_bip30_duplicate_coinbase_is_wrong_even_before_its_position_
     assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
 
 
+@pytest.mark.parametrize("positioned", [True, False])
 def test_a_link_to_a_copy_that_isnt_whole_or_a_coinbase_still_blocks_372(
-    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, positioned: bool
 ) -> None:
-    """Only a coinbase is taken without its inputs' spent outputs: any other copy missing one is
-    `bad_link` until the sync completes it."""
+    """Only a coinbase is taken without its inputs' spent outputs: any other copy missing one blocks
+    until the sync completes it, as waiting for it (`no_transaction`, #527), placed or not."""
     conn, ledger = db
     partial = Tx(
         h(1),
@@ -1212,9 +1214,10 @@ def test_a_link_to_a_copy_that_isnt_whole_or_a_coinbase_still_blocks_372(
     )
     assert not partial.coinbase and not partial.whole
     cc.put_tx(conn, partial, 100, chain.tip)
-    cc.put_position(conn, h(1), h(10_100), 1, chain.tip)
+    if positioned:
+        cc.put_position(conn, h(1), h(10_100), 1, chain.tip)
     mined_id = income(conn, chain)
-    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "no_transaction"),)
 
 
 def test_a_link_to_a_traced_spends_output_is_left_out_and_blocks_adr0041(
@@ -1831,6 +1834,49 @@ def test_a_link_to_a_whole_copy_whose_position_isnt_known_yet_blocks_524(
     assert run.unchecked == ()
     [acq] = [e for e in run.inputs if isinstance(e, Acquisition) and e.id == str(arrival)]
     assert acq.coins == (Coin(f"{h(1)}:0", 1_000, 1_000),)  # traced: its lot is on the coin
+
+
+def test_a_link_to_a_txid_cached_in_two_blocks_is_a_bad_link_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Two cached copies of one txid (a reorg's leftover) can't say which coin a link means, and a sync
+    doesn't settle that, so the link is `bad_link`, not waiting (#527)."""
+    conn, ledger = db
+    for height in (140, 141):
+        chain.tx(
+            h(1),
+            height,
+            SPENT - timedelta(minutes=30),
+            ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),),
+            (TxOut(1_000, WALLET_SCRIPT, KEYHASH),),
+            position=-1,
+        )
+    assert len(cc.cached_txs(conn, h(1))) == 2
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
+
+
+@pytest.mark.parametrize("fault", ["a_strangers_output", "late", "another_txid"])
+def test_a_link_an_unplaced_whole_copy_already_contradicts_is_a_bad_link_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, fault: str
+) -> None:
+    """A whole copy shows the link's output, its txid and its block time before a sync places it: a link
+    it contradicts is wrong now, not waiting for that sync, so it blocks as `bad_link` (#527)."""
+    conn, ledger = db
+    chain.tx(
+        h(1),
+        140,
+        SPENT - timedelta(minutes=30),
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),),
+        (TxOut(1_000, STRANGER if fault == "a_strangers_output" else WALLET_SCRIPT, KEYHASH),),
+        position=-1,
+    )
+    at = SPENT + ALLOWED if fault == "late" else SPENT
+    txid = h(7) if fault == "another_txid" else None
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, at, 1_000, D("10.00"), txid=txid), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
 
 
 def test_a_date_change_is_judged_in_the_users_zone_adr0046(
