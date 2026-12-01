@@ -9,7 +9,7 @@ from decimal import Decimal as D
 from types import SimpleNamespace
 
 from coinacct.services import exports
-from coinacct.tax import engine
+from coinacct.tax import engine, reports
 
 AT = datetime(2025, 3, 2, 12, 0, tzinfo=UTC)
 
@@ -98,3 +98,26 @@ def test_a_trail_row_shows_the_block_time_beside_the_users_override_adr0046() ->
     buy = engine.Acquisition("b", "1", date(2025, 3, 2), "buy", 1_000, D("1.00"))
     head = exports._head(Movement(buy, "buy"))
     assert (head["block_time"], head["block_time_override"]) == (None, None)
+
+
+def test_the_audit_trail_csv_has_a_row_for_each_fee_basis_record_293() -> None:
+    """A consolidation's fee sats whose basis joined another lot, and a wallet gift's, whose basis
+    isn't recovered, each get a `fee` row: the lot, its sats and basis, and the lot that took it (ADR
+    0043)."""
+    tx = engine.WalletTx(
+        "tx1", "w", date(2025, 3, 1), AT, "t1", (engine.Spent("a:0", 1_000, "w"),), (), None
+    )  # fmt: skip
+    fees = (
+        engine.FeeBasis("tx1", "L1", 100, D("10.00"), D("8.00"), "L2"),
+        engine.FeeBasis("g", "L3", 50, D("1.50"), None, None),
+    )
+    trail = reports.AuditTrail(
+        2025, (reports.Movement(tx, "wallet_tx", method="coins", txid="t1", fees=fees),)
+    )
+    header, *rows = list(csv.reader(io.StringIO(exports._rows_audit(trail)[0].text)))
+    got = [dict(zip(header, row, strict=True)) for row in rows]
+    assert [(r["part"], r["lot"], r["sats"], r["basis"], r["loss_basis"], r["into"]) for r in got] == [
+        ("fee", "L1", "100", "10.00", "8.00", "L2"),
+        ("fee", "L3", "50", "1.50", "", ""),
+    ]
+    assert {r["kind"] for r in got} == {"wallet_tx"}

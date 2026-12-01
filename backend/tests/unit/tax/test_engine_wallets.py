@@ -17,6 +17,7 @@ from coinacct.tax.engine import (
     Drawn,
     EngineError,
     Event,
+    FeeBasis,
     MissingLots,
     Moved,
     Pick,
@@ -164,6 +165,7 @@ def test_a_consolidation_keeps_the_fee_basis_in_the_wallet() -> None:
         "L2": (1_000, D("30.00")),
     }
     assert set(result.coins) == {CoinLot("t1:0", "L1", 900), CoinLot("t1:0", "L2", 1_000)}
+    assert result.fees == (FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1"),)  # the audit record (#293)
 
 
 def test_a_withdrawal_links_its_moved_lots_to_the_wallets_coin() -> None:
@@ -184,6 +186,7 @@ def test_a_gifts_fee_basis_isnt_recovered() -> None:
     ]
     assert result.allocations == ()
     assert result.holdings == ()
+    assert result.fees == (FeeBasis("g", "L2", FEE, D("5.00"), None, None),)  # not recovered (#293)
 
 
 def test_a_coin_without_links_blocks_and_the_rest_of_the_wallet_too() -> None:
@@ -333,6 +336,48 @@ def test_a_consolidations_fee_lot_off_the_change_passes_its_basis_onto_it() -> N
     result = run(events, wallets=WALLETS)
     assert result.allocations == ()
     assert {lot.id: (lot.sats, lot.basis) for lot in result.holdings} == {"L2": (1_000, D("40.00"))}
+    assert result.fees == (FeeBasis("tx1", "L1", 100, D("10.00"), None, "L2"),)
+
+
+@pytest.mark.parametrize("gift_pays_fee", [True, False])
+def test_a_consolidations_fee_record_shows_the_loss_basis_that_moved_293(gift_pays_fee: bool) -> None:
+    # A received gift (donor basis $20, FMV $8: two bases) and a buy ($10, one basis), 100 sats each;
+    # the older pays the fee, all of it, and the change holds the other. The gift's lower basis joins
+    # the buy, which has no loss basis; the buy's $10 joins both of the gift's bases.
+    when = (
+        {"G": date(2023, 1, 1), "L": date(2023, 2, 1)}
+        if gift_pays_fee
+        else {"G": date(2023, 2, 1), "L": date(2023, 1, 1)}
+    )
+    acquired: list[Event] = [
+        Acquisition(
+            "G",
+            "w",
+            when["G"],
+            "gift_in",
+            100,
+            D("20.00"),
+            D("8.00"),
+            date(2020, 1, 1),
+            coins=(Coin("g:0", 100, 100),),
+        ),
+        Acquisition("L", "w", when["L"], "buy", 100, D("10.00"), coins=(Coin("l:0", 100, 100),)),
+    ]
+    events: list[Event] = [
+        *sorted(acquired, key=lambda e: e.on),
+        wtx(None, [change(0, 100)], inputs=(Spent("g:0", 100, "w"), Spent("l:0", 100, "w"))),
+    ]
+    result = run(events, wallets=WALLETS)
+    expected = (
+        FeeBasis("tx1", "G", 100, D("8.00"), None, "L")
+        if gift_pays_fee
+        else FeeBasis("tx1", "L", 100, D("10.00"), D("10.00"), "G")
+    )
+    assert result.fees == (expected,)
+    (lot,) = result.holdings
+    assert (lot.id, lot.basis, lot.loss_basis) == (
+        ("L", D("18.00"), None) if gift_pays_fee else ("G", D("30.00"), D("18.00"))
+    )
 
 
 def test_a_transaction_spending_two_wallets_coins_blocks() -> None:
@@ -1024,9 +1069,9 @@ def test_an_untraceable_consolidations_fee_basis_stays_in_the_wallet() -> None:
         Acquisition("L1", "w", date(2024, 1, 1), "buy", 2_000, D("20.00")),
         wtx(None, [change(0, 900)], inputs=(Spent("b:0", 1_000, "w"),)),
     ]
-    assert {lot.id: (lot.sats, lot.basis) for lot in run(events, wallets=WALLETS).holdings} == {
-        "L1": (1_900, D("20.00"))
-    }
+    result = run(events, wallets=WALLETS)
+    assert {lot.id: (lot.sats, lot.basis) for lot in result.holdings} == {"L1": (1_900, D("20.00"))}
+    assert result.fees == (FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1"),)  # stays with L1 (#293)
 
 
 def test_a_sales_rows_take_their_basis_before_the_fee_so_no_cent_moves_to_the_change() -> None:
@@ -1125,8 +1170,13 @@ def test_an_untraceable_consolidations_fee_that_uses_up_a_lot_joins_the_oldest_r
         Acquisition("L2", "w", date(2024, 2, 1), "buy", 2_000, D("20.00")),
         wtx(None, [change(0, 900)], inputs=(Spent("b:0", 1_000, "w"),)),
     ]
-    held = {lot.id: (lot.sats, lot.basis) for lot in run(events, wallets=WALLETS).holdings}
-    assert held == {"L2": (1_950, D("20.50"))}
+    result = run(events, wallets=WALLETS)
+    assert {lot.id: (lot.sats, lot.basis) for lot in result.holdings} == {"L2": (1_950, D("20.50"))}
+    # L1's $0.50 joins L2; L2's own 50 fee sats stay with it, their share of its $20.50 then
+    assert result.fees == (
+        FeeBasis("tx1", "L1", 50, D("0.50"), None, "L2"),
+        FeeBasis("tx1", "L2", 50, D("0.51"), None, "L2"),
+    )
 
 
 @pytest.mark.parametrize("unlinked_own", [False, True])

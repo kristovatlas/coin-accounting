@@ -425,6 +425,7 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
         "moves": [],
         "created": [],
         "draws": [],
+        "fees": [],
         "method": None,
         "late": None,
         "stale": False,
@@ -831,3 +832,25 @@ def test_the_audit_trail_shows_a_transaction_no_event_records_by_its_txid_adr004
         [],
         [],
     )
+
+
+def test_the_audit_trail_shows_where_a_fee_basis_went_293() -> None:
+    """A consolidation's fee sats whose basis joined another lot, and a wallet gift's, whose basis isn't
+    recovered (`onto` null), as the trail's JSON shows them (ADR 0043)."""
+    from datetime import UTC, date, datetime  # noqa: PLC0415 - this test's own
+    from decimal import Decimal  # noqa: PLC0415 - this test's own
+
+    from coinacct.api import app as api  # noqa: PLC0415 - its movement serializer
+    from coinacct.tax import engine, reports  # noqa: PLC0415 - the trail's types
+
+    at = datetime(2025, 3, 1, 12, tzinfo=UTC)
+    tx = engine.WalletTx("tx1", "1", date(2025, 3, 1), at, "t1", (engine.Spent("a:0", 1_000, "1"),), (), None)
+    fees = (
+        engine.FeeBasis("tx1", "L1", 100, Decimal("10.00"), Decimal("8.00"), "L2"),
+        engine.FeeBasis("g", "L3", 50, Decimal("1.50"), None, None),
+    )
+    shown = api._movement(reports.Movement(tx, "wallet_tx", method="coins", txid="t1", fees=fees))
+    assert shown["fees"] == [
+        {"lot": "L1", "sats": 100, "basis": "10.00", "loss_basis": "8.00", "onto": "L2"},
+        {"lot": "L3", "sats": 50, "basis": "1.50", "loss_basis": None, "onto": None},
+    ]

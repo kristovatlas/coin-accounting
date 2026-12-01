@@ -38,8 +38,9 @@ and carries the rule set, the stated positions, the late warnings and a stopped 
 with the lot movements the engine recorded for it, from `Result` alone (`Movement`): an acquisition's
 lot; a sale's or spend's allocations with the fee sats each carries and the lots they came from (ADR
 0043); a gift's records; a transfer's moved parts, with their fee carries, and a lot it created for
-unrecorded sats (ADR 0009); a received coin's pool draws (ADR 0041 §4); and the lots an opening
-allocation replaced (ADR 0008 §6). A disposal or transfer says how its lots were chosen (FIFO, the
+unrecorded sats (ADR 0009); a received coin's pool draws (ADR 0041 §4); the lots an opening
+allocation replaced (ADR 0008 §6); and where a consolidation's or a wallet gift's fee basis went
+(ADR 0043, #293). A disposal or transfer says how its lots were chosen (FIFO, the
 user's identification, or a wallet transaction's coins), whether FIFO was the account's standing
 order or the fallback, whether the choice was late (ADR 0008 §4, with the standing method's figures,
 ADR 0040), whether the caller dropped it as stale and FIFO was taken (ADR 0044), with the dropped
@@ -82,6 +83,7 @@ from coinacct.tax.engine import (
     Drawn,
     EngineError,
     Event,
+    FeeBasis,
     GiftGiven,
     LateIdentification,
     LateOpening,
@@ -597,10 +599,8 @@ type Method = Literal["fifo", "specific_identification", "coins"]
 # What the audit trail can't show yet, because the engine's `Result` doesn't carry it (PLAN §8): every
 # trail lists these, so a reader knows the trail isn't the whole record.
 NOT_RECORDED: Final[tuple[str, ...]] = (
-    "a consolidation's fee carry: which lot's basis joined which coin's lot (ADR 0043, #293)",
-    "a wallet gift's fee basis, which isn't recovered (ADR 0043, #293)",
-    "the basis a fee carry moved, apart from the row's or part's own basis, and, from a gift's lot, which"
-    " of its two bases moved (ADR 0043)",
+    "the basis a sale's or transfer's fee carry moved, apart from the row's or part's own basis, and, from"
+    " a gift's lot, which of its two bases moved (ADR 0043)",
     "the ids of the lots an opening allocation makes (ADR 0008 §6)",
     "a link edit made after its coin was spent, and a tracking start set after a coin it reclassifies"
     " arrived (ADR 0041 §5)",
@@ -610,18 +610,18 @@ NOT_RECORDED: Final[tuple[str, ...]] = (
 @dataclass(frozen=True)
 class Movement:
     """One event of the tax year, as the engine took it (`event`), with the lot movements it made: a
-    disposal's allocations (fee carries included, `carried_fee` and `carried_from`, ADR 0043) or a
-    gift's records; a transfer's moved parts and the lot it created for unrecorded sats (ADR 0009); a
-    received coin's draws from its wallet's pool (ADR 0041 §4); the lots an opening allocation replaced
-    (ADR 0008 §6). An acquisition's lot is the event itself. A disposal or transfer says how its lots
-    were chosen (`method`): the standing method (FIFO, the engine's only one), the user's specific
-    identification, or the coins a wallet transaction spends (ADR 0041); whether FIFO was the account's
-    standing order rather than the FIFO fallback (`standing_order`); whether that choice was late
-    (`late`, with the standing method's figures: ADR 0008 §4, ADR 0040); whether the user's choice
-    went stale and FIFO was taken instead (`stale`, ADR 0044), with the choice dropped (`dropped_picks`
-    and `dropped_at`, when the caller gives it); and whether automatic mode set the stored choice aside
-    (`ignored_by_automatic`, ADR 0021 §1). `txid` is the event's transaction, when the caller gives one,
-    or a wallet transaction's own."""
+    disposal's allocations (fee carries included, `carried_fee` and `carried_from`, ADR 0043) or a gift's
+    records; a transfer's moved parts and the lot it created for unrecorded sats (ADR 0009); a received
+    coin's draws from its wallet's pool (ADR 0041 §4); the lots an opening allocation replaced (ADR 0008
+    §6); a consolidation's or a wallet gift's fee basis (`fees`). An acquisition's lot is the event
+    itself. A disposal or transfer says how its lots were chosen (`method`): the standing method (FIFO,
+    the engine's only one), the user's specific identification, or the coins a wallet transaction spends
+    (ADR 0041); whether FIFO was the account's standing order rather than the FIFO fallback
+    (`standing_order`); whether that choice was late (`late`, with the standing method's figures: ADR 0008
+    §4, ADR 0040); whether the user's choice went stale and FIFO was taken instead (`stale`, ADR 0044),
+    with the choice dropped (`dropped_picks` and `dropped_at`, when the caller gives it); and whether
+    automatic mode set the stored choice aside (`ignored_by_automatic`, ADR 0021 §1). `txid` is the
+    event's transaction, when the caller gives one, or a wallet transaction's own."""
 
     event: Event
     kind: str  # the event's kind, or "wallet_tx", "received" or "opening_allocation"
@@ -639,6 +639,8 @@ class Movement:
     dropped_at: datetime | None = None  # and when it was made
     ignored_by_automatic: bool = False  # automatic mode didn't use the stored choice (ADR 0021 §1)
     txid: str | None = None
+    # where a consolidation's or a wallet gift's fee basis went: onto which lot, or lost (ADR 0043)
+    fees: tuple[FeeBasis, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -791,6 +793,7 @@ class _Index:
     created: dict[str, list[tuple[int, Lot]]]  # by the lot's own id
     draws: dict[str, list[tuple[int, Drawn]]]
     replaced: dict[str, list[tuple[int, Lot]]]  # by account
+    fees: dict[str, list[tuple[int, FeeBasis]]]  # by the wallet transaction's or gift's id
 
     @staticmethod
     def of(result: Result) -> _Index:
@@ -801,6 +804,7 @@ class _Index:
             _by(result.created, lambda lot: lot.id),
             _by(result.draws, lambda d: d.received),
             _by(result.replaced, lambda lot: lot.account),
+            _by(result.fees, lambda f: f.event),
         )
 
 
@@ -830,7 +834,8 @@ def _movement(e: Event, index: _Index, late: Mapping[str, LateIdentification], c
         # a transaction with further leaving events (`also`) blocks (ADR 0041 §3), and the engine figures
         # each of them by FIFO provisionally (#293): their records are listed here all the same
         leaving = [x.id for x in (e.leaving, *e.also) if x is not None]
-        return Movement(e, "wallet_tx", *_parts(index, leaving), method="coins", txid=e.txid)
+        fees = _of(index.fees, (e.id, *leaving))  # a consolidation's by the transaction, a gift's by itself
+        return Movement(e, "wallet_tx", *_parts(index, leaving), method="coins", txid=e.txid, fees=fees)
     allocations, gifts, moves = _parts(index, [e.id])
     created = _of(index.created, (f"{e.id}{UNRECORDED}",))
     fifo = e.picks is None
@@ -851,6 +856,7 @@ def _movement(e: Event, index: _Index, late: Mapping[str, LateIdentification], c
         dropped_at=None if choice is None else choice[1],
         ignored_by_automatic=e.id in caller.automatic,
         txid=caller.txids.get(e.id),
+        fees=_of(index.fees, (e.id,)),
     )
 
 

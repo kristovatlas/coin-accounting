@@ -524,6 +524,13 @@ function MovementEntry({ m }: { m: Movement }) {
   if (m.gifts.length > 0) lines.push(["Lots given", parts(m.gifts)]);
   if (m.moves.length > 0) lines.push(["Lots moved", m.moves.map((p) => `${p.lot} → ${p.into ?? ""}: ${figures(p)}${fee(p)}`).join("; ")]);
   if (m.draws.length > 0) lines.push(["Lots drawn from the pool", m.draws.map((d) => `${d.lot}: ${btc(d.sats)} BTC`).join("; ")]);
+  if (m.fees.length > 0)
+    lines.push([
+      "Fee basis",
+      m.fees
+        .map((f) => `${f.lot}, ${btc(f.sats)} BTC, basis ${f.basis}${f.loss_basis !== null ? ` (loss basis ${f.loss_basis})` : ""}: ${f.onto === null ? "not recovered (a gift)" : f.onto === f.lot ? "stays with the lot" : `joined ${f.onto}`}`)
+        .join("; "),
+    ]);
   if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
   return (
     <li className="audit-entry" data-event={m.event ?? m.outpoint ?? m.transaction}>

@@ -373,8 +373,11 @@ def _head(m: Any) -> dict[str, object]:
 
 def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
     """One row per lot part an event moved: a disposal's allocation, a gift's lot, a transfer's moved
-    part, a lot it created, a received coin's draw or a replaced lot; and one row for an acquisition,
-    whose lot is the event itself. Each row carries what the JSON trail shows of its event and part."""
+    part, a lot it created, a received coin's draw or a replaced lot, or a consolidation's or wallet
+    gift's fee sats (`fee`: the basis of those sats, with the loss basis that went with them, and `into`
+    the lot that took it, empty for a gift's, which isn't recovered: ADR 0043); and one row for an
+    acquisition, whose lot is the event itself. Each row carries what the JSON trail shows of its event
+    and part."""
     names = [c.name for c in _PARTS]
     for m in trail.movements:
         e = m.event
@@ -401,6 +404,10 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
                 rows.append(_part(kind, lot.id, lot.sats, basis, lot.acquired) | _created(lot))
         for d in m.draws:  # onto that coin
             rows.append(_part("drawn", d.lot, d.sats, None, None) | {"into": d.outpoint})
+        for f in m.fees:  # a consolidation's or wallet gift's fee basis: onto a lot, or none (a gift's)
+            rows.append(
+                _part("fee", f.lot, f.sats, f.basis, None) | {"into": f.onto, "loss_basis": f.loss_basis}
+            )
         if not rows:
             basis = getattr(e, "basis", None)
             kind = "acquired" if hasattr(e, "basis") else "none"
