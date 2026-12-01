@@ -46,6 +46,10 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await page.locator("#events-refresh").click();
     await expect(page.locator("#event-account option")).toHaveText(["Account…", "Broker"]);
     const rows = page.locator("#events-list tbody tr:not(.opening-row)");
+    let sent = 0; // the events the page POSTs: a refused allocation is never sent
+    page.on("request", (r) => {
+      if (r.method() === "POST" && new URL(r.url()).pathname === "/api/events") sent += 1;
+    });
 
     await page.locator("#event-kind").selectOption("buy");
     await page.locator("#event-account").selectOption({ label: "Broker" });
@@ -81,7 +85,8 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await page.locator("#event-add").click();
     await expect(page.locator("#events-error")).toHaveText("Lot 2: a loss basis is a gift's: enter when it was received.");
     await lot.nth(1).locator(".opening-received").fill("2023-01-01");
-    await expect(rows).toHaveCount(1); // nothing sent yet
+    await expect(rows).toHaveCount(1);
+    expect(sent).toBe(1); // only the buy: none of the refused allocations was sent
     await page.locator("#event-add").click();
     await expect(rows).toHaveCount(2);
 
