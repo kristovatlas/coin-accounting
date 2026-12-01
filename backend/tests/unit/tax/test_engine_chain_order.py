@@ -463,3 +463,50 @@ def test_a_moved_withdrawal_near_the_calendars_end_is_checked_without_overflow()
         run([Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")), late], wallets=WALLETS)
     result = run([Acquisition("e1", "x", date(2024, 1, 1), "buy", 1_000, D("10.00")), moved], wallets=WALLETS)
     assert result.coins == (CoinLot("c:0", "e1@wd", 900),)
+
+
+def _new_year_spend(blocks_2025: frozenset[str]) -> tuple[LateOpening, ...]:
+    """A wallet spend whose block is at 2025-01-01 00:30 (UTC, the zone here) under an override an hour
+    earlier, at 2024-12-31 23:30, so its tax date is 2024-12-31; an allocation is recorded at 00:45, after
+    the block (#481)."""
+    block = datetime(2025, 1, 1, 0, 30, tzinfo=UTC)
+    early = block - timedelta(hours=1)
+    eve = date(2024, 12, 31)
+    leaving = Disposal("s", "w", eve, early, "spend", BTC // 2, D("50000.00"), raw_at=block)
+    outs = (Output(0, BTC // 2, PAY, event="s"), change(1, BTC // 2 - FEE))
+    wallet_tx = WalletTx(
+        "txt1",
+        "w",
+        eve,
+        early,
+        "t1",
+        (Spent("c0:0", BTC, "w"),),
+        outs,
+        leaving,
+        (),
+        ChainPlace(100, 3, block, early),
+    )
+    allocation = opening(
+        OpeningLot(1_000, D("12.00"), date(2023, 1, 1)),
+        account="x",
+        recorded_at=block + timedelta(minutes=15),
+    )
+    wallets = {"w": Wallet(datetime(2024, 12, 1, tzinfo=UTC))}
+    events: list[Event] = [HELD[0], *COIN, HELD[1], wallet_tx, allocation]
+    return run(events, wallets=wallets, blocks_2025=blocks_2025).opening_late
+
+
+def test_a_spend_whose_block_is_in_2025_counts_for_the_deadline_under_a_2024_override_481() -> None:
+    """ADR 0046 §6, #481: an override across New Year's midnight dates the spend 2024-12-31, but its block
+    is in 2025, so the spend still sets the opening allocation's deadline: at the earlier time, the
+    override's. Without the flag the deadline would fall back to the return's due date, and the late
+    allocation would pass unwarned."""
+    early = datetime(2024, 12, 31, 23, 30, tzinfo=UTC)
+    recorded = datetime(2025, 1, 1, 0, 45, tzinfo=UTC)
+    assert _new_year_spend(frozenset({"txt1"})) == (LateOpening("open", recorded, early, "s"),)
+    assert _new_year_spend(frozenset()) == ()
+
+
+def test_blocks_2025_must_be_a_frozenset_of_ids_481() -> None:
+    with pytest.raises(EngineError, match="blocks_2025"):
+        run([], blocks_2025={"a"})  # type: ignore[arg-type]

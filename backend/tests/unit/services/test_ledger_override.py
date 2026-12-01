@@ -7,13 +7,15 @@ from __future__ import annotations
 import functools
 import sqlite3
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from coinacct.domain.chain import Outpoint, TxOut
-from coinacct.services.ledger import Ledger, Unchecked
+from coinacct.services.ledger import Ledger, Unchecked, blocks_2025
 from coinacct.storage import block_times as bt
 from coinacct.storage import events as ev
 from coinacct.storage.chain_state import record_chain
@@ -138,3 +140,22 @@ def test_a_withdrawn_override_no_longer_applies(db: tuple[sqlite3.Connection, Le
     bt.withdraw_block_time(conn, held, at=AT)
     [w] = wallet_txs(ledger.run())
     assert w.place is not None and w.place.override is None
+
+
+@pytest.mark.parametrize(("zone", "flagged"), [("Asia/Tokyo", True), ("UTC", False)])
+def test_blocks_2025_takes_the_block_dates_in_the_users_zone_481(zone: str, flagged: bool) -> None:
+    """#481: a wallet transaction an override dates 2024-12-31 counts for the opening deadline when its
+    block's own date, in the user's zone, is in 2025. The block is at 2024-12-31 15:30 UTC: 00:30 the next
+    day in Tokyo, the same day in UTC. One without an override, or dated 2025, is never named."""
+    block = datetime(2024, 12, 31, 15, 30, tzinfo=UTC)
+    early = block - timedelta(hours=1)
+    eve = date(2024, 12, 31)
+
+    def tx(id: str, on: date, override: datetime | None) -> engine.WalletTx:
+        leaving = engine.Disposal(f"{id}-s", "w", on, early, "spend", 1, Decimal("1.00"), raw_at=block)
+        return engine.WalletTx(
+            id, "w", on, early, id, (), (), leaving, (), engine.ChainPlace(100, 1, block, override)
+        )
+
+    inputs = [tx("a", eve, early), tx("b", eve, None), tx("c", date(2025, 1, 1), early)]
+    assert blocks_2025(inputs, ZoneInfo(zone)) == (frozenset({"a"}) if flagged else frozenset())

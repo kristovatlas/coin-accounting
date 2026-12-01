@@ -686,19 +686,26 @@ def run(
     events: Sequence[Event],
     methods: Mapping[str, Method] | None = None,
     wallets: Mapping[str, Wallet] | None = None,
+    *,
+    blocks_2025: frozenset[str] = frozenset(),
 ) -> Result:
     """Apply `events` in order. `methods` holds each account's standing method (FIFO if absent);
-    `wallets` the coin-traced self-custody accounts (ADR 0041), whose lots follow their coins."""
+    `wallets` the coin-traced self-custody accounts (ADR 0041), whose lots follow their coins.
+    `blocks_2025` names the wallet transactions an earlier override dates before 2025-01-01 though
+    their block's own tax date is in 2025 (the caller knows the user's zone): they still count for the
+    opening allocation's deadline (ADR 0046 §6, #481), and nothing else."""
     wallets = {} if wallets is None else wallets
     if not isinstance(wallets, Mapping):
         raise EngineError("wallets maps account names to Wallets")
+    if not isinstance(blocks_2025, frozenset) or not all(isinstance(i, str) for i in blocks_2025):
+        raise EngineError("blocks_2025 is a frozenset of event ids")
     for name, wallet in wallets.items():
         if not isinstance(name, str) or not name or not isinstance(wallet, Wallet):
             raise EngineError("wallets maps account names to Wallets")
         if wallet.tracking_start is not None:
             _check_moment(wallet.tracking_start, f"wallet {name!r}: its tracking start")
     with localcontext(CONTEXT):
-        return _Engine(methods or {}, dict(wallets)).run(events)
+        return _Engine(methods or {}, dict(wallets), blocks_2025=blocks_2025).run(events)
 
 
 class _Engine:
@@ -708,8 +715,10 @@ class _Engine:
         wallets: Mapping[str, Wallet] | None = None,
         *,
         replay: bool = False,
+        blocks_2025: frozenset[str] = frozenset(),
     ) -> None:
         wallets = {} if wallets is None else wallets
+        self._blocks_2025 = blocks_2025  # see `run`
         for account, method in methods.items():
             if method not in METHODS:
                 raise EngineError(f"account {account!r}: unknown standing method {method!r}")
@@ -790,7 +799,7 @@ class _Engine:
                 raw = _deadline_time(event)
                 if (
                     not isinstance(event, Received)
-                    and event.on >= OPENING_DAY
+                    and (event.on >= OPENING_DAY or event.id in self._blocks_2025)  # #481
                     and (first is None or raw < first[1])
                 ):
                     leaving = event.leaving if isinstance(event, WalletTx) else None
