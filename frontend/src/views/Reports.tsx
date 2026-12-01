@@ -33,6 +33,7 @@ import {
   isBlocked,
   type Late,
   type Movement,
+  type OpeningDiffers,
   type Part,
   type Pick,
   type Report,
@@ -234,6 +235,10 @@ function blocking(b: Blocking): string {
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }
 }
+
+/** Whether a differing date involves a gift's loss basis, which then is shown on both sides. */
+const lossSide = (d: OpeningDiffers) =>
+  d.loss_from !== null || d.allocated_loss_basis !== "0.00" || d.replaced_loss_basis !== "0.00";
 
 function lateText(l: Late): string {
   const basis = l.replayed
@@ -537,9 +542,9 @@ function MovementEntry({ m }: { m: Movement }) {
   if (m.draws.length > 0) lines.push(["Lots drawn from the pool", m.draws.map((d) => `${d.lot}: ${btc(d.sats)} BTC`).join("; ")]);
   if (m.recorded_at !== undefined) lines.push(["Allocation made", m.recorded_at]);
   if (m.replaced !== undefined && m.replaced.length > 0)
-    lines.push(["Lots replaced", m.replaced.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
+    lines.push(["Lots replaced", m.replaced.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}${c.loss_basis !== null ? `, loss basis ${c.loss_basis} from ${c.loss_from ?? ""}` : ""}${c.always_long ? ", inherited" : ""}`).join("; ")]);
   if (m.lots !== undefined && m.lots.length > 0)
-    lines.push(["Lots allocated", m.lots.map((l) => `${l.lot}: ${btc(l.sats)} BTC acquired ${l.acquired}, basis ${l.basis}${l.loss_basis !== null ? `, loss basis ${l.loss_basis} from ${l.received ?? ""}` : ""}${l.always_long ? ", inherited" : ""}`).join("; ")]);
+    lines.push(["Lots allocated", m.lots.map((l) => `${l.lot}: ${btc(l.sats)} BTC acquired ${l.acquired}, basis ${l.basis}${l.received !== null ? `, a gift received ${l.received}` : ""}${l.loss_basis !== null ? `, loss basis ${l.loss_basis}` : ""}${l.always_long ? ", inherited" : ""}`).join("; ")]);
   if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
   return (
     <li className="audit-entry" data-event={m.event ?? m.outpoint ?? m.transaction}>
@@ -781,7 +786,7 @@ export function Reports({ session }: { session: string }) {
                   <p key={`late-${w.event}`} className="report-warning audit-opening-late">
                     Event {w.event}, the 2025 opening allocation, was made {w.recorded_at}, not before{" "}
                     {w.first === null
-                      ? `the 2025 return's due date (${w.deadline})`
+                      ? `the 2025 return's due date, April 15, 2026 (counted from when that day begins anywhere, ${w.deadline})`
                       : `your first 2025 sale, disposition or transfer (${typeof w.first === "number" ? `event ${w.first}` : "outpoint" in w.first ? `coin ${w.first.outpoint}` : `transaction ${w.first.transaction}`}, ${w.deadline})`}
                     . It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).
                   </p>
@@ -799,8 +804,10 @@ export function Reports({ session }: { session: string }) {
                           Acquired {d.acquired}
                           {d.gift ? `, a gift received ${d.fifo ?? ""}` : ""}
                           {d.always_long ? ", inherited" : ""}: allocated {btc(d.allocated_sats)} BTC, basis{" "}
-                          {d.allocated_basis}; replaced {btc(d.replaced_sats)} BTC,{" "}
-                          {d.unknown ? "some of unknown basis" : `basis ${d.replaced_basis}`}
+                          {d.allocated_basis}
+                          {lossSide(d) ? `, loss basis ${d.allocated_loss_basis}` : ""}; replaced {btc(d.replaced_sats)}{" "}
+                          BTC, {d.unknown ? "some of unknown basis" : `basis ${d.replaced_basis}`}
+                          {lossSide(d) && !d.unknown ? `, loss basis ${d.replaced_loss_basis}` : ""}
                         </li>
                       ))}
                     </ul>

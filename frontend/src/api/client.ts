@@ -616,7 +616,16 @@ export type Movement = {
   created: { lot: string; acquired: string; sats: number; basis: string; unknown_basis: boolean }[];
   draws: { lot: string; sats: number; outpoint: string }[]; // a received coin's pool draws (ADR 0041 §4)
   // a 2025 opening allocation's: the lots it replaced, the lots it made and when the user made it
-  replaced?: { lot: string; acquired: string; sats: number; basis: string; unknown_basis: boolean }[];
+  replaced?: {
+    lot: string;
+    acquired: string;
+    sats: number;
+    basis: string;
+    loss_basis: string | null;
+    loss_from: string | null;
+    always_long: boolean;
+    unknown_basis: boolean;
+  }[];
   lots?: OpeningLot[];
   recorded_at?: string;
   method: string | null;

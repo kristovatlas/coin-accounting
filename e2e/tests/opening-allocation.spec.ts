@@ -64,13 +64,14 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await page.locator("#event-at").fill("2025-01-03T10:00");
     await page.locator("#event-add").click();
     await expect(page.locator("#events-error")).toHaveText("Say how you allocated the basis: the method you used.");
-    await page.locator("#opening-method").fill("by account, oldest basis first");
+    const method = "<b>by account</b>, oldest basis first <img src=x>"; // user text, shown as text (T-104)
+    await page.locator("#opening-method").fill(method);
     const lot = page.locator("#opening-lots .opening-lot");
     await lot.nth(0).locator(".opening-btc").fill("0.0006");
     await lot.nth(0).locator(".opening-basis").fill("4.00");
     await lot.nth(0).locator(".opening-acquired").fill("2025-01-01"); // not before 2025
     await page.locator("#event-add").click();
-    await expect(page.locator("#events-error")).toHaveText("Lot 1: enter when it was acquired, before 2025.");
+    await expect(page.locator("#events-error")).toHaveText("Lot 1: enter when it was acquired, from 2009-01-03 (the first block) and before 2025.");
     await lot.nth(0).locator(".opening-acquired").fill("2020-06-01");
     await page.locator("#opening-add-lot").click();
     await lot.nth(1).locator(".opening-btc").fill("0.0004");
@@ -89,7 +90,8 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await expect(allocation.locator(".usd")).toHaveText("10.00"); // and basis
     const opening = (await allocation.locator(".id").textContent()) ?? "";
     const listed = page.locator(".opening-row");
-    await expect(listed.locator(".opening-method")).toHaveText("Method stated: by account, oldest basis first");
+    await expect(listed.locator(".opening-method")).toHaveText(`Method stated: ${method}`);
+    await expect(listed.locator(".opening-method b, .opening-method img")).toHaveCount(0);
     await expect(listed.locator(".opening-listed li")).toHaveText([
       `${opening}@1: 0.00060000 BTC, basis 4.00, acquired 2020-06-01`,
       `${opening}@2: 0.00040000 BTC, basis 6.00, acquired 2022-06-01, a gift received 2023-01-01, loss basis 5.00`,
@@ -127,8 +129,16 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await page.locator("#reports-refresh").click();
     const entry = page.locator(`#report-audit-trail .audit-entry[data-event="${opening}"]`);
     await expect(entry).toContainText(`Lots replaced${buy}: 0.00100000 BTC acquired 2024-06-01, basis 10.00`);
-    await expect(entry).toContainText(`${opening}@2: 0.00040000 BTC acquired 2022-06-01, basis 6.00, loss basis 5.00 from 2023-01-01`);
-    await expect(page.locator("#report-audit-trail .audit-opening-differs li")).toHaveCount(3);
+    await expect(entry).toContainText(`${opening}@2: 0.00040000 BTC acquired 2022-06-01, basis 6.00, a gift received 2023-01-01, loss basis 5.00`);
+    await expect(entry).toContainText("Allocation made2025-01-03T10:00:00");
+    const differs = page.locator("#report-audit-trail .audit-opening-differs li");
+    await expect(differs).toHaveCount(3);
+    await expect(differs.filter({ hasText: "Acquired 2024-06-01" })).toHaveText(
+      "Acquired 2024-06-01: allocated 0.00000000 BTC, basis 0.00; replaced 0.00100000 BTC, basis 10.00",
+    );
+    // a gift's loss basis is shown on both sides
+    await expect(differs.filter({ hasText: "Acquired 2022-06-01" })).toContainText("basis 6.00, loss basis 5.00; replaced");
+    await expect(page.locator("#report-audit-trail")).not.toContainText(method); // the method stays out of the trail
     await expect(page.locator("#report-audit-trail .audit-opening-late")).toHaveCount(0);
     expect(await violations()).toEqual([]);
   } finally {

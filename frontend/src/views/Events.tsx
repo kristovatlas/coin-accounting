@@ -65,8 +65,20 @@ function centsOf(text: string): bigint {
 
 const usdText = (cents: bigint) => `${cents / 100n}.${(cents % 100n).toString().padStart(2, "0")}`;
 
+const GENESIS = "2009-01-03"; // no bitcoin was acquired before the genesis block
+const MAX_LOTS = 1000; // the API's
+const MAX_BODY = 64 * 1024; // the API's JSON body limit (api/security.py)
+const MAX_SATS = 2_100_000_000_000_000n;
+
+/** The day before an ISO date, as an ISO date (UTC calendar arithmetic, no clock). */
+function dayBefore(day: string): string {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
 /** The rows as the API's lots, or the first problem with them. */
-function openingLots(rows: LotRow[]): OpeningLotInput[] | string {
+function openingLots(rows: LotRow[], made: string): OpeningLotInput[] | string {
   if (rows.length === 0) return "Add at least one lot.";
   const out: OpeningLotInput[] = [];
   for (const [i, r] of rows.entries()) {
@@ -74,7 +86,8 @@ function openingLots(rows: LotRow[]): OpeningLotInput[] | string {
     const sats = satsOf(r.btc);
     if (sats === null) return `Lot ${n}: enter its BTC, such as 0.015.`;
     if (!BASIS.test(r.basis.trim())) return `Lot ${n}: enter its USD basis, such as 1250.50, without $ or commas.`;
-    if (r.acquired === "" || r.acquired >= "2025-01-01") return `Lot ${n}: enter when it was acquired, before 2025.`;
+    if (r.acquired === "" || r.acquired < GENESIS || r.acquired >= "2025-01-01")
+      return `Lot ${n}: enter when it was acquired, from ${GENESIS} (the first block) and before 2025.`;
     if (r.received !== "" && (r.received < r.acquired || r.received >= "2025-01-01"))
       return `Lot ${n}: a gift is received on or after the donor acquired it, and before 2025.`;
     if (r.loss.trim() !== "") {
@@ -82,6 +95,9 @@ function openingLots(rows: LotRow[]): OpeningLotInput[] | string {
       if (!BASIS.test(r.loss.trim()) || centsOf(r.loss.trim()) >= centsOf(r.basis.trim()))
         return `Lot ${n}: a loss basis is the value at the gift, below the donor's basis.`;
     }
+    // storage's rule: the allocation (as a UTC date) is at most a day before the lot reached the user
+    if (dayBefore(r.received === "" ? r.acquired : r.received) > made.slice(0, 10))
+      return `Lot ${n}: the allocation is dated before you had this lot. Check its dates, or when you made the allocation.`;
     out.push({
       sats,
       basis: r.basis.trim(),
@@ -173,18 +189,25 @@ export function Events({ session }: { session: string }) {
     if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(at)) return setError("Enter when you made the allocation, in UTC.");
     if (method.trim() === "") return setError("Say how you allocated the basis: the method you used.");
     if ([...method.trim()].length > 500) return setError("Keep the method to 500 characters or fewer.");
-    const lots = openingLots(lotRows);
-    if (typeof lots === "string") return setError(lots);
+    if (lotRows.length > MAX_LOTS) return setError(`Enter at most ${MAX_LOTS} lots in one allocation.`);
+    const parsed = openingLots(lotRows, at);
+    if (typeof parsed === "string") return setError(parsed);
+    const total = parsed.reduce((sum, l) => sum + BigInt(l.sats), 0n);
+    if (total > MAX_SATS) return setError("The lots add up to more than 21 million BTC. Check their amounts.");
+    const basis = parsed.reduce((sum, l) => sum + centsOf(l.basis), 0n);
+    if (basis >= 10n ** 17n) return setError("The lots' basis adds up to more than the app can store. Check their amounts.");
     const event: EventInput = {
       kind: OPENING,
       account: Number(account),
       at: `${at.length === 16 ? `${at}:00` : at}Z`,
-      sats: lots.reduce((sum, l) => sum + l.sats, 0),
-      usd: usdText(lots.reduce((sum, l) => sum + centsOf(l.basis), 0n)),
+      sats: Number(total), // at most 21 million BTC: an exact integer
+      usd: usdText(basis),
       method: method.trim(),
-      lots,
+      lots: parsed,
       note: note.trim() === "" ? null : note.trim(),
     };
+    if (new TextEncoder().encode(JSON.stringify(event)).length > MAX_BODY)
+      return setError("This allocation has too many lots to send at once. Fold lots of the same date and basis together.");
     if (await run(() => addEvent(session, event))) {
       setMethod("");
       setLotRows([{ ...NEW_LOT }]);
@@ -339,8 +362,8 @@ export function Events({ session }: { session: string }) {
               wallet before 2025 may be allocated once, to the coins each account held at the start of 2025 (Rev.
               Proc. 2024-28). Enter the lots you allocated to this account, each with its BTC, basis and the date it was
               acquired. They replace the account's lots on 2025-01-01. Enter when you made the allocation: it counts
-              only if made before your first 2025 sale, disposition or transfer of bitcoin, or by the 2025 return's due
-              date if that came first; the reports warn if it was later. Allocating more BTC than the account held
+              only if made before your first 2025 sale, disposition or transfer of bitcoin, or before the 2025 return's
+              due date if that came first; the reports warn if it was later. Allocating more BTC than the account held
               blocks the reports; less leaves the rest with an unknown basis, which blocks them too. You don't need
               this if you already tracked your coins per wallet.
             </p>
@@ -397,7 +420,7 @@ export function Events({ session }: { session: string }) {
                 ))}
               </tbody>
             </table>
-            <button id="opening-add-lot" type="button" disabled={lotRows.length >= 1000} onClick={() => setLotRows((rows) => [...rows, { ...NEW_LOT }])}>
+            <button id="opening-add-lot" type="button" disabled={lotRows.length >= MAX_LOTS} onClick={() => setLotRows((rows) => [...rows, { ...NEW_LOT }])}>
               Add a lot
             </button>
           </div>
