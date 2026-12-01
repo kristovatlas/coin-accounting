@@ -764,16 +764,33 @@ def test_a_transaction_below_the_confirmation_threshold_blocks_t207(
     assert run.blocking[-len(run.unchecked) :] == run.unchecked
 
 
+def _earlier_lot(conn: sqlite3.Connection, chain: Chain) -> int:
+    """A buy a day before `chain.bought()`'s, linked to output 0 of tx 3, a coin nothing spends: the
+    wallet's FIFO order takes its lot first, so a test can tell FIFO's lots from the spent coin's."""
+    at = BOUGHT - timedelta(days=1)
+    chain.tx(
+        h(3),
+        90,
+        at,
+        ((Outpoint(h(98), 0), TxOut(5_000, STRANGER, KEYHASH)),),
+        (TxOut(1_000, WALLET_SCRIPT, KEYHASH), TxOut(3_900, STRANGER, KEYHASH)),
+    )
+    earlier = ev.add_event(conn, ev.Event("buy", chain.wallet, at, 1_000, D("8.00")), at=AT)
+    tr.add_link(conn, earlier, tr.Link(h(3), 0, 1_000), at=AT)
+    return earlier
+
+
 def test_an_unconfirmed_spend_with_a_stored_choice_still_takes_its_coins_lots_t207(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """The ledger's own checks can block a spend it still passes to the engine (`unconfirmed`, T-207):
-    the report is blocked, but its lots are its coin's, not FIFO's or the stored choice's, so it is listed
-    in `traced` (#372)."""
+    """The ledger's own `unconfirmed` check can block a spend it still passes to the engine (T-207): the
+    report is blocked, but its lots are its coin's, not FIFO's or the stored choice's, so it is listed in
+    `traced` (#372). An earlier buy, on a coin the spend doesn't spend, is FIFO's and the choice's lot."""
     conn, ledger = db
+    earlier = _earlier_lot(conn, chain)
     buy = chain.bought()
     spend = chain.spend(height=Chain.TIP_HEIGHT)  # one confirmation
-    ev.identify(conn, spend, (ev.Choice(str(buy), 600),), SPENT, at=AT)
+    ev.identify(conn, spend, (ev.Choice(str(earlier), 600),), SPENT, at=AT)
     run = ledger.run()
     assert Unchecked(spend, "unconfirmed") in run.unchecked
     assert run.traced == (spend,)
@@ -1228,7 +1245,8 @@ def test_a_self_transfer_whose_fee_isnt_its_transactions_blocks_adr0043(
     recorded against a 10-sat fee can't be traced, so it blocks (`fee_mismatch`) and is figured by FIFO,
     provisionally (#372)."""
     conn, ledger = db
-    chain.bought()
+    earlier = _earlier_lot(conn, chain)
+    buy = chain.bought()
     _paying(
         chain, TxOut(600, OTHER_SCRIPT, "witness_v0_keyhash"), TxOut(390, WALLET_SCRIPT, "witness_v0_keyhash")
     )
@@ -1240,13 +1258,20 @@ def test_a_self_transfer_whose_fee_isnt_its_transactions_blocks_adr0043(
     run = ledger.run()
     assert run.unchecked == (Unchecked(move, "fee_mismatch"),)
     assert wallet_txs(run) == []
-    (moved,) = run.result.moves  # by FIFO, provisionally
-    assert (moved.transfer, moved.to, moved.sats) == (str(move), str(chain.other), 600)
+    (moved,) = run.result.moves  # by FIFO, provisionally: the earlier buy's lot
+    assert (moved.transfer, moved.lot, moved.to, moved.sats) == (
+        str(move),
+        str(earlier),
+        str(chain.other),
+        600,
+    )
     conn.execute("UPDATE event SET sats = 610, fee_sats = 10 WHERE id = ?", (move,))  # its real fee
     run = ledger.run()
-    assert run.unchecked == ()
+    assert (run.unchecked, run.blocking) == ((), ())
     (wtx,) = wallet_txs(run)
     assert wtx.txid == h(2)
+    (moved,) = run.result.moves  # now by its coin: the later buy's lot
+    assert (moved.transfer, moved.lot, moved.to, moved.sats) == (str(move), str(buy), str(chain.other), 600)
 
 
 def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
@@ -1257,6 +1282,7 @@ def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
     rather than the payment vanishing as fee or moving with the transfer (#372). Meanwhile the transfer is
     figured by FIFO, provisionally, as any blocked wallet transaction is."""
     conn, ledger = db
+    earlier = _earlier_lot(conn, chain)
     buy = chain.bought()
     _paying(
         chain,
@@ -1282,8 +1308,13 @@ def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
         (str(move), "unclassified_output")
     ]
     # figured by FIFO meanwhile: the transfer moves its own 600 sats, not the stranger's 300 with them
-    (moved,) = run.result.moves
-    assert (moved.transfer, moved.to, moved.sats) == (str(move), str(chain.other), 600)
+    (moved,) = run.result.moves  # FIFO's lot, the earlier buy's, not the spent coin's or the choice's
+    assert (moved.transfer, moved.lot, moved.to, moved.sats) == (
+        str(move),
+        str(earlier),
+        str(chain.other),
+        600,
+    )
     # passed to the engine, so listed as traced and its choice as not used, though the engine blocked it
     assert (run.traced, run.ignored) == ((move,), (move,))
 
