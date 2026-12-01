@@ -216,12 +216,20 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     await page.locator("#reports-refresh").click();
     const shortfall =
       `Event ${shortId}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, ` +
-      "so the rest has no basis. Correct the account's earlier events, or the allocation. " +
+      "so the rest has no basis. Correct the account's events before 2025 (a missing or duplicated one), or the allocation. " +
       `Allocations can't be edited yet: clear any choice of lots naming event ${shortId}'s lots (such as ${shortId}@1), ` +
       "remove it under Events, enter it again, dated when you made the allocation it records, then choose its lots again by the new id.";
     for (const report of ["#report-8949", "#report-income", "#report-summary", "#report-holdings", "#report-audit-trail"]) {
-      await expect(page.locator(`${report} .report-blocked li`).filter({ hasText: `Event ${shortId},` })).toHaveText(shortfall);
+      const named = page.locator(`${report} .report-blocked li`).filter({ hasText: `Event ${shortId},` });
+      await expect(named).toHaveCount(1);
+      await expect(named).toHaveText(shortfall);
       await expect(page.locator(`${report} .report-opening-late`)).toHaveText([warning]); // shown blocked too
+      await expect(page.locator(report)).not.toContainText("half of it"); // its stated method stays out (T-702)
+    }
+    for (const route of ["8949?year=2025", "income?year=2025", "summary?year=2025", "holdings?as_of=2025-12-31", "audit-trail?year=2025"]) {
+      const [, report] = await api(page, "GET", `/api/reports/${route}`);
+      expect((report as { blocked?: unknown }).blocked).toBeDefined();
+      expect(JSON.stringify(report)).not.toContain("half of it"); // nor a blocked report's JSON (T-702)
     }
 
     // Last, as a wallet with no tracking start blocks the reports: the form warns of a coin-traced wallet's allocation.
