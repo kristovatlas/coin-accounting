@@ -498,10 +498,11 @@ def traced_wallets(
         blocks.add(*found)
         del moved[found[0].event]
     spends, places, moments = order.spends, order.places, order.moments
-    # an unnamed transaction's outputs hold its lots too (§2.6)
-    spent_txs = {tx.txid for tx in spends.values()} | {
-        u.tx.txid for k, u in unnamed.items() if k in order.received
-    }
+    # an unnamed transaction's outputs hold its lots too (§2.6); `whole`, the outputs links cover whole
+    spent_txs, whole = (
+        {tx.txid for tx in spends.values()} | {u.tx.txid for k, u in unnamed.items() if k in order.received},
+        _covered(chain, links),
+    )
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
     for event_id, held in sorted(links.items()):
         e = by_id[event_id]
@@ -514,7 +515,7 @@ def traced_wallets(
         tx = _linked(chain, held[0].link.txid) if held else None
         # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
         checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
-        if tx is None or checked is None:
+        if tx is None or checked is None or _part_of_own_coin(tx, held, whole, chain.owners):
             unchecked.append(Unchecked(event_id, "bad_link"))
             continue
         arrivals[event_id] = (tx, held, checked)
@@ -1435,6 +1436,15 @@ def _identical(
         if len(named) > 1 or by_id[min(named)].kind not in ACQUISITIONS:
             out |= named
     return out
+
+
+def _part_of_own_coin(tx: Tx, held: Sequence[Linked], whole: Set[str], owners: Mapping[str, int]) -> bool:
+    """Whether an arrival links part of a coin made by a transaction spending the user's own coins
+    (T-508, #293): it isn't a receipt from outside (§4), so nothing would account for the rest, which
+    would hold no lot, unreported, until spent. A traced spend's outputs are refused already (§2.6); this
+    covers one from a wallet that isn't traced (no tracking start), whatever the links' events."""
+    spends_own = any(i.spent is not None and i.spent.script_hex in owners for i in tx.inputs)
+    return spends_own and any(h.link.outpoint not in whole for h in held)
 
 
 def _coins(
