@@ -14,9 +14,14 @@ ENGINEERING §2.3 says three development downloads get more than a hash check:
 - **`bitcoind`**, used only for regtest tests: `SHA256SUMS` plus a threshold of builder signatures from pinned `guix.sigs` keys.
 - **pnpm:** the npm registry's signature and provenance attestation, listed for M0.2.
 
-None of these signature checks was built (#15). `scripts/toolchain.py` checks each download against the SHA-256 or sha512 committed in `scripts/toolchain.lock`. That hash was checked against the publisher's checksum file when the version was pinned, and every later install, and every installed file before each use, is checked against it. So the control in force is a hash pin, trusted on first use against the publisher's checksum file. The documents claim more than that.
+None of these signature checks was built (#15). What `scripts/toolchain.py` does:
 
-These are development and CI tools only. The shipped app never downloads, installs or checks Bitcoin Core: the user runs their own node, and the app connects to whatever node it is pointed at (architecture §3). The owner's position (2026-12-01, #15): users check their own Bitcoin Core download as they see fit, and the app should not try to check the node itself.
+- Each download is checked against the SHA-256 or sha512 committed in `scripts/toolchain.lock` before it is unpacked. For Node and `bitcoind`, that hash matched the publisher's checksum file (`SHASUMS256.txt`, `SHA256SUMS`) when the version was pinned. For pnpm, it is the npm registry's own `integrity` value: there is no separate checksum file.
+- The installed tree's digest is recorded at install time, in `.installed.json`. It is checked again before each install target runs, and by the regtest harness before each run that uses `bitcoind`. That catches accidental or partial changes. It doesn't catch a local attacker who rewrites both the files and the marker (T-603, R-6).
+
+So the control in force is a hash pin, trusted on first use. The documents claim more than that: ENGINEERING §2.1 and §2.3, THREAT_MODEL T-603, DEPENDENCIES' toolchain table, and PLAN's M0.2 list.
+
+These tools run only on development machines and in CI (architecture §9), and none of them ships. But Node and pnpm build the frontend bundle the app serves, so they write a shipped artifact. The shipped app never downloads, installs or verifies the Bitcoin Core binary. The user runs their own node, and the app connects to it over loopback RPC (architecture §1, §5 F2), where it checks the node's version and configuration, never its binary. The owner's position (2026-12-01, #15): users check their own Bitcoin Core download as they see fit, and the app should not try to verify the binary itself.
 
 ## Considered Options
 
@@ -28,16 +33,16 @@ These are development and CI tools only. The shipped app never downloads, instal
 
 Chosen option: **2** (the owner, 2026-12-01: "hash pin without sig check is fine for v1").
 
-- ENGINEERING §2.3, THREAT_MODEL T-603 and DEPENDENCIES describe each of the three downloads as hash-pinned, trusted on first use against the publisher's checksum file, with no signature check.
+- ENGINEERING §2.1 and §2.3, THREAT_MODEL T-603, DEPENDENCIES and PLAN describe each of the three downloads as hash-pinned and trusted on first use, with no signature check: against the publisher's checksum file for Node and `bitcoind`, and the npm registry's integrity value for pnpm.
 - #15 stays open, for after v1.
-- Nothing changes for the shipped app. It still never checks the user's Bitcoin Core binary (architecture §3).
+- Nothing changes for the shipped app. It still never verifies the user's Bitcoin Core binary.
 
 ### Consequences
 
 - Good: the documents match what runs, and v1 isn't held up by keyring management for tools that never ship.
-- Bad: a release-server or checksum-file compromise at the moment a version was pinned would not have been caught by a signature. A later tampered download is still caught by the committed hash. The risk is to development machines and CI, not to users' data. ENGINEERING §2.4's review of each version bump, and its cooldown, still apply.
+- Bad: a compromised release server or checksum file at the time a version is pinned isn't caught: a signature check would have caught it. The exposure recurs at every re-pin (a Node LTS update, a new `bitcoind` version) until #15 is done. ENGINEERING §2.4's review and cooldown don't check a checksum file's authenticity. A tampered download after the pin is still caught by the committed hash. A tampered `bitcoind` affects only tests on development machines and CI. A tampered Node or pnpm could also alter the frontend bundle the app serves, and through it reach the user's data in the UI and API. ENGINEERING §2.4's review of each version bump, and its cooldown, still apply.
 
 ## References
 
-- ENGINEERING §2.3; THREAT_MODEL T-603; DEPENDENCIES' toolchain table; architecture §3
+- ENGINEERING §2.1, §2.3; THREAT_MODEL T-603, R-6; DEPENDENCIES' toolchain table; PLAN M0.2; architecture §1, §5 (F2), §9
 - #15 (found in PR #7's review panel, round 1)

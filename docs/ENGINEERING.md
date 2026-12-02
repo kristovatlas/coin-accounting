@@ -38,7 +38,7 @@ Configured in `pnpm-workspace.yaml`. Since pnpm 11, `.npmrc` is read only for au
 | Auto-install | `verifyDepsBeforeRun: error`: `pnpm run`/`exec` refuse to run with stale dependencies instead of installing silently |
 | Lockfile | `pnpm-lock.yaml` committed; installs use `--frozen-lockfile` |
 | Runtime assets | Everything bundled; no CDN, web fonts or remote resources (THREAT_MODEL T-106) |
-| Node.js | Version pinned (`.node-version`), installed from nodejs.org release tarballs checked against the signed `SHASUMS256.txt` (§2.3) |
+| Node.js | Version pinned (`.node-version`), installed from nodejs.org release tarballs checked against the SHA-256 committed in `scripts/toolchain.lock`, which matched `SHASUMS256.txt` at pin time; the `.asc` signature isn't checked (§2.3, ADR 0051) |
 
 ### 2.2 Python (backend)
 
@@ -443,4 +443,4 @@ A change is done only when:
 | 2026-10-09 | 0.2.35 | §4.1: what "storage format changes" covers for user-DB migrations, per ADR 0038 (#232), which the owner accepts before this lands: a migration within PLAN §2's data model needs no ADR of its own; the cases that still do are listed there |
 | 2026-11-30 | 0.2.36 | §2.3: the `make mutation` target, so §3.4's mutation runs can happen (#499): `mutmut` 3.7.0 joins the dev group, with `libcst` pinned at 1.8.6 and its native dependencies allowed by ADR 0049 (DEPENDENCIES.md), and the agent guard allows the target with `MUTANTS` patterns of module-name characters and `*` only. §3.4 itself is unchanged. |
 | 2026-12-01 | 0.2.37 | §3.4: each pytest run in a mutation run gets its own temporary directory. mutmut's concurrent runs shared pytest's numbered directory, where one could delete another's mid-test, and the failures counted as kills: the first two full runs missed 33 and 15 survivors (#499). |
-| 2026-12-01 | 0.2.38 | §2.3 (ADR 0051, #15): Node, `bitcoind` and pnpm are hash-pinned, trusted on first use against the publisher's checksum file. Their signature checks are deferred past v1 (owner, 2026-12-01), and the table no longer claims them |
+| 2026-12-01 | 0.2.38 | §2.1, §2.3 (ADR 0051, which the owner accepts before this lands; #15): Node and `bitcoind` are hash-pinned, trusted on first use against the publisher's checksum file, and pnpm against the npm registry's integrity value. Their signature checks are deferred past v1 (owner, 2026-12-01), and the tables no longer claim them |
