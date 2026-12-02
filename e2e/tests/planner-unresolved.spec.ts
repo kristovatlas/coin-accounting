@@ -1,10 +1,12 @@
-// The sell planner's notices for transactions it can't see whole and for receipts it can't apply (PLAN §5,
+// The sell planner's notices for transactions it can't see whole and for overrides it can't apply (PLAN §5,
 // M4; THREAT_MODEL T-511; #611). On the harness's payment chain (e2e/harness/payment.py), before any
 // transaction is opened in the graph, the plan lists the wallet's three transactions as not held whole in
 // the cache, so links through them may be missing; opening two of them in the graph removes those two from
-// the list. An override stored for a coin that isn't the wallet's is listed as one the plan couldn't
-// apply, with that reason, and links nothing. The production build under the real CSP. Synthetic regtest
-// data only.
+// the list. Of two overrides the user stores, the one for the wallet's received coin is applied (the
+// plan's only link), and the one for a coin that isn't the wallet's is listed as one the plan couldn't
+// apply, with that reason; both stay listed as the user's, with an undo. (A receipt the plan can't apply
+// can't be recorded through the app: a custodian is always an exchange, which knows the user's identity.)
+// The production build under the real CSP. Synthetic regtest data only.
 import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
@@ -85,23 +87,32 @@ test("the sell planner lists transactions not held whole, and an override it can
     await expect.poll(listed).toEqual([chain.funding_txid]);
     await expect(page.locator("#planner-partial")).toHaveCount(0); // Core sent each input's spent coin
 
-    // An override the user stored for a coin that isn't the wallet's: the funding's output that paid the
-    // exchange's address, which the receipt then spent. The API stores it (it names any coin, and the plan
-    // decides what it applies to), so the plan lists it as one it couldn't apply, with the reason.
+    // Two overrides the user stores (through the API, which takes any coin and leaves the plan to decide
+    // what each applies to): that the exchange can link the wallet's received coin, which the plan applies,
+    // and that it can link the funding's output 1, the exchange's own coin (which the receipt spent), which
+    // the plan can't apply, as the coin isn't the wallet's.
     const exchange = await post(page, "/api/entities", { name: "An exchange", kind: "exchange" });
-    const theirs = { txid: chain.funding_txid, vout: 1 }; // harness.payment: the funding's output 1
-    const status = await page.evaluate(async (body) => {
-      const response = await fetch("/api/tags/doxx-override", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}`,
-          "Content-Type": "application/json",
+    const override = async (txid: string, vout: number) => {
+      const status = await page.evaluate(
+        async (body) => {
+          const response = await fetch("/api/tags/doxx-override", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(body),
+          });
+          return response.status;
         },
-        body: JSON.stringify(body),
-      });
-      return response.status;
-    }, { ...theirs, entity_id: exchange, present: true });
-    expect(status).toBe(200);
+        { txid, vout, entity_id: exchange, present: true },
+      );
+      expect(status).toBe(200);
+    };
+    const received = `${chain.receipt_txid}:0`;
+    const theirs = `${chain.funding_txid}:1`; // harness.payment: the funding pays EXCHANGE at output 1
+    await override(chain.receipt_txid, 0);
+    await override(chain.funding_txid, 1);
 
     const unresolved = page.locator("#planner-unresolved");
     await expect(async () => {
@@ -110,12 +121,31 @@ test("the sell planner lists transactions not held whole, and an override it can
     }).toPass({ timeout: 30_000 });
     await expect(unresolved).toContainText("Some recorded receipts or overrides couldn't be applied:");
     const item = unresolved.locator("li");
-    await expect(item).toHaveCount(1);
-    await expect(item).toHaveText(
-      `Your override for ${theirs.txid}:${theirs.vout} and An exchange: the coin isn't one of yours`,
-    );
-    // It links nothing: none of the wallet's coins is listed as the exchange's.
-    await expect(page.locator("#sell-planner .planner-utxos .planner-link")).toHaveCount(0);
+    await expect(item).toHaveCount(1); // only the one on the exchange's coin
+    await expect(item).toHaveText(`Your override for ${theirs} and An exchange: the coin isn't one of yours`);
+    // The applied one is the only link in the plan: on the received coin, set by the user.
+    const links = page.locator("#sell-planner .planner-utxos .planner-link");
+    await expect(links).toHaveCount(1);
+    const row = (outpoint: string) =>
+      page.locator("#sell-planner .planner-utxos tbody tr", {
+        has: page.locator("td.planner-outpoint", { hasText: new RegExp(`^${outpoint}$`) }),
+      });
+    // The wallet's two unspent coins are both still listed: the payment's change, unlinked, and the
+    // received coin, with the link.
+    await expect(page.locator("#sell-planner .planner-utxos tbody tr")).toHaveCount(2);
+    await expect(row(`${chain.payment_txid}:1`).locator(".planner-link")).toHaveCount(0);
+    await expect(row(`${chain.payment_txid}:1`)).toHaveCount(1);
+    const link = row(received).locator(".planner-link");
+    await expect(link).toHaveCount(1);
+    await expect(link).toHaveClass(/planner-certain/);
+    await expect(link).toContainText("An exchange");
+    await expect(link).toContainText("set by you");
+    // Both are listed as the user's, with an undo, the unresolved one too.
+    const stored = page.locator("#planner-overrides li");
+    await expect(stored).toHaveCount(2);
+    await expect(stored.filter({ hasText: `${theirs}: An exchange can link it` })).toHaveCount(1);
+    await expect(stored.filter({ hasText: `${received}: An exchange can link it` })).toHaveCount(1);
+    await expect(page.locator("#planner-overrides .planner-undo-override")).toHaveCount(2);
     await expect(page.locator("#sell-planner")).not.toContainText(/private|clean/i); // T-505
     expect(await violations()).toEqual([]);
   } finally {
