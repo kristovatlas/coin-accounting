@@ -18,6 +18,7 @@ from coinacct.api.app import create_app
 from coinacct.api.session import Sessions
 from coinacct.domain.chain import Outpoint, TxIn, TxOut
 from coinacct.domain.secret import Secret
+from coinacct.services import ledger as ledger_service
 from coinacct.services.events import Events
 from coinacct.services.exports import Exports
 from coinacct.services.ledger import Ledger
@@ -40,6 +41,7 @@ from tests.unit.api.test_reports_api import (
     TOKEN,
     WALLET_SCRIPT,
     World,
+    _mark,
     consolidate,
 )
 
@@ -535,3 +537,36 @@ def test_a_withdrawals_created_lot_names_its_account_in_the_csv_adr0009(w: Expor
     )
     moved = rows[(str(withdrawal), "moved")]
     assert (moved["into"], moved["part_account"]) == (f"{lot}@{withdrawal}", str(w.wallet))
+
+
+def test_a_csv_export_names_each_coin_tracing_record_entered_after_the_fact_adr0041(
+    w: Exporting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The audit trail's envelope lists the ledger's after-the-fact marks in full, as the JSON envelope's
+    `after_the_fact` does (ADR 0041 §5). The other reports' CSVs, the files most likely to leave the
+    machine, give only how many and their change-log rows: no output or txid."""
+    w.sale()
+    start = ledger_service.AfterTheFact(
+        13,
+        "2025-03-02T00:00:00+00:00",
+        "tracking_start",
+        "4",
+        "cc" * 32,
+        datetime(2024, 6, 1, 12, tzinfo=UTC),
+    )
+    monkeypatch.setattr(ledger_service, "after_the_fact", lambda _log, _chain, _covered: (_mark(), start))
+    reply = w.post("/api/exports/8949/download", {"year": "2025"})
+    body = reply.body.decode("utf-8")
+    *_, envelope = _parts(body)
+    assert [v for k, v in envelope[1:] if k == "after_the_fact"] == [
+        "2 coin tracing record(s) changed after the fact (change log 12, 13): the audit trail names each"
+    ]
+    assert not any(t in body for t in ("aa" * 32, "bb" * 32, "cc" * 32))
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    *_, envelope = _parts(reply.body.decode("utf-8"))
+    assert [v for k, v in envelope[1:] if k == "after_the_fact"] == [
+        f"link change 12 at 2025-03-01T00:00:00+00:00: output {'aa' * 32}:0 was spent by {'bb' * 32}"
+        " at 2025-02-01T12:00:00+00:00",
+        f"tracking start change 13 at 2025-03-02T00:00:00+00:00: account 4's coin {'cc' * 32} it classifies"
+        " arrived at 2024-06-01T12:00:00+00:00",
+    ]
