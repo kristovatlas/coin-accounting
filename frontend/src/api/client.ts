@@ -456,10 +456,23 @@ export type AccountSetting = {
   automatic: boolean;
   issues_1099da: boolean;
 };
+/** A coin tracing record changed after the chain had settled what it changes (ADR 0041 §5, as ADR 0050
+ * amends it): a link removed or entered again after its output was spent, or a later tracking start set
+ * or changed after a coin it classifies arrived. A record's first entry is never one. */
+export type AfterTheFact = {
+  log: number;
+  at: string;
+  kind: "link" | "tracking_start";
+  subject: string; // the output (txid:vout), or the account's id
+  txid: string; // the spend, or the first coin it classifies
+  coin_at: string; // that transaction's block time
+};
+
 /** What every report carries, blocked or not (PLAN §8, T-503, T-507), with the stale warnings (T-508). */
 export type Envelope = {
   stale: StaleWarning[];
   automatic: number[];
+  after_the_fact: AfterTheFact[];
   app_version: string;
   ruleset: string;
   settings: { time_zone: string; confirmations: number; accounts: AccountSetting[] };
