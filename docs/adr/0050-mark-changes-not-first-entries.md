@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: 0041
 date: 2026-11-30
 deciders: repository owner (human), drafted by Claude Code
