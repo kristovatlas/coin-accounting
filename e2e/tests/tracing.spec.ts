@@ -184,11 +184,12 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     // #479: an override that no longer applies says why. A regtest reorg isn't scripted, so the listing's
     // reply is rewritten as the server gives a moved one (another block's copy, more than one: no time);
     // a real replacement (a minute later) makes the view list it again.
+    let reason = "moved";
     await page.route("**/api/block-times", async (route) => {
       if (route.request().method() !== "GET") return route.continue();
       const real = await route.fetch();
       const body = (await real.json()) as { block_times: Record<string, unknown>[] };
-      for (const b of body.block_times) Object.assign(b, { block_time: null, applies: false, not_applying: "moved" });
+      for (const b of body.block_times) Object.assign(b, { block_time: null, applies: false, not_applying: reason });
       await route.fulfill({ response: real, json: body });
     });
     await page.locator("#override-txid").fill(txid); // a set clears both fields
@@ -198,6 +199,13 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await expect(override.locator(".override-stale")).toContainText("now in another block");
     await expect(override.locator(".override-stale")).toContainText("A report that uses it is blocked");
     await expect(override.locator(".override-block-time")).toHaveText("—");
+    // a reason the screen doesn't know, even one named like an inherited property, still says something
+    reason = "constructor";
+    await page.locator("#override-txid").fill(txid);
+    await page.locator("#override-at").fill(new Date(((blockTime ?? 0) + 180) * 1000).toISOString().slice(0, 16));
+    await page.locator("#override-set").click();
+    await expect(page.locator("#tracing-error")).toHaveCount(0);
+    await expect(override.locator(".override-stale")).toHaveText(/^\s*Not applied: reload\.$/);
     await page.unroute("**/api/block-times");
     await override.locator(".withdraw-override").click();
     await expect(page.locator("#block-times")).toHaveCount(0);
