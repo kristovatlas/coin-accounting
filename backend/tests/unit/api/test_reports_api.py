@@ -15,6 +15,7 @@ from coinacct.api.app import create_app
 from coinacct.api.session import Sessions
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.domain.version import APP_VERSION
+from coinacct.services import ledger as ledger_service
 from coinacct.services.events import Events
 from coinacct.services.ledger import Ledger
 from coinacct.services.reports import UNSUPPORTED, Reports
@@ -254,9 +255,10 @@ def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
             "positions": list(POSITIONS),  # ADR 0040's among them (PLAN M7)
             "stale": [],
             "automatic": [],
+            "after_the_fact": [],
         }
         assert envelope["unsupported"] == list(UNSUPPORTED)
-        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 10)
+        assert (envelope["ruleset"], envelope["input_hash_format"]) == (RULESET, 11)
 
 
 def test_an_event_on_a_reorged_transaction_blocks_every_report_t506(world: World) -> None:
@@ -682,7 +684,7 @@ def test_every_report_carries_the_envelope_t507(world: World) -> None:
         out = world.get(route).json()
         assert "blocked" not in out, route
         assert out["app_version"] == APP_VERSION, route
-        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 10), route
+        assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 11), route
         assert out["settings"] == _settings(world, "America/New_York"), route
         assert out["unsupported"] == list(UNSUPPORTED), route
         hashes.add(_hash(out))
@@ -703,7 +705,7 @@ def test_a_blocked_report_carries_the_envelope_t507(world: World) -> None:
             out["settings"],
             out["input_hash_format"],
             out["unsupported"],
-        ) == (APP_VERSION, RULESET, _settings(world), 10, list(UNSUPPORTED)), route
+        ) == (APP_VERSION, RULESET, _settings(world), 11, list(UNSUPPORTED)), route
         assert type(out["input_hash_format"]) is int, route
         _hash(out)
 
@@ -831,3 +833,49 @@ def test_the_audit_trail_shows_a_transaction_no_event_records_by_its_txid_adr004
         [],
         [],
     )
+
+
+def _mark() -> ledger_service.AfterTheFact:
+    return ledger_service.AfterTheFact(
+        12,
+        "2025-03-01T00:00:00+00:00",
+        "link",
+        "aa" * 32 + ":0",
+        "bb" * 32,
+        datetime(2025, 2, 1, 12, tzinfo=UTC),
+    )
+
+
+def test_every_report_marks_coin_tracing_records_entered_after_the_fact_adr0041(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0041 §5, as ADR 0050 amends it: the ledger's after-the-fact marks reach every report's
+    envelope, built or blocked (the marks themselves: `unit/services/test_ledger_after_the_fact.py`)."""
+    ids = _sales(world)
+    # the fixture's links were entered after their coins were spent, but each is its link's first row:
+    # a first entry, never marked (ADR 0050)
+    assert world.get(ROUTES[0]).json()["after_the_fact"] == []
+    # removed and entered again, after the spend: both rows change the link, and both are marked
+    coin_a = f"{1:064x}"  # the first coin the fixture cached
+    tracing.remove_link(world.db, ids["wa"], coin_a, 0, at=NOW)
+    tracing.add_link(world.db, ids["wa"], tracing.Link(coin_a, 0, 1_000), at=NOW)
+    changed = world.get(ROUTES[0]).json()["after_the_fact"]
+    assert [(m["kind"], m["subject"]) for m in changed] == [("link", f"{coin_a}:0")] * 2
+    assert changed[0]["log"] + 1 == changed[1]["log"]  # the removal, then the link entered again
+    monkeypatch.setattr(ledger_service, "after_the_fact", lambda _log, _chain, _covered: (_mark(),))
+    shown = {
+        "log": 12,
+        "at": "2025-03-01T00:00:00+00:00",
+        "kind": "link",
+        "subject": "aa" * 32 + ":0",
+        "txid": "bb" * 32,
+        "coin_at": "2025-02-01T12:00:00+00:00",
+    }
+    for route in ROUTES:
+        assert world.get(route).json()["after_the_fact"] == [shown], route
+    world.add(
+        "gift_in", world.wallet, "2024-01-02T12:00:00Z", 1_000, fmv="10.00", donor_acquired="2020-01-01"
+    )
+    for route in ROUTES:
+        out = world.get(route).json()
+        assert "blocked" in out and out["after_the_fact"] == [shown], route
