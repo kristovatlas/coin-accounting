@@ -68,8 +68,10 @@ class Timed:
 
 @dataclass
 class Scanner:
-    """Runs `scanblocks` and aborts only a scan it started itself (T-212). `abort_rpc` is a second
-    client with a short timeout, since the first may be the one that just failed."""
+    """Runs `scanblocks`, and aborts the node's running scan when the check's own may still be running:
+    an interrupt or a transport error during its `scanblocks` call (T-212). Core's abort isn't tied to
+    a caller, so with the app running it could stop the app's scan instead: stop the app first.
+    `abort_rpc` is a second client with a short timeout, since the first may be the one that failed."""
 
     rpc: Any
     abort_rpc: Any
@@ -99,10 +101,12 @@ class Scanner:
         return Timed(seconds, tuple(blocks))
 
     def _abort(self) -> None:
+        # recorded before the call, so an interrupt during the abort still reports a scan left running
+        self.aborted.append(False)
         try:
-            self.aborted.append(self.abort_rpc.call("scanblocks", ["abort"]) is True)
+            self.aborted[-1] = self.abort_rpc.call("scanblocks", ["abort"]) is True
         except RpcError:
-            self.aborted.append(False)
+            pass
 
 
 def activity(
@@ -208,6 +212,8 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     stop = tip - TIP_MARGIN
     if stop < 0:
         raise CheckError(f"the chain has {tip} blocks; it needs more than {TIP_MARGIN}")
+    if pick_height is None and chain == "main":
+        raise CheckError("on mainnet, pass --pick-height: a block with none of your transactions")
     height = max(0, stop - 1_000) if pick_height is None else pick_height
     if not 0 <= height <= stop:
         raise CheckError(f"--pick-height must be from 0 to {stop} (the scan's stop height)")
@@ -217,7 +223,13 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     out += ["", "Sizes on disk: run `du -sh <bitcoin datadir>/indexes/*` and paste the result here.", ""]
 
     addresses = pick_addresses(rpc, height, pick_count)
-    out += [f"### Smoke-test addresses (paid in block {height})", ""] + [f"- `{a}`" for a in addresses]
+    out += [
+        f"### Smoke-test addresses (paid in block {height})",
+        "",
+        "Check none of these is yours before pasting.",
+        "",
+    ]
+    out += [f"- `{a}`" for a in addresses]
     out += [
         "",
         "Timings: the first `scanblocks` row below is the only cold one; later rows reuse what the node "

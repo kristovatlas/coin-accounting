@@ -40,7 +40,7 @@ class Node:
 
 def _report(node: Node, abort: Node | None = None, aborts: list[bool] | None = None, **kw: Any) -> list[str]:
     options: dict[str, Any] = {
-        "pick_height": None,
+        "pick_height": 1_000,
         "pick_count": 1,
         "range_sizes": [100],
         "windows": [10],
@@ -76,10 +76,8 @@ def test_a_descriptor_it_wont_measure_is_refused(chain: str, descriptor: str | N
 
 def test_a_private_key_is_refused_before_it_reaches_the_node() -> None:
     node = Node("regtest")
-    xprv = (
-        "tprv8ZgxMBicQKsPd9TeAdPADNnSyH9SSUUbTVeFszDE23Ki6TBB5nCefAdH"
-        "kK8Fm3qMQR6sHwA56zqRmKmxnHk37JkiFzvncDqoKmPWubu7hDF"
-    )
+    # synthetic: the prefix and base58 filler, the shape the check refuses (not a real key)
+    xprv = "tprv" + "8ZgxMBicQKsPd" * 8
     with pytest.raises(CheckError, match="private key"):
         _report(node, descriptor=f"wpkh({xprv}/0/*)")
     assert not [c for c in node.calls if c[0] == "getdescriptorinfo"]
@@ -95,6 +93,24 @@ def test_a_filter_index_short_of_the_stop_height_is_refused() -> None:
     short = {"basic block filter index": {"synced": True, "best_block_height": 1_899}}
     with pytest.raises(CheckError, match="hasn't reached block 1900"):
         _report(Node(get_index_info=short))
+
+
+def test_on_mainnet_the_human_picks_the_block() -> None:
+    with pytest.raises(CheckError, match="pass --pick-height"):
+        _report(Node(), pick_height=None)
+
+
+def test_the_report_asks_the_human_to_check_the_addresses() -> None:
+    assert "Check none of these is yours before pasting." in _report(Node())
+
+
+def test_an_interrupt_during_the_abort_reports_the_scan_left_running_t212() -> None:
+    abort = Node(scanblocks=KeyboardInterrupt())
+    aborts: list[bool] = []
+    scanner = Scanner(Node(scanblocks=KeyboardInterrupt()), abort, lambda: 0.0, aborts)
+    with pytest.raises(KeyboardInterrupt):
+        scanner.scan("addr(x)", 0, 1)
+    assert aborts == [False]
 
 
 def test_a_pick_height_past_the_stop_height_is_refused() -> None:
