@@ -1680,6 +1680,9 @@ class Run:
     # coin tracing's change log, as stored: tracking starts, links and the whole-wallet FIFO setting, with
     # their edits, removals and times (ADR 0041 §5; T-503: in the hash)
     tracing_log: tuple[tracing.Logged, ...] = ()
+    # the wallet transactions an override dates before 2025 though their block is in 2025 (`blocks_2025`,
+    # #481): derived from the inputs' block times and the zone, both in the hash, so not hashed itself
+    blocks_2025: frozenset[str] = frozenset()
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1765,7 +1768,8 @@ class Ledger:
         while True:  # at most once per stored choice; each run is a whole engine run, accepted
             try:
                 inputs = engine_events(stored, chosen, zone, frozenset(ignored), traced)
-                result = engine.run(inputs, methods, traced.wallets)
+                new_year = blocks_2025(inputs, zone)
+                result = engine.run(inputs, methods, traced.wallets, blocks_2025=new_year)
             except engine.EngineError as e:
                 event_id = _stale_choice(e, chosen, ignored)
                 if event_id is None:
@@ -1797,7 +1801,23 @@ class Ledger:
                 unnamed,
                 traced.overrides,
                 logged,
+                new_year,
             )
+
+
+def blocks_2025(inputs: Sequence[Event], zone: tzinfo) -> frozenset[str]:
+    """The wallet transactions an earlier block-time override dates before 2025-01-01 though their
+    block time's own tax date, in the user's zone, is in 2025: the engine still counts them for the
+    opening allocation's deadline (ADR 0046 §6, #481). Derived from the block times and the zone, both
+    in the input hash, so the hash needs no change."""
+    return frozenset(
+        e.id
+        for e in inputs
+        if isinstance(e, WalletTx)
+        and e.place is not None
+        and e.place.override is not None
+        and e.on < engine.OPENING_DAY <= e.place.block_time.astimezone(zone).date()
+    )
 
 
 def run_upto(run: Run, as_of: date) -> Result:
@@ -1806,7 +1826,10 @@ def run_upto(run: Run, as_of: date) -> Result:
     input it accepted is accepted too; a refusal anyway is the fixed message `refused` gives."""
     try:
         return engine.run(
-            [e for e in run.inputs if e.on <= as_of], standing_methods(run.tax_accounts), run.wallets
+            [e for e in run.inputs if e.on <= as_of],
+            standing_methods(run.tax_accounts),
+            run.wallets,
+            blocks_2025=run.blocks_2025,  # an id the prefix leaves out names nothing
         )
     except engine.EngineError as e:
         raise refused(e) from None
