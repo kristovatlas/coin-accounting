@@ -997,7 +997,8 @@ def _untraced(item: Any) -> dict[str, Any]:
     """A coin-tracing block (ADR 0041, ADR 0046): the ledger's own checks', or the engine's."""
     if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
         found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
-        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
+        # the other stored event a chain-order block (ADR 0046 §1) or an over-filling `bad_link` (#534) names
+        if item.other is not None:
             found["other"] = item.other
         if item.other_txid is not None:  # or a date block the received transaction that pushed it
             found["other_txid"] = item.other_txid
@@ -1331,6 +1332,18 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
             for s in out.stale
         ],
         "automatic": list(out.automatic),
+        # coin tracing records entered after the chain had settled what they change (ADR 0041 §5)
+        "after_the_fact": [
+            {
+                "log": m.log,
+                "at": m.at,
+                "kind": m.kind,
+                "subject": m.subject,
+                "txid": m.txid,
+                "coin_at": m.coin_at.isoformat(),
+            }
+            for m in out.after_the_fact
+        ],
         # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
         "app_version": out.app_version,
         "ruleset": out.ruleset,
