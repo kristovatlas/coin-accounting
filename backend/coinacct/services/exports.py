@@ -37,7 +37,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
 
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import RECEIVED, UNNAMED
+from coinacct.services.ledger import RECEIVED, UNNAMED, AfterTheFact
 from coinacct.services.reports import (
     AuditTrail,
     Blocked,
@@ -265,7 +265,8 @@ _PARTS: Final = [
     Column("donor_always_long", T, optional=True),
     Column("part", T),
     Column("lot", T),
-    Column("into", T, optional=True),
+    Column("into", T, optional=True),  # a moved part's lot, a draw's coin, or the lot a fee's basis joined
+    Column("kept", T, optional=True),  # a `fee` row's: the basis stayed with the fee's own lot (`FeeBasis`)
     Column("sats", INT),
     Column("basis", D, optional=True),
     Column("acquired", DAY, optional=True),  # the lot's date (a received gift's: the donor's)
@@ -282,7 +283,9 @@ _PARTS: Final = [
     Column("inherited", T, optional=True),
     Column("bought", T, optional=True),
     # a lot's: the account it is in (a moved part's or a created lot's may differ from the event's),
-    # whether it counts as long-term whatever its dates, and a received gift's FMV basis for a loss
+    # whether it counts as long-term whatever its dates, and a received gift's FMV basis for a loss (on a
+    # `fee` row: the loss basis that went to `into`, empty where that lot has none, or with no `into`,
+    # the fee lot's own)
     Column("part_account", T, optional=True),
     Column("always_long", T, optional=True),
     Column("loss_basis", D, optional=True),
@@ -379,9 +382,12 @@ def _head(m: Any) -> dict[str, object]:
 def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
     """One row per lot part an event moved: a disposal's allocation, a gift's lot, a transfer's moved
     part, a lot it created, a received coin's draw, a replaced lot or a lot an opening allocation made
-    (`allocated`; its stated method, user text, is the events list's, not the trail's); and one row for an
-    acquisition,
-    whose lot is the event itself. Each row carries what the JSON trail shows of its event and part."""
+    (`allocated`; its stated method, user text, is the events list's, not the trail's), or a
+    consolidation's or wallet gift's fee sats (`fee`: the basis that went to `into`, kept where `into` is
+    the fee's own lot, the lower of a gift lot's two where it joins another lot, with the loss basis that
+    went with it, and `into` the lot that took it, empty where it isn't recovered, as a gift's isn't:
+    ADR 0043, `FeeBasis`); and one row for an acquisition, whose lot is the event itself. Each row carries
+    what the JSON trail shows of its event and part."""
     names = [c.name for c in _PARTS]
     for m in trail.movements:
         e = m.event
@@ -417,6 +423,11 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
             rows.append(_part("allocated", f"{e.id}@{i}", p.sats, p.basis, p.acquired) | allocated)
         for d in m.draws:  # onto that coin
             rows.append(_part("drawn", d.lot, d.sats, None, None) | {"into": d.outpoint})
+        for f in m.fees:  # a consolidation's or wallet gift's fee basis: onto a lot, or none (a gift's)
+            rows.append(
+                _part("fee", f.lot, f.sats, f.basis, None)
+                | {"into": f.onto, "kept": _yes(f.kept), "loss_basis": f.loss_basis}
+            )
         if not rows:
             basis = getattr(e, "basis", None)
             kind = "acquired" if hasattr(e, "basis") else "none"
@@ -571,8 +582,41 @@ def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
             )
         )
     fields += [("automatic_unused_choice", f"event {i}") for i in out.automatic]
+    fields += _marks(out.after_the_fact, isinstance(report, AuditTrail))
     fields += [("unsupported", u) for u in out.unsupported]
     return render([Column("field", T), Column("value", T)], fields)
+
+
+def _marks(marks: Sequence[AfterTheFact], trail: bool) -> list[tuple[str, str]]:
+    """The after-the-fact records (ADR 0041 §5): each in full in the audit trail's CSV; in the other
+    reports' CSVs, the files most likely to leave the machine (a preparer, a return), only how many and
+    their change-log rows, never the outputs and txids that would let a reader cluster the user's coins
+    on-chain. The JSON envelopes and the Reports view name them all."""
+    if trail:
+        return [("after_the_fact", _after_the_fact(m)) for m in marks]
+    if not marks:
+        return []
+    rows = ", ".join(str(m.log) for m in marks)
+    return [
+        (
+            "after_the_fact",
+            f"{len(marks)} coin tracing record(s) changed after the fact (change log {rows}):"
+            " the audit trail names each",
+        )
+    ]
+
+
+def _after_the_fact(m: AfterTheFact) -> str:
+    """A coin tracing record entered after the chain had settled what it changes (ADR 0041 §5)."""
+    if m.kind == "link":
+        return (
+            f"link change {m.log} at {m.at}: output {m.subject} was spent by {m.txid}"
+            f" at {m.coin_at.isoformat()}"
+        )
+    return (
+        f"tracking start change {m.log} at {m.at}: account {m.subject}'s coin {m.txid}"
+        f" it classifies arrived at {m.coin_at.isoformat()}"
+    )
 
 
 _CSV: Final[dict[type, Callable[[Any], list[Rendered]]]] = {

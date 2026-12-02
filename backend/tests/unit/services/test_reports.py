@@ -25,7 +25,7 @@ from coinacct.domain.version import APP_VERSION
 from coinacct.services import reports as service
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet, run_upto
-from coinacct.services.reports import Reports, Sale, Stale, sales
+from coinacct.services.reports import Holdings, Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
 from coinacct.storage import tracing
@@ -112,6 +112,29 @@ def test_a_year_without_a_rule_set_is_refused(db: tuple[sqlite3.Connection, Ledg
 def test_holdings_are_as_of_a_date(db: tuple[sqlite3.Connection, Ledger]) -> None:
     with pytest.raises(ImportRefused, match=r"^holdings are as of a date$"):
         Reports(db[1]).holdings(datetime(2025, 1, 1, tzinfo=UTC))  # a datetime is a date, but not a tax date
+
+
+@pytest.mark.parametrize(
+    ("zone", "today", "long_term"),
+    [("UTC", date(2025, 1, 2), False), ("Pacific/Kiritimati", date(2025, 1, 3), True)],
+)
+def test_holdings_today_take_the_date_in_the_tax_time_zone(
+    db: tuple[sqlite3.Connection, Ledger], zone: str, today: date, long_term: bool
+) -> None:
+    """The sell planner's "today" is the clock's date in the zone tax dates are taken in, not UTC's or
+    the browser's: at 20:00 UTC it is already the next day at UTC+14, a year and a day after the buy
+    (dated 2024-01-02 in both zones), so long-term there and only exactly a year in UTC (PLAN §7)."""
+    conn, ledger = db
+    entity = ac.add_entity(conn, "Some exchange", "exchange")
+    exchange = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=entity)
+    bought = datetime(2024, 1, 2, 1, tzinfo=UTC)
+    ev.add_event(conn, ev.Event("buy", exchange, bought, 1_000, D("10.00")), at=AT)
+    set_time_zone(conn, zone)
+    clock = datetime(2025, 1, 2, 20, tzinfo=UTC)
+    out = Reports(ledger, now=lambda: clock).holdings_today()
+    assert isinstance(out.report, Holdings), out.report
+    assert out.report.as_of == today
+    assert [(r.acquired, r.long_term) for r in out.report.rows] == [(date(2024, 1, 2), long_term)]
 
 
 def test_a_builders_refusal_names_only_the_event_t403(
@@ -236,7 +259,7 @@ def _event(i: int, **changes: object) -> list[engine.Event]:
 
 # Pinned: the same input gives this digest in every process, on every machine. A change to what the hash
 # covers or how it is serialized changes it: bump `_HASH_FORMAT` and pin the new digest.
-PINNED = "2188ef5b45bb0df68eb08a02eafe96827fbcdff7816a1be6816f769ceca1df54"
+PINNED = "c0f8c6f9263317c542ca8ef039305cc67f3f7ee275f86e3752444a8e32e5179b"
 
 
 def test_the_input_hash_is_stable_across_runs_t503() -> None:
@@ -669,7 +692,7 @@ def test_every_report_carries_the_envelope_from_its_run_t507(db: tuple[sqlite3.C
             service.UNSUPPORTED,
         )
         assert out.input_hash == service.input_hash(run)
-        assert out.input_hash_format == 10  # the format `PINNED` was pinned in
+        assert out.input_hash_format == 11  # the format `PINNED` was pinned in
         assert not isinstance(out.report, service.Blocked)
         assert out.ruleset == out.report.ruleset == RULESET
     set_time_zone(conn, "UTC")
@@ -705,7 +728,7 @@ def test_a_blocked_report_carries_the_whole_envelope_t507(db: tuple[sqlite3.Conn
         assert isinstance(out.report, service.Blocked)
         assert (out.input_hash, out.input_hash_format, out.ruleset, out.app_version, out.unsupported) == (
             service.input_hash(run),
-            10,
+            11,
             RULESET,
             APP_VERSION,
             service.UNSUPPORTED,
@@ -807,3 +830,23 @@ def test_the_input_hash_covers_coin_tracings_change_log_adr0041() -> None:
         dataclasses.replace(added, origin="import"),
     ):
         assert service.input_hash(_run(tracing_log=(changed,))) != base
+
+
+def test_the_input_hash_covers_the_after_the_fact_marks_adr0041() -> None:
+    """T-503, ADR 0041 §5: each mark is in the hash, with its row, time, kind, subject, transaction and
+    block time. A mark rests on chain data (a receipt's block time) a blocked run's other inputs may not
+    carry, so two runs differing only there don't share a digest."""
+    from coinacct.services.ledger import AfterTheFact  # noqa: PLC0415 - this test only
+
+    mark = AfterTheFact(1, "2026-11-29T12:00:00+00:00", "tracking_start", "7", "ab" * 32, NOON)
+    base = service.input_hash(_run(after_the_fact=(mark,)))
+    assert base != service.input_hash(_run())
+    for changed in (
+        dataclasses.replace(mark, log=2),
+        dataclasses.replace(mark, at="2026-11-30T12:00:00+00:00"),
+        dataclasses.replace(mark, kind="link"),
+        dataclasses.replace(mark, subject="8"),
+        dataclasses.replace(mark, txid="cd" * 32),
+        dataclasses.replace(mark, coin_at=NOON.replace(hour=11)),
+    ):
+        assert service.input_hash(_run(after_the_fact=(changed,))) != base
