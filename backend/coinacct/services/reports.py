@@ -189,6 +189,40 @@ UNSUPPORTED: Final[tuple[str, ...]] = (
     f"tax years outside {FIRST_YEAR} to {LAST_YEAR}, which have no rule set (tax/rules)",
 )
 
+# Bitcoin Cash split from bitcoin on this day (block 478558); other forks (Bitcoin Gold, Bitcoin SV from
+# Bitcoin Cash) and airdrops came later, so a holder before it may hold coins of several
+FORK_DAY: Final = date(2017, 8, 1)
+FORK_SUGGESTED: Final = (
+    "Some of your bitcoin was acquired on or before 2017-08-01, when Bitcoin Cash split from bitcoin, so "
+    "you may have received forked or airdropped coins (Bitcoin Cash, and later Bitcoin SV, Bitcoin Gold "
+    "and others). They aren't supported: income from them and their sales aren't in these reports."
+)
+GIFT_SUGGESTED: Final = (
+    "You received bitcoin as a gift. If the donor paid gift tax on it, the basis increase under §1015(d) "
+    "isn't supported: these reports use the basis as you entered it."
+)
+
+
+def suggested(run: Run) -> tuple[str, ...]:
+    """The unsupported situations the stored data suggests may apply (PLAN §7: "the UI warns if they seem to
+    apply"; T-507), as fixed text: forked coins, when anything was acquired on or before `FORK_DAY` (a
+    purchase or other acquisition, a coin received from outside, a 2025 opening lot held from then, or
+    a withdrawal's sats with no lots, by the date the user gave them); a gift-tax basis adjustment,
+    when a gift was received (a `gift_in`, or an opening lot received as a gift). Lost or stolen coins
+    and state taxes leave nothing in the data to go by: a coin-traced wallet's coins leaving with no
+    event block the reports already (`unclassified_output`), and the unsupported list names both on
+    every report."""
+    acquired = [e.on for e in run.inputs if isinstance(e, engine.Acquisition | engine.Received)]
+    lots = [lot for e in run.inputs if isinstance(e, engine.OpeningAllocation) for lot in e.lots]
+    acquired += [lot.acquired for lot in lots]
+    acquired += [
+        e.missing_acquired for e in run.inputs if isinstance(e, engine.Transfer) and e.missing_acquired
+    ]
+    gift = any(isinstance(e, engine.Acquisition) and e.kind == "gift_in" for e in run.inputs) or any(
+        lot.received is not None or lot.loss_basis is not None for lot in lots
+    )
+    return (FORK_SUGGESTED,) * any(d <= FORK_DAY for d in acquired) + (GIFT_SUGGESTED,) * gift
+
 
 @dataclass(frozen=True, slots=True)
 class AccountSettings:
@@ -239,6 +273,8 @@ class Report[T]:
     unsupported: tuple[str, ...] = UNSUPPORTED
     # coin tracing records entered after the chain had settled what they change (ADR 0041 §5): marked
     after_the_fact: tuple[AfterTheFact, ...] = ()
+    # the unsupported situations the data suggests may apply (`suggested`; T-507)
+    suggested: tuple[str, ...] = ()
 
 
 class _Ruled(Protocol):
@@ -533,4 +569,5 @@ class Reports:
             digest,
             ruleset=ruleset,
             after_the_fact=run.after_the_fact,
+            suggested=suggested(run),
         )

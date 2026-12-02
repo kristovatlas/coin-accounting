@@ -479,6 +479,8 @@ export type Envelope = {
   input_hash: string;
   input_hash_format: number;
   unsupported: string[];
+  /** The unsupported situations the data suggests may apply (T-507): fixed text from the app. */
+  suggested: string[];
   /** The stated tax positions (PLAN §8), ADR 0040's among them: on a blocked report too (PLAN M7). */
   positions: string[];
 };

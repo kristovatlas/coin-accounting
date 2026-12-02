@@ -827,3 +827,62 @@ def test_the_input_hash_covers_the_after_the_fact_marks_adr0041() -> None:
         dataclasses.replace(mark, coin_at=NOON.replace(hour=11)),
     ):
         assert service.input_hash(_run(after_the_fact=(changed,))) != base
+
+
+@pytest.mark.parametrize(
+    ("inputs", "expected"),
+    [
+        (_inputs(), ()),  # bought in 2025; the withdrawal's unrecorded sats from 2023
+        (_event(0, on=date(2017, 8, 1)), (service.FORK_SUGGESTED,)),  # held at the Bitcoin Cash fork
+        (_event(0, on=date(2017, 8, 2)), ()),  # acquired the day after
+        (_event(2, missing_acquired=date(2016, 5, 1)), (service.FORK_SUGGESTED,)),
+        (
+            _event(0, kind="gift_in", fmv=D("9.00"), donor_acquired=date(2020, 1, 1)),
+            (service.GIFT_SUGGESTED,),
+        ),
+        (
+            _event(0, on=date(2015, 1, 1), kind="gift_in", fmv=D("9.00"), donor_acquired=date(2014, 1, 1)),
+            (service.FORK_SUGGESTED, service.GIFT_SUGGESTED),
+        ),
+        (
+            [
+                engine.OpeningAllocation(
+                    "9",
+                    "1",
+                    date(2025, 1, 1),
+                    (engine.OpeningLot(1, D("1"), date(2017, 7, 1)),),
+                    NOON,
+                    "fifo",
+                )
+            ],
+            (service.FORK_SUGGESTED,),
+        ),
+        (
+            [
+                engine.OpeningAllocation(
+                    "9",
+                    "1",
+                    date(2025, 1, 1),
+                    (engine.OpeningLot(1, D("1"), date(2020, 1, 1), received=date(2021, 1, 1)),),
+                    NOON,
+                    "fifo",
+                )
+            ],
+            (service.GIFT_SUGGESTED,),
+        ),
+    ],
+)
+def test_the_data_suggests_which_unsupported_situations_may_apply_t507(
+    inputs: list[engine.Event], expected: tuple[str, ...]
+) -> None:
+    assert service.suggested(_run(inputs=inputs)) == expected
+
+
+def test_every_report_carries_what_the_data_suggests_t507(db: tuple[sqlite3.Connection, Ledger]) -> None:
+    conn, ledger = db
+    exchange = _exchange(conn)
+    ev.add_event(
+        conn, ev.Event("buy", exchange, datetime(2017, 3, 1, 12, tzinfo=UTC), 1_000, D("10.00")), at=AT
+    )
+    for build in _five(Reports(ledger)):
+        assert build().suggested == (service.FORK_SUGGESTED,)

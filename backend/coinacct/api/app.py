@@ -1359,6 +1359,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         "input_hash": out.input_hash,
         "input_hash_format": out.input_hash_format,
         "unsupported": list(out.unsupported),
+        "suggested": list(out.suggested),  # the unsupported situations the data suggests may apply
     }
     report = out.report
     if isinstance(report, report_service.Blocked):

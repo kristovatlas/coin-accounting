@@ -126,7 +126,7 @@ def test_the_8949_export_is_written_under_the_apps_name_with_its_envelope_t503(w
     ]
     assert '-7.50,"short"' in text  # numbers unquoted, a negative gain kept as a number (T-702)
     assert totals[1] == ["H", "1", "12.50", "20.00", "-7.50"]
-    fields = dict((k, v) for k, v in envelope[1:] if k not in {"position", "unsupported"})
+    fields = dict((k, v) for k, v in envelope[1:] if k not in {"position", "unsupported", "may_apply"})
     shown = w.get("/api/reports/8949?year=2025").json()
     assert fields["tax_year"] == "2025"
     assert (fields["time_zone"], fields["confirmations"]) == (
@@ -141,6 +141,7 @@ def test_the_8949_export_is_written_under_the_apps_name_with_its_envelope_t503(w
     assert fields["input_hash_format"] == str(shown["input_hash_format"])
     assert [v for k, v in envelope[1:] if k == "position"] == shown["positions"]
     assert [v for k, v in envelope[1:] if k == "unsupported"] == shown["unsupported"]
+    assert [v for k, v in envelope[1:] if k == "may_apply"] == shown["suggested"]
 
 
 def test_two_exports_in_one_second_get_two_names_never_one_over_the_other(w: Exporting) -> None:
