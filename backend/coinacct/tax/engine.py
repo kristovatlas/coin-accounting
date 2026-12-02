@@ -23,8 +23,10 @@ date (time zones run from UTC-12 to UTC+14), and disposals come in the order of 
   after 2025-01-01 (any wallet transaction counts), or the 2025 return's due date if that is earlier (ADR
   0041 §5; Rev. Proc. 2024-28 §5.02(4): "before"; the due date from the moment 2026-04-15 begins anywhere
   (UTC+14), without extensions, so only ever warning more). A coin-traced wallet's allocation (ADR 0041
-  §5: the pool and the fragments drawn from it) isn't built yet: it blocks (`Untraced`,
-  `opening_allocation`).
+  §5, ADR 0052) replaces only its pool and the fragments on its coins that trace back to a pool draw or a
+  placeholder, keeps the linked ones, and fills the coins whose fragments it replaced, oldest first; a
+  shortfall is a placeholder, a surplus stays in the pool, and more sats than it can replace block
+  (`OpeningMismatch`, naming the linked sats).
 - **A gift received** (`gift_in`; IRC §1015(a), Treas. Reg. §1.1015-1(a)) has a **dual basis**. Its gain
   basis is the donor's basis, held from the donor's date (tacked, IRC §1223(2)). If the FMV at the gift
   was lower, that FMV is its loss basis, held from the gift date. At a disposal, proceeds above the
@@ -777,11 +779,14 @@ class _Engine:
         self._untraced: set[str] = set()  # wallets whose coins stopped matching their lots
         # each coin's sats per lot that trace back to a pool draw or a placeholder, not a link: what a
         # 2025 opening allocation replaces (ADR 0041 §5). Within one lot, tracing spends the linked sats
-        # first: they were on coins before any draw from the pool.
+        # first: they were on coins before any draw from the pool (ADR 0052).
         self._unlinked: dict[str, dict[str, dict[str, int]]] = {w: {} for w in wallets}
         # each wallet coin's place once its transaction has run: (that transaction's run order, the
         # coin's place in its canonical order). Chain events run in chain order (ADR 0046 §1).
         self._arrived: dict[str, tuple[int, int]] = {}
+        # each wallet transaction output a wallet holds: its transaction, value and script. Identical ones
+        # (ADR 0041 §2.3) must not get different allocated lots by their position (§3)
+        self._twin: dict[str, tuple[str, int, bytes]] = {}
         self._chain_runs = 0
         self._values: dict[str, int] = {}  # each linked output's value, as its links gave it
         self._spent: set[str] = set()  # the outpoints wallet transactions spent
@@ -981,7 +986,8 @@ class _Engine:
 
     def _opening(self, e: OpeningAllocation) -> None:
         """The 2025 opening allocation (ADR 0008 §6): the account's lots replaced by the allocated ones;
-        a shortfall is a placeholder of unknown basis, a surplus blocks and changes nothing."""
+        a shortfall is a placeholder of unknown basis, a surplus blocks and changes nothing. A coin-traced
+        wallet's replaces only what isn't on its coins by a link (`_opening_traced`, ADR 0041 §5)."""
         bases = _checked_opening(e)
         if e.account in self._openings:
             raise EngineError(f"opening allocation {e.id!r}: {e.account!r} has one already")
@@ -1028,6 +1034,7 @@ class _Engine:
                 self._replaced.append(replace(before, sats=n, basis=basis, loss_basis=loss))
                 self._replaced_places.append((o.fifo, o.gift))
         coins = self._coins[e.account]
+        replaced = set(self._unlinked[e.account])  # the coins it fills: those whose fragments it replaces
         for outpoint, drawn in self._unlinked[e.account].items():  # the replaced fragments leave
             coin = coins[outpoint]
             for lot_id, n in drawn.items():
@@ -1037,7 +1044,7 @@ class _Engine:
         self._unlinked[e.account].clear()
         made = self._allocate(e, bases)
         order = sorted(range(len(e.lots)), key=lambda i: (e.lots[i].received or e.lots[i].acquired, i))
-        self._fill(e, [(made[i], e.lots[i].sats) for i in order])
+        self._fill(e, [(made[i], e.lots[i].sats) for i in order], replaced)
         self._recorded.add(e.account)
 
     def _kept(self, account: str) -> dict[str, int]:
@@ -1065,14 +1072,15 @@ class _Engine:
             made.append(new.id)
         return made
 
-    def _fill(self, e: OpeningAllocation, lots: list[tuple[str, int]]) -> None:
-        """Put the allocated lots (oldest first) onto the coins the wallet holds, oldest coin first, each up
-        to its value less what it keeps; the room left is a placeholder's, of unknown basis (blocking).
-        What doesn't fit stays in the pool."""
+    def _fill(self, e: OpeningAllocation, lots: list[tuple[str, int]], replaced: set[str]) -> None:
+        """Put the allocated lots (oldest first) onto the coins whose fragments the allocation replaced,
+        oldest coin first, each up to its value less what it keeps; the room left is a placeholder's, of
+        unknown basis (blocking). What doesn't fit stays in the pool. A coin no fragment was replaced on
+        (one received after the tracking start, say, which blocks already) keeps its uncovered room."""
         coins = self._coins[e.account]
         queue: list[list[str | int]] = [[lot_id, n] for lot_id, n in lots]
         short: list[tuple[str, int]] = []
-        for outpoint in sorted((op for op in coins if op in self._arrived), key=self._arrived.__getitem__):
+        for outpoint in sorted(sorted(replaced), key=self._arrived.__getitem__):  # a fixed order
             coin = coins[outpoint]
             room = self._values[outpoint] - sum(coin.values())
             while room and queue:
@@ -1085,6 +1093,7 @@ class _Engine:
                     queue.pop(0)
             if room:
                 short.append((outpoint, room))
+        self._identical_fills(e, replaced)
         if not short:
             return
         lot_id = f"{e.id}{PLACEHOLDER}"
@@ -1095,6 +1104,22 @@ class _Engine:
         self._blocking.append(UnknownBasis(lot_id))
         for outpoint, n in short:
             coins[outpoint][lot_id] = n
+
+    def _identical_fills(self, e: OpeningAllocation, replaced: set[str]) -> None:
+        """Block an allocation that gives identical outputs of one transaction (same value and script)
+        different lots (the room each has left follows from its lots): which got which would depend on
+        their position in it (ADR 0041 §2.3, §3). The figures stand provisionally."""
+        groups: dict[tuple[str, int, bytes], list[str]] = {}
+        for outpoint in sorted(replaced):
+            if outpoint in self._twin:
+                groups.setdefault(self._twin[outpoint], []).append(outpoint)
+        coins = self._coins[e.account]
+        for group in groups.values():
+            held = {tuple(sorted(coins[op].items())) for op in group}
+            if len(held) > 1:
+                detail = f"outputs {', '.join(group)} would get different lots from it"
+                self._blocking.append(Untraced(e.id, "identical_outputs", detail))
+                return
 
     def _opening_groups(self) -> dict[tuple[date, bool, date | None, date, bool], list[Any]]:
         """The applied allocations' and the replaced lots' sats, gain basis, loss basis and effective
@@ -1618,6 +1643,7 @@ class _Engine:
         for o in c.outputs:  # the new coins' values, for the links and spends that name them
             self._values[f"{c.txid}:{o.vout}"] = o.value
         self._arrived.update({f"{c.txid}:{v}": (self._chain_runs, rank) for rank, v in enumerate(canonical)})
+        self._twin.update({f"{c.txid}:{v}": (c.txid, out_ids[v].value, out_ids[v].script) for v in canonical})
         for v in sorted(by_vout):  # the change stays on the wallet's new coins, under the same lots
             if out_ids[v].account == c.account and v not in paid:
                 held[f"{c.txid}:{v}"] = _summed(by_vout[v])

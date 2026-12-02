@@ -1097,7 +1097,7 @@ def _blocking(item: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per ki
         return {
             "kind": "opening_mismatch",
             "event": int(item.event),
-            "held": item.held,
+            "held": item.held,  # in a coin-traced wallet: the sats it could replace, the linked ones aside
             "allocated": item.allocated,
             "linked": item.linked,  # a coin-traced wallet's sats on linked coins, which it can't replace
         }

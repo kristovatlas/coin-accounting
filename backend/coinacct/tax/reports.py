@@ -116,6 +116,9 @@ POSITIONS: Final[tuple[str, ...]] = (
     "ADR 0040: a late lot choice is judged against a full replay with every late choice disregarded.",
     "ADR 0041: in a coin-traced self-custody wallet, the coins a transaction spends identify its lots,"
     " oldest first inside a coin; an account that isn't coin-traced is figured by its FIFO order.",
+    "ADR 0052: within one lot, a traced transaction spends the sats a link placed before those drawn"
+    " from the wallet's pool, so a coin-traced wallet's 2025 opening allocation replaces the drawn sats"
+    " left on its coins and keeps the linked ones (ADR 0041 §5).",
     "ADR 0043: a network fee, or a BTC fee an exchange takes, is never a taxable event and has no Form"
     " 8949 row of its own.",
     "ADR 0043, sales and spends: Treasury's 2024 broker regulations charge a sale's transaction costs to"

@@ -23,6 +23,7 @@ from coinacct.tax.engine import (
     Spent,
     Transfer,
     UnknownBasis,
+    Untraced,
     Wallet,
     WalletTx,
     run,
@@ -158,31 +159,31 @@ def test_a_transfer_to_another_traced_wallet_carries_what_its_sats_trace_back_to
 
 
 def test_the_replay_follows_a_traced_allocation() -> None:
-    """A late choice after it is judged against the same allocated lots: the replay holds what the real
-    run holds, so it doesn't stop at the allocation."""
+    """The replay applies the allocation too, and holds what the real run holds after it, so it doesn't
+    stop there (a difference in an account's sats would stop it)."""
     result = run([*LINKED, opening(NEW, OLD, account="w")], wallets=WALLETS)
     assert result.replay_stopped is None
 
 
 def test_a_coin_fills_by_when_it_arrived_not_when_a_link_first_named_it() -> None:
-    """z:0 is linked (100 of its 500) in January but arrives in March, after r:0 (300) in February, so
-    r:0 fills first. And the lots go by the date each reached the user: Y (2021) before X, a gift
+    """a:0 is linked (100 of its 500) in January but arrives in March, after r:0 (300) in February, so
+    r:0 fills first (and the outpoints' order says nothing). And the lots go by the date each reached the user: Y (2021) before X, a gift
     acquired in 2019 but received in 2022."""
     events: list[Event] = [
-        Acquisition("A1", "w", date(2024, 1, 1), "buy", 100, D("1.00"), coins=(Coin("z:0", 100, 500),)),
+        Acquisition("A1", "w", date(2024, 1, 1), "buy", 100, D("1.00"), coins=(Coin("a:0", 100, 500),)),
         Acquisition("A2", "w", date(2024, 1, 5), "buy", 1_000, D("20.00")),
         received("r", "r:0", 300, 2, 1),
-        received("z", "z:0", 500, 3, 1),
+        received("a", "a:0", 500, 3, 1),
     ]
     y = OpeningLot(250, D("5.00"), date(2021, 1, 1))
     x = OpeningLot(250, D("5.00"), date(2019, 1, 1), received=date(2022, 1, 1))
     result = run([*events, opening(x, y, account="w")], wallets=WALLETS)
     assert coins(result) == {
-        ("z:0", "A1", 100),
+        ("a:0", "A1", 100),
         ("r:0", "open@2", 250),
         ("r:0", "open@1", 50),
-        ("z:0", "open@1", 200),
-        ("z:0", "open@@placeholder", 200),
+        ("a:0", "open@1", 200),
+        ("a:0", "open@@placeholder", 200),
     }
 
 
@@ -223,6 +224,7 @@ def test_a_received_coins_placeholder_is_replaced_too() -> None:
         [*events, opening(OpeningLot(700, D("7.00"), date(2023, 1, 1)), account="w")], wallets=WALLETS
     )
     assert [(lot.id, lot.sats) for lot in result.replaced] == [("r@@placeholder", 700)]
+    assert UnknownBasis("r@@placeholder") in result.blocking  # a replaced unknown basis still blocks
     assert coins(result) == {("k:0", "A1", 600), ("r:0", "open@1", 700)}
 
 
@@ -298,3 +300,42 @@ def test_a_coin_spent_after_the_allocation_carries_its_allocated_lots() -> None:
     result = run([*LINKED, opening(NEW, OLD, account="w"), later], wallets=WALLETS)
     assert result.blocking == ()
     assert coins(result) == {("k:0", "A1", 600), ("tx:0", "open@2", 500), ("tx:0", "open@1", 200)}
+
+
+def test_a_coin_no_fragment_was_replaced_on_keeps_its_uncovered_room() -> None:
+    """With the tracking start on 2024-03-15, u:0 (received after it, unlinked) blocks and holds no lots.
+    The allocation fills only r:0, whose drawn fragment it replaced; u:0's room stays uncovered."""
+    wallets = {"w": Wallet(datetime(2024, 3, 15, tzinfo=UTC))}
+    events: list[Event] = [*LINKED, received("u", "u:0", 200, 4, 1)]
+    result = run(
+        [*events, opening(OpeningLot(1_000, D("20.00"), date(2023, 1, 1)), account="w")], wallets=wallets
+    )
+    assert [(b.event, b.reason) for b in result.blocking if isinstance(b, Untraced)] == [
+        ("u", "unrecorded_receipt")
+    ]
+    assert coins(result) == {("k:0", "A1", 600), ("r:0", "open@1", 700)}
+    assert result.pool == (PoolLot("w", "open@1", 300),)
+
+
+def test_identical_outputs_that_would_get_different_allocated_lots_block() -> None:
+    """A 2024 consolidation of r:0 (700 drawn) into two identical outputs of 350: tracing gives them the
+    same lots. The allocation would fill one with open@1 and the other with open@2, by position alone
+    (ADR 0041 §2.3, §3): it blocks."""
+    outs = tuple(Output(v, 350, CHANGE, account="w", kind="self_custody") for v in (0, 1))
+    consolidate = WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("r:0", 700, "w"),), outs)
+    lots = (OpeningLot(350, D("7.00"), date(2022, 1, 1)), OpeningLot(350, D("7.00"), date(2023, 1, 1)))
+    result = run([*LINKED, consolidate, opening(*lots, account="w")], wallets=WALLETS)
+    assert [(b.event, b.reason) for b in result.blocking if isinstance(b, Untraced)] == [
+        ("open", "identical_outputs")
+    ]
+
+
+def test_identical_outputs_holding_only_linked_lots_don_t_block() -> None:
+    """k:0 (A1's linked 600) is consolidated into two identical outputs of 300: the allocation replaces
+    nothing on them and fills r:0 only, so nothing tells them apart."""
+    outs = tuple(Output(v, 300, CHANGE, account="w", kind="self_custody") for v in (0, 1))
+    consolidate = WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("k:0", 600, "w"),), outs)
+    lot = OpeningLot(700, D("14.00"), date(2023, 1, 1))
+    result = run([*LINKED, consolidate, opening(lot, account="w")], wallets=WALLETS)
+    assert result.blocking == ()
+    assert coins(result) == {("tx:0", "A1", 300), ("tx:1", "A1", 300), ("r:0", "open@1", 700)}
