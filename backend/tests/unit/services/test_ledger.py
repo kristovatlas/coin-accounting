@@ -205,6 +205,29 @@ def test_a_damaged_confirmation_threshold_keeps_its_remedy_t408(
         ledger.run()
 
 
+@pytest.mark.parametrize(
+    ("at", "origin"),
+    [
+        pytest.param("2026-10-14T12:00:00.000000", "user", id="naive-log-time"),
+        pytest.param(AT, "heuristic", id="a-mixing-flags-origin"),
+    ],
+)
+def test_a_damaged_change_log_row_of_the_right_types_keeps_its_remedy_t408(
+    db: tuple[sqlite3.Connection, Ledger], at: str, origin: str
+) -> None:
+    """#503: a coin tracing row that breaks the table's rules is refused with the fixed message, never
+    hashed into a report."""
+    conn, ledger = db
+    conn.execute("PRAGMA ignore_check_constraints = ON")  # m0010's CHECK would refuse the origin
+    conn.execute(
+        "INSERT INTO change_log (at, kind, subject, before, after, origin) VALUES (?, ?, ?, ?, ?, ?)",
+        (at, "lot_link", "1:" + "ab" * 32 + ":0", None, '{"sats": 1}', origin),
+    )
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    with pytest.raises(ImportRefused, match="restore the user DB from a backup"):
+        ledger.run()
+
+
 def test_a_choice_naming_a_lot_an_automatic_movement_moved_is_ignored_too(
     db: tuple[sqlite3.Connection, Ledger],
 ) -> None:

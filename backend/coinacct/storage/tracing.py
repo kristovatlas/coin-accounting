@@ -31,6 +31,7 @@ PLAN §2's whole-wallet FIFO setting isn't built here: the engine doesn't suppor
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from collections.abc import Iterator, Sequence
@@ -246,26 +247,64 @@ _LOGGED_KINDS: Final = ("tracking_start", "lot_link", "wallet_fifo")
 
 def history(conn: sqlite3.Connection) -> tuple[Logged, ...]:
     """Every change-log row of tracking starts, links and the whole-wallet FIFO setting, in the order
-    written (ADR 0041 §5: a report's input hash covers their edits, removals and times). A row of the
-    wrong shape is refused as damage (T-408)."""
+    written (ADR 0041 §5: a report's input hash covers their edits, removals and times). A damaged row
+    is refused (T-408), never hashed: one of the wrong types, or one of the right types that breaks the
+    table's rules (`_logged_row`). Each is kept as stored, its JSON text included, for the hash."""
     rows = conn.execute(
         "SELECT id, at, kind, subject, before, after, origin FROM change_log"
         " WHERE kind IN (?, ?, ?) ORDER BY id",
         _LOGGED_KINDS,
     ).fetchall()
     out = []
-    for i, at, kind, subject, before, after, origin in rows:
-        if not (
-            type(i) is int
-            and isinstance(at, str)
-            and isinstance(subject, str)
-            and (before is None or isinstance(before, str))
-            and isinstance(after, str)
-            and (origin is None or isinstance(origin, str))
-        ):
+    for row in rows:
+        if not _logged_row(row):
             raise TracingError(_DAMAGED)
-        out.append(Logged(i, at, kind, subject, before, after, origin))
+        out.append(Logged(*row))
     return tuple(out)
+
+
+# what `change_log` holds a row to (migrations m0006-m0010), checked again when read (#503): the schema
+# keeps a write to them, but a damaged file can hold a row that breaks them with the right types
+_LOGGED_ORIGINS: Final = frozenset(
+    {"user", "import", "descriptor", "discovery", "suggestion"}
+)  # no `heuristic`
+_MAX_SUBJECT: Final = 20_000
+
+
+def _logged_row(row: Sequence[object]) -> bool:
+    """Whether a change-log row of coin tracing's kinds is one the app could have written: a positive
+    id, a timezone-aware log time (`events.log_time`'s rule, the one each write is held to), one of the
+    logged kinds, a subject of 1 to 20,000 characters, JSON text before (or none) and after, and an
+    origin coin tracing's rows may have (or none, for rows from before m0010; `heuristic` is a mixing
+    flag's alone)."""
+    if len(row) != 7:  # the SELECT's seven columns
+        return False
+    i, at, kind, subject, before, after, origin = row
+    if not (
+        type(i) is int
+        and i >= 1
+        and isinstance(at, str)
+        and kind in _LOGGED_KINDS
+        and isinstance(subject, str)
+        and 1 <= len(subject) <= _MAX_SUBJECT
+        and (before is None or isinstance(before, str))
+        and isinstance(after, str)
+        and (origin is None or origin in _LOGGED_ORIGINS)
+    ):
+        return False
+    try:
+        ev.log_time(at)
+        for text in (before, after):
+            if text is not None:
+                json.loads(text, parse_constant=_no_constant)
+    except (ev.EventError, ValueError, RecursionError):  # RecursionError: JSON nested too deep
+        return False
+    return True
+
+
+def _no_constant(name: str) -> None:
+    """`NaN` and `Infinity` aren't JSON (SQLite's `json_valid` refuses them): a row holding one is damaged."""
+    raise ValueError(name)
 
 
 def _arrival_wallet(event: ev.Event) -> int | None:

@@ -807,3 +807,29 @@ def test_the_input_hash_covers_coin_tracings_change_log_adr0041() -> None:
         dataclasses.replace(added, origin="import"),
     ):
         assert service.input_hash(_run(tracing_log=(changed,))) != base
+
+
+# Pinned (#503): a change log with rows in it, so a change to how the rows are serialized, which an empty
+# log never reaches, changes the digest: bump `_HASH_FORMAT` and pin the new digest.
+PINNED_LOG = "835ef427ad143780c54ac91f9e87dafb57626bf47e78a89b9e8b7d1d4f5f860e"
+
+
+def test_the_input_hash_of_a_change_log_with_rows_is_pinned_t503() -> None:
+    """A link set and removed (the removal logged in another offset and from before origins were
+    recorded) and a tracking start, each as stored."""
+    from coinacct.storage.tracing import Logged  # noqa: PLC0415 - this test only
+
+    added = Logged(
+        1, "2026-11-29T12:00:00+00:00", "lot_link", "3:" + "ab" * 32 + ":0", None, '{"sats": 1}', "user"
+    )
+    removed = Logged(2, "2026-11-29T13:00:00+05:00", "lot_link", added.subject, added.after, "null", None)
+    start = Logged(
+        3,
+        "2026-11-29T14:00:00+00:00",
+        "tracking_start",
+        "2",
+        None,
+        '{"entered_at": "2026-11-29T14:00:00+00:00", "start": "2025-01-01T00:00:00+00:00"}',
+        "user",
+    )
+    assert service.input_hash(_run(tracing_log=(added, removed, start))) == PINNED_LOG

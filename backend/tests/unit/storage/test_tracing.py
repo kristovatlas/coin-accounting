@@ -729,3 +729,58 @@ def test_a_history_row_of_the_wrong_shape_is_refused_as_damage_t408() -> None:
         row[i] = bad
         with pytest.raises(tr.TracingError, match="damaged"):
             tr.history(Rows(tuple(row)))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("column", "bad"),
+    [
+        pytest.param(0, 0, id="id-zero"),
+        pytest.param(0, -3, id="id-negative"),
+        pytest.param(1, "2026-10-14T12:00:00", id="at-naive"),
+        pytest.param(1, "yesterday at noon, UTC", id="at-not-a-moment"),
+        pytest.param(1, "2026-10-14T12:00Z", id="at-too-short"),
+        pytest.param(2, "address_tag", id="kind-not-tracings"),
+        pytest.param(3, "", id="subject-empty"),
+        pytest.param(3, "1" * 20_001, id="subject-too-long"),
+        pytest.param(4, "{not json", id="before-not-json"),
+        pytest.param(5, "", id="after-empty"),
+        pytest.param(5, '{"sats": NaN}', id="after-nan"),
+        pytest.param(5, "[" * 100_000 + "]" * 100_000, id="after-nested-too-deep"),
+        pytest.param(6, "heuristic", id="origin-a-mixing-flags"),
+        pytest.param(6, "someone", id="origin-unknown"),
+    ],
+)
+def test_a_history_row_of_the_right_types_that_breaks_the_tables_rules_is_refused_t408(
+    column: int, bad: object
+) -> None:
+    """#503: the schema's rules (m0006-m0010) are checked again when read, so a damaged file's row of the
+    right types is refused with the fixed message, never hashed."""
+
+    class Rows:
+        def __init__(self, row: tuple[Any, ...]) -> None:
+            self.row = row
+
+        def execute(self, sql: str, params: Any = ()) -> Any:
+            row = self.row
+
+            class Cursor:
+                def fetchall(self) -> list[tuple[Any, ...]]:
+                    return [row]
+
+            return Cursor()
+
+    good = (1, AT, "lot_link", "1:" + TXID + ":0", '{"sats": 1}', "null", None)
+    assert tr.history(Rows(good))[0].before == '{"sats": 1}'  # type: ignore[arg-type]  # kept as stored
+    row: list[Any] = list(good)
+    row[column] = bad
+    with pytest.raises(tr.TracingError, match="restore the user DB from a backup"):
+        tr.history(Rows(tuple(row)))  # type: ignore[arg-type]
+
+
+def test_a_log_time_in_another_zone_is_read_as_written(
+    conn: sqlite3.Connection, accounts: tuple[int, int]
+) -> None:
+    """A write may log its time in any offset (`events.log_time`), so the read takes it, as stored."""
+    wallet, _ = accounts
+    tr.set_tracking_start(conn, wallet, START, at="2026-10-14T17:00:00+05:00")
+    assert [r.at for r in tr.history(conn)] == ["2026-10-14T17:00:00+05:00"]
