@@ -436,22 +436,29 @@ export function SellPlanner({ session }: { session: string }) {
     try {
       // a hash is 64 hex digits, and a reply with figures carries the day they're for (a blocked one has
       // none): a reply of another shape is an error, never agreement (#585)
-      const dated = (r: Report<HoldingsReport>) => ("as_of" in r ? String(r.as_of) : null);
+      const dated = (r: Report<HoldingsReport>): unknown => ("as_of" in r ? r.as_of : null);
+      // a calendar day as text, YYYY-MM-DD, that is one (never another kind of value coerced to text)
+      const day = (v: unknown) =>
+        typeof v === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(v) &&
+        !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) &&
+        new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
       const shape = (r: Report<HoldingsReport>): string | null => {
-        if (typeof r.input_hash !== "string" || !/^[0-9a-f]{64}$/.test(r.input_hash))
-          return "the holdings report carries no input hash";
+        const valid = typeof r === "object" && r !== null; // a body of another kind: the fixed text too
+        if (!valid || typeof r.input_hash !== "string" || !/^[0-9a-f]{64}$/.test(r.input_hash))
+          return "the holdings report carries no valid input hash";
         const on = dated(r);
-        if (on === null ? !isBlocked(r) : !/^\d{4}-\d{2}-\d{2}$/.test(on))
-          return "the holdings report carries no date";
+        if (on === null ? !isBlocked(r) : !day(on)) return "the holdings report carries no valid date";
         return null;
       };
       // the second reply's shape first: a failed first read never hides a malformed second one
       const wrong = "error" in after ? null : shape(after.ok);
-      const wrongBefore = "error" in before ? null : shape(before.ok);
+      let wrongBefore: string | null = null;
       if ("error" in after) next = { error: after.error };
       else if (wrong !== null) next = { error: wrong };
-      else if ("error" in before) next = { changed: "read" }; // the first read failed, the second didn't
-      else if (wrongBefore !== null) next = { error: wrongBefore };
+      // the first read failed, the second didn't: blocked has nothing to match to the plan; else refresh
+      else if ("error" in before) next = isBlocked(after.ok) ? { blocked: true } : { changed: "read" };
+      else if ((wrongBefore = shape(before.ok)) !== null) next = { error: wrongBefore };
       // the date isn't in the hash: reads either side of midnight don't agree either
       else if (before.ok.input_hash !== after.ok.input_hash || dated(before.ok) !== dated(after.ok))
         next = { changed: "data" };

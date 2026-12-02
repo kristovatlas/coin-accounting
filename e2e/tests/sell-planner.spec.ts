@@ -218,7 +218,7 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     expect(dated).toBe(2);
     await page.unroute("**/api/reports/holdings**");
 
-    // #585: a failed first read with a good second shows the refresh notice for a failed read, no figures
+    // #585: a failed first read with a good second shows no figures
     let failed = 0;
     await page.route("**/api/reports/holdings**", async (route) => {
       failed += 1;
@@ -226,9 +226,75 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       else await route.fulfill({ response: await route.fetch() });
     });
     await page.locator("#planner-refresh").click();
+    // the Miner's second reply is blocked: nothing to match to the plan, so the blocked notice, not a refresh
+    await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
+    await expect(page.locator("#planner-basis-changed")).toHaveCount(0);
+    expect(failed).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
+
+    // ...and a second reply with figures after a failed first read asks for a refresh (the reply below is
+    // the blocked one's envelope, given empty figures)
+    const figures = (body: Record<string, unknown>, on: string | null) => {
+      delete body.blocked;
+      Object.assign(body, { rows: [], coins: [], late: [], replay_stopped: null });
+      if (on !== null) body.as_of = on;
+      return body;
+    };
+    let unread = 0;
+    await page.route("**/api/reports/holdings**", async (route) => {
+      unread += 1;
+      if (unread === 1) return route.fulfill({ status: 503, json: { detail: "busy" } });
+      const response = await route.fetch();
+      await route.fulfill({ response, json: figures((await response.json()) as Record<string, unknown>, "2026-01-02") });
+    });
+    await page.locator("#planner-refresh").click();
     await expect(page.locator("#planner-basis-changed")).toContainText("couldn't be read before the plan loaded");
     await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
-    expect(failed).toBe(2);
+    expect(unread).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
+
+    // #585: a malformed first reply, with a good second, is an error too, never a refresh notice
+    let first = 0;
+    await page.route("**/api/reports/holdings**", async (route) => {
+      first += 1;
+      const response = await route.fetch();
+      const body = (await response.json()) as { input_hash: string };
+      if (first === 1) body.input_hash = "X";
+      await route.fulfill({ response, json: body });
+    });
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-error")).toContainText("carries no valid input hash");
+    await expect(page.locator("#planner-basis-changed, #planner-basis-blocked")).toHaveCount(0);
+    expect(first).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
+
+    // #585: a date that isn't one, on either reply, is an error (here on a blocked reply, which may carry none)
+    let baddate = 0;
+    await page.route("**/api/reports/holdings**", async (route) => {
+      baddate += 1;
+      const response = await route.fetch();
+      const body = (await response.json()) as { as_of: string };
+      body.as_of = baddate === 1 ? "x" : "2026-02-30"; // not a date; then one the calendar doesn't have
+      await route.fulfill({ response, json: body });
+    });
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-error")).toContainText("carries no valid date");
+    await expect(page.locator("#planner-basis-changed, #planner-basis-blocked")).toHaveCount(0);
+    expect(baddate).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
+
+    // #585: two replies with figures but no date never agree: an error, no figures
+    let undated = 0;
+    await page.route("**/api/reports/holdings**", async (route) => {
+      undated += 1;
+      const response = await route.fetch();
+      await route.fulfill({ response, json: figures((await response.json()) as Record<string, unknown>, null) });
+    });
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-error")).toContainText("carries no valid date");
+    await expect(page.locator("#planner-basis-changed")).toHaveCount(0);
+    await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
+    expect(undated).toBe(2);
     await page.unroute("**/api/reports/holdings**");
 
     // #585: a reply whose hash isn't 64 hex digits is an error, never agreement, even after a failed first read
@@ -242,7 +308,7 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       await route.fulfill({ response, json: body });
     });
     await page.locator("#planner-refresh").click();
-    await expect(page.locator("#planner-basis-error")).toContainText("carries no input hash");
+    await expect(page.locator("#planner-basis-error")).toContainText("carries no valid input hash");
     await expect(page.locator("#planner-basis-changed")).toHaveCount(0);
     await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
     expect(malformed).toBe(2);
