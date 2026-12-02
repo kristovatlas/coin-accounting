@@ -83,16 +83,18 @@ def test_the_report_lists_a_blocks_addresses_and_finds_the_descriptors_activity(
     assert sorted(paid_there[a] for a in picked) == sorted(to)
     assert {to["pubkeyhash"], to["scripthash"]} <= set(picked)
     # the scans covered each range, and the wallet's payments are real activity at either window
-    assert re.search(r"^\| 50 \| \d+-\d+ \| [\d.]+ \| \d+ \|$", text, re.MULTILINE)
-    # the 200-block range is cut at block 0, and holds the block that paid the first address
-    assert re.search(r"^\| \d+ \| 0-\d+ \| [\d.]+ \| [1-9]\d* \|$", text, re.MULTILINE)
+    # the largest range runs first, cold, and is cut at block 0; it holds the block that paid the address
+    rows = re.findall(r"^\| (\d+) \| (\d+)-\d+ \| [\d.]+( \(cold\))? \| (\d+) \|$", text, re.MULTILINE)
+    assert [(r[1], r[2]) for r in rows] == [("0", " (cold)"), (str(int(rows[1][1])), "")]
+    assert int(rows[0][3]) >= 1 and int(rows[1][0]) == 50
     for window in (5, 50):
         row = re.search(
-            rf"^\| {window} \| [\d.]+ \| (\d+) \| (\d+) of (\d+) read \| [\d.]+ \|$", text, re.MULTILINE
+            rf"^\| {window} \| [\d.]+ \| (\d+) \| (\d+) \| (\d+) \| [\d.]+ \|$", text, re.MULTILINE
         )
         assert row is not None, text
-        candidates, real, read = (int(g) for g in row.groups())
-        assert real >= 1 and read == candidates >= real
+        candidates, real, false_positives = (int(g) for g in row.groups())
+        assert real >= 1 and false_positives == candidates - real
+    assert "the descriptor given (not shown)" in text and "tpub" not in text  # never printed
     assert "High-volume" not in text  # not asked for off mainnet
 
 

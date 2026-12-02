@@ -1,18 +1,27 @@
 """The human's mainnet perf check (PLAN §1, M1) and the addresses for the mainnet smoke test.
 
-Run by the human against their own node, never by an agent (AGENTS.md). It uses only public data:
-the scripts it measures are a well-known public test key and public addresses taken from a block
-the human picks. It reads `config.toml` for the app's own read-only RPC user, connects through the
-app's RPC client (loopback only, F2) and calls only methods on the app's allowlist. It writes
-nothing; it prints a Markdown report to paste into PLAN.
+Run by the human against their own node, never by an agent (AGENTS.md), **with the app stopped**:
+Core runs one `scanblocks` at a time for every RPC user, so the app's scans and these would refuse
+each other. It reads `config.toml` for the app's own read-only RPC user, connects through the app's
+RPC client (loopback only, F2) and calls only methods on the app's allowlist. It writes nothing; it
+prints a Markdown report to paste into PLAN, so it measures public scripts only:
+
+- a published test key (BIP 32's test vector 1), never a descriptor of the human's: on mainnet
+  `--descriptor` is refused, and a descriptor given elsewhere is never printed;
+- the genesis address, as the high-volume script;
+- addresses paid in one block. Pick a block you have no transaction in (the default is 1,000 blocks
+  below the scan's stop height).
 
     PYTHONPATH=backend:e2e .toolchain/bin/python3 -m harness.mainnet_check --config <data>/config.toml
 
 It measures what PLAN §1 lists: the indexes' state (their sizes on disk need `du`, printed as a
-command), `scanblocks` time per range for one script and for a ranged descriptor, candidate block
-counts (false positives) for several window sizes, `getdescriptoractivity` time per block, and a
-high-volume public script. Core runs one `scanblocks` at a time for every user: an interrupted run
-aborts its scan.
+command), `scanblocks` time per range for one script and for a ranged descriptor, candidate blocks
+and false positives for several window sizes, `getdescriptoractivity` time per block, and a
+high-volume public script. The largest range runs first, so its row is the only cold timing; later
+rows reuse what the node and the OS have cached, and the report says so.
+
+A scan this check starts is aborted if the check is interrupted or loses the node, as the app does
+(T-212). Nothing else is aborted: Core can't say whose scan is running.
 """
 
 from __future__ import annotations
@@ -21,25 +30,30 @@ import argparse
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
 from coinacct.config import parse
-from coinacct.rpc import RpcClient, RpcError
+from coinacct.domain.keys import has_private_material
+from coinacct.rpc import RpcCallError, RpcClient, RpcError, RpcTransportError
 
-# BIP 32 test vector 1's master public key: public, and used by nobody as a wallet.
+# BIP 32 test vector 1's master public key: a published test key, not anyone's private wallet.
 TEST_XPUB: Final = (
     "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29E"
     "SFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8"
 )
+TEST_DESCRIPTOR: Final = f"wpkh({TEST_XPUB}/0/*)"
 # The genesis block's coinbase address: thousands of senders have paid it dust, so its history is long.
 BUSY_ADDRESS: Final = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
 # Below the tip, as the app scans (chain/scans.py): the newest blocks never go through scanblocks.
 TIP_MARGIN: Final = 100
 ACTIVITY_BLOCKS: Final = 200  # chain/scans.py's chunk size
 MAX_ACTIVITY_BLOCKS: Final = 1_000  # chain/scans.py's activity budget
+FILTER_INDEX: Final = "basic block filter index"
 TIMEOUT: Final = 3_600.0
+ABORT_TIMEOUT: Final = 10.0
+SCAN_IN_PROGRESS: Final = -8  # Core's code when another scan is running (or the request is invalid)
 
 
 class CheckError(RuntimeError):
@@ -52,16 +66,43 @@ class Timed:
     candidates: tuple[str, ...]
 
 
-def scan(rpc: Any, scanobject: object, start: int, stop: int, clock: Callable[[], float]) -> Timed:
-    began = clock()
-    result = rpc.call("scanblocks", ["start", [scanobject], start, stop, "basic"])
-    seconds = clock() - began
-    if not isinstance(result, dict) or result.get("completed") is not True:
-        raise CheckError(f"scanblocks didn't complete for {start}-{stop}")
-    blocks = result.get("relevant_blocks")
-    if not isinstance(blocks, list) or not all(isinstance(b, str) for b in blocks):
-        raise CheckError("scanblocks returned malformed block hashes")
-    return Timed(seconds, tuple(blocks))
+@dataclass
+class Scanner:
+    """Runs `scanblocks` and aborts only a scan it started itself (T-212). `abort_rpc` is a second
+    client with a short timeout, since the first may be the one that just failed."""
+
+    rpc: Any
+    abort_rpc: Any
+    clock: Callable[[], float] = time.perf_counter
+    aborted: list[bool] = field(default_factory=list)
+
+    def scan(self, scanobject: object, start: int, stop: int) -> Timed:
+        began = self.clock()
+        try:
+            result = self.rpc.call("scanblocks", ["start", [scanobject], start, stop, "basic"])
+        except RpcCallError as e:
+            if e.code == SCAN_IN_PROGRESS:
+                raise CheckError(
+                    "the node refused the scan: another scan may be running (is the app running? stop it "
+                    "first), or the descriptor isn't valid for it"
+                ) from None
+            raise
+        except (KeyboardInterrupt, RpcTransportError):
+            self._abort()
+            raise
+        seconds = self.clock() - began
+        if not isinstance(result, dict) or result.get("completed") is not True:
+            raise CheckError(f"scanblocks didn't complete for {start}-{stop}")
+        blocks = result.get("relevant_blocks")
+        if not isinstance(blocks, list) or not all(isinstance(b, str) for b in blocks):
+            raise CheckError("scanblocks returned malformed block hashes")
+        return Timed(seconds, tuple(blocks))
+
+    def _abort(self) -> None:
+        try:
+            self.aborted.append(self.abort_rpc.call("scanblocks", ["abort"]) is True)
+        except RpcError:
+            self.aborted.append(False)
 
 
 def activity(
@@ -101,7 +142,45 @@ def pick_addresses(rpc: Any, height: int, count: int) -> list[str]:
 
 
 def ranges(stop: int, sizes: Sequence[int]) -> list[tuple[int, int]]:
-    return [(max(0, stop - size + 1), stop) for size in sizes]
+    """Each size's range, ending at `stop`, largest first (so the first scan is the cold one)."""
+    return [(max(0, stop - size + 1), stop) for size in sorted(set(sizes), reverse=True)]
+
+
+def _descriptor(rpc: Any, chain: str, given: str | None) -> tuple[str, str]:
+    """The ranged descriptor to measure, and how the report names it (never the descriptor itself
+    unless it is the published test key)."""
+    if given is None:
+        if chain != "main":
+            raise CheckError(
+                "on a chain other than mainnet, pass --descriptor (the test key is a mainnet xpub)"
+            )
+        given, label = TEST_DESCRIPTOR, f"BIP 32's test key, `{TEST_DESCRIPTOR}`"
+    elif chain == "main":
+        raise CheckError("on mainnet the check measures only the published test key: leave out --descriptor")
+    else:
+        label = "the descriptor given (not shown)"
+    if has_private_material(given):
+        raise CheckError("the descriptor holds a private key: give its public form")
+    info = rpc.call("getdescriptorinfo", [given])
+    if info.get("isrange") is not True:
+        raise CheckError("the descriptor isn't ranged: give one with /* in it")
+    return str(info["descriptor"]), label
+
+
+def _filter_index_reaches(rpc: Any, stop: int) -> list[str]:
+    indexes = rpc.call("getindexinfo")
+    state = indexes.get(FILTER_INDEX)
+    if (
+        not isinstance(state, dict)
+        or state.get("synced") is not True
+        or state.get("best_block_height", -1) < stop
+    ):
+        # scanblocks skips a filter range it can't read and still says it completed (chain/scans.py)
+        raise CheckError(f"the block filter index hasn't reached block {stop}: wait for it to sync")
+    return [
+        f"- `{name}`: synced {s['synced']}, best block {s['best_block_height']}"
+        for name, s in sorted(indexes.items())
+    ]
 
 
 def report(  # noqa: PLR0913 - the client, the options and the clock
@@ -113,89 +192,109 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     windows: Sequence[int],
     descriptor: str | None,
     busy: bool | None,
+    abort_rpc: Any = None,
+    aborts: list[bool] | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> list[str]:
-    """The report's lines. `descriptor` is the ranged descriptor to measure (`/*` inside); None uses
-    BIP 32's test key on mainnet. `busy` None measures the busy address on mainnet only."""
+    """The report's lines. `descriptor` is a ranged descriptor to measure off mainnet; on mainnet
+    the published test key is measured. `busy` None measures the busy address on mainnet only.
+    Each abort's result is appended to `aborts`."""
+    scanner = Scanner(
+        rpc, abort_rpc if abort_rpc is not None else rpc, clock, aborts if aborts is not None else []
+    )
     info = rpc.call("getblockchaininfo")
     chain, tip = info["chain"], int(info["blocks"])
     version = rpc.call("getnetworkinfo")["subversion"]
     stop = tip - TIP_MARGIN
     if stop < 0:
         raise CheckError(f"the chain has {tip} blocks; it needs more than {TIP_MARGIN}")
-    if descriptor is None:
-        if chain != "main":
-            raise CheckError(
-                "on a chain other than mainnet, pass --descriptor (BIP 32's test key is a mainnet xpub)"
-            )
-        descriptor = f"wpkh({TEST_XPUB}/0/*)"
-    descriptor = rpc.call("getdescriptorinfo", [descriptor])["descriptor"]
+    height = max(0, stop - 1_000) if pick_height is None else pick_height
+    if not 0 <= height <= stop:
+        raise CheckError(f"--pick-height must be from 0 to {stop} (the scan's stop height)")
+    desc, label = _descriptor(rpc, chain, descriptor)
     out = [f"## Mainnet check: {chain}, {version}, tip {tip}", "", "### Indexes", ""]
-    for name, state in sorted(rpc.call("getindexinfo").items()):
-        out.append(f"- `{name}`: synced {state['synced']}, best block {state['best_block_height']}")
+    out += _filter_index_reaches(rpc, stop)
     out += ["", "Sizes on disk: run `du -sh <bitcoin datadir>/indexes/*` and paste the result here.", ""]
 
-    height = stop - 1_000 if pick_height is None else pick_height
     addresses = pick_addresses(rpc, height, pick_count)
-    out += [f"### Smoke-test addresses (paid in block {height})", ""] + [f"- `{a}`" for a in addresses] + [""]
+    out += [f"### Smoke-test addresses (paid in block {height})", ""] + [f"- `{a}`" for a in addresses]
+    out += [
+        "",
+        "Timings: the first `scanblocks` row below is the only cold one; later rows reuse what the node "
+        "and the OS have cached, so they understate a first scan.",
+        "",
+    ]
 
     one = f"addr({addresses[0]})"
     out += [
-        "### `scanblocks`, one script",
+        "### `scanblocks`, one script (the first smoke-test address)",
         "",
-        "| Blocks | Range | Seconds | Candidate blocks |",
+        "| Blocks | Range | Seconds | Candidate blocks (true matches included) |",
         "|---|---|---|---|",
     ]
-    for start, end in ranges(stop, range_sizes):
-        t = scan(rpc, one, start, end, clock)
-        out.append(f"| {end - start + 1} | {start}-{end} | {t.seconds:.1f} | {len(t.candidates)} |")
+    for i, (start, end) in enumerate(ranges(stop, range_sizes)):
+        t = scanner.scan(one, start, end)
+        cold = " (cold)" if i == 0 else ""
+        out.append(f"| {end - start + 1} | {start}-{end} | {t.seconds:.2f}{cold} | {len(t.candidates)} |")
 
-    start, end = ranges(stop, [max(range_sizes)])[0]
+    start, end = ranges(stop, range_sizes)[0]
     out += [
         "",
-        f"### `scanblocks`, ranged descriptor `{descriptor}`, blocks {start}-{end}",
+        f"### `scanblocks`, ranged descriptor: {label}, blocks {start}-{end}",
         "",
-        "| Window (indexes) | Seconds | Candidate blocks | Blocks with activity"
+        "| Window (indexes) | Seconds | Candidate blocks | With activity | False positives"
         " | `getdescriptoractivity` s/block |",
-        "|---|---|---|---|---|",
+        "|---|---|---|---|---|---|",
     ]
     for window in windows:
-        t = scan(rpc, {"desc": descriptor, "range": [0, window - 1]}, start, end, clock)
-        read = t.candidates[:MAX_ACTIVITY_BLOCKS]
-        seconds, real = (
-            activity(rpc, {"desc": descriptor, "range": [0, window - 1]}, read, clock) if read else (0.0, 0)
-        )
-        per = f"{seconds / len(read):.3f}" if read else "-"
-        out.append(
-            f"| {window} | {t.seconds:.1f} | {len(t.candidates)} | {real} of {len(read)} read | {per} |"
-        )
+        scanobject = {"desc": desc, "range": [0, window - 1]}
+        t = scanner.scan(scanobject, start, end)
+        # every candidate is read, so the false positives are counted exactly
+        seconds, real = activity(rpc, scanobject, t.candidates, clock) if t.candidates else (0.0, 0)
+        per = f"{seconds / len(t.candidates):.4f}" if t.candidates else "-"
+        found = len(t.candidates)
+        out.append(f"| {window} | {t.seconds:.2f} | {found} | {real} | {found - real} | {per} |")
 
     if busy if busy is not None else chain == "main":
         busy_object = f"addr({BUSY_ADDRESS})"
-        t = scan(rpc, busy_object, start, end, clock)
+        t = scanner.scan(busy_object, start, end)
         read = t.candidates[:MAX_ACTIVITY_BLOCKS]
         seconds, real = activity(rpc, busy_object, read, clock) if read else (0.0, 0)
         out += [
             "",
             f"### High-volume script `{BUSY_ADDRESS}` (the genesis address), blocks {start}-{end}",
             "",
-            f"- `scanblocks`: {t.seconds:.1f} s, {len(t.candidates)} candidate blocks",
-            f"- `getdescriptoractivity` on the first {len(read)}: {seconds:.1f} s, {real} with activity",
+            f"- `scanblocks`: {t.seconds:.2f} s, {len(t.candidates)} candidate blocks",
+            f"- `getdescriptoractivity` on the first {len(read)} (the app's activity budget):"
+            f" {seconds:.2f} s, {real} with activity",
         ]
     return out
 
 
 def _sizes(text: str) -> list[int]:
-    values = [int(v) for v in text.split(",")]
+    try:
+        values = [int(v) for v in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError("a comma-separated list of positive whole numbers") from None
     if not values or any(v < 1 for v in values):
         raise argparse.ArgumentTypeError("a comma-separated list of positive whole numbers")
     return values
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _aborted(aborts: list[bool]) -> str:
+    if not aborts:
+        return "no scan of this check's was running"
+    return "its scan was aborted" if aborts[-1] else "its scan couldn't be aborted: run `scanblocks abort`"
+
+
+def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcClient) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path, required=True, help="the app's config.toml (its [rpc] user)")
-    parser.add_argument("--pick-height", type=int, help="the block to take smoke-test addresses from")
+    parser.add_argument(
+        "--pick-height",
+        type=int,
+        help="the block to take smoke-test addresses from: one you have no transaction in",
+    )
     parser.add_argument("--pick", type=int, default=5, help="how many smoke-test addresses (default 5)")
     parser.add_argument(
         "--ranges", type=_sizes, default=[10_000, 50_000, 100_000], help="range sizes, in blocks"
@@ -203,12 +302,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--windows", type=_sizes, default=[100, 1_000, 10_000], help="window sizes, in indexes"
     )
-    parser.add_argument("--descriptor", help="a ranged descriptor to measure (default: BIP 32's test key)")
+    parser.add_argument("--descriptor", help="off mainnet only: a public ranged descriptor to measure")
     parser.add_argument("--busy", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args(argv)
-    rpc_config = parse(args.config.read_text(encoding="utf-8")).rpc
-    rpc = RpcClient(rpc_config.host, rpc_config.port, rpc_config.user, rpc_config.password, timeout=TIMEOUT)
+    aborts: list[bool] = []
     try:
+        rpc_config = parse(args.config.read_text(encoding="utf-8")).rpc
+        endpoint = (rpc_config.host, rpc_config.port, rpc_config.user, rpc_config.password)
+        rpc, abort_rpc = connect(*endpoint, timeout=TIMEOUT), connect(*endpoint, timeout=ABORT_TIMEOUT)
         lines = report(
             rpc,
             pick_height=args.pick_height,
@@ -217,12 +318,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             windows=args.windows,
             descriptor=args.descriptor,
             busy=args.busy,
+            abort_rpc=abort_rpc,
+            aborts=aborts,
         )
     except KeyboardInterrupt:
-        rpc.call("scanblocks", ["abort"])
-        sys.stderr.write("interrupted: the running scan was aborted\n")
+        sys.stderr.write(f"interrupted: {_aborted(aborts)}\n")
         return 130
-    except (CheckError, RpcError) as e:
+    except RpcTransportError as e:
+        sys.stderr.write(f"mainnet check: {e}; {_aborted(aborts)}\n")
+        return 1
+    except (CheckError, RpcError, OSError, ValueError) as e:
         sys.stderr.write(f"mainnet check: {e}\n")
         return 1
     sys.stdout.write("\n".join(lines) + "\n")
