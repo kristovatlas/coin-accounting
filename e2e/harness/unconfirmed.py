@@ -16,7 +16,8 @@ Blocks:
   the rest to `SPARE` (2);
 - blocks 103 to 108, so the funding has the app's default six confirmations and more;
 - then the co-spend (both coins to `SPARE`, one output) is sent to the mempool, and nothing more is
-  mined: the app never mines, so it stays unconfirmed for the spec's whole run.
+  mined: the app never mines, so it stays unconfirmed for the spec's whole run (the node isn't restarted
+  during it, and keeps a mempool transaction for days).
 Nothing here sets the node's clock: no spec reads these blocks' times.
 """
 

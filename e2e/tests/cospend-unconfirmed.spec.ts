@@ -50,8 +50,9 @@ test("the graph withholds the co-spend suggestion for an unconfirmed transaction
     await expect(page.locator("#graph-cospend-withheld")).toHaveText(
       "This transaction isn't confirmed yet (it may be replaced), so its inputs aren't suggested.",
     );
+    // Withheld, not empty: the panel doesn't say there is nothing to suggest, and offers no address.
+    await expect(page.locator("#graph-cospend-none")).toHaveCount(0);
     await expect(page.locator("#graph-cospend-list .graph-cospend-item")).toHaveCount(0);
-    await expect(page.locator("#graph-cospend-shared")).toHaveCount(0);
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);
