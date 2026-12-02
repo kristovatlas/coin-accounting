@@ -26,9 +26,9 @@ One lot can be both. Say a withdrawal links 0.4 BTC of a lot to one coin, and th
 
 Chosen option: **1, linked sats first**.
 
-- **It follows ADR 0041 §2.1's oldest-first order.** A link puts a lot's sats on a coin when they arrive. A draw happens later, when a received coin takes sats from the pool. So the linked sats were on coins first.
+- **It is a new tie-break within one lot, chosen by timing.** ADR 0041 §2.1 orders different lots by when each reached the user; it says nothing about one lot's linked and drawn sats. This rule adds that order, in the same spirit: a link puts a lot's sats on a coin when they arrive, and a draw happens later, when a received coin takes sats from the pool. So the linked sats were on coins first.
 - **It needs no fractions.** Pro rata would split single sats.
-- **It doesn't depend on input order.** Following the input coins would make the result depend on the order of a transaction's inputs. ADR 0041 §2.3 rules that out for outputs.
+- **It keeps §2.1's single order across the coins spent.** §2.1 takes a transaction's lots oldest first across all the coins it spends, whatever coin each sat sits on. Following the input coins would bring back a per-coin order that §2.1 set aside, and make the result depend on the order of the inputs.
 
 The same order applies to the fee, which ADR 0041 §2.2 fills between the leaving outputs and the change.
 
@@ -36,6 +36,7 @@ The same order applies to the fee, which ADR 0041 §2.2 fills between the leavin
 
 - **Good:** each traced coin's linked and drawn sats are known exactly, so the allocation replaces a definite set.
 - **Bad:** where the payment took the linked sats, the change holds drawn sats, and the allocation replaces them. Their 2024 lot is replaced, not kept. Drawn first would have kept it.
+- **Identical outputs can differ:** with linked sats first, which of two identical outputs of one transaction (same value and script) gets a lot's linked sats depends on their place in the canonical order. An allocation that would then give them different lots blocks (`opening_identical_outputs`), as ADR 0041 §2.3 and §3 block identical outputs that tracing would give different lots. Where one lot's linked sats reached one twin and its drawn sats the other, the twins keep different lots whatever is allocated, so the block stands until the user corrects the links.
 - **The reports state this position** with the others (PLAN §8).
 
 ## References

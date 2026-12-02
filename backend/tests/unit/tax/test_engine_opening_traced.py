@@ -1,8 +1,8 @@
-"""A coin-traced wallet's 2025 opening allocation (ADR 0041 §5, ADR 0008 §6; T-508, T-509): it replaces
-the undrawn pool and every fragment on the wallet's coins that traces back to a pool draw or a
-placeholder, keeps the fragments that trace back to a link, and fills the coins then held, oldest coin
-first, its lots oldest first. A shortfall is a placeholder; a surplus stays in the pool. Hand-worked
-figures, synthetic outpoints."""
+"""A coin-traced wallet's 2025 opening allocation (ADR 0041 §5, ADR 0008 §6, ADR 0052; T-508, T-509): it
+replaces the undrawn pool and every fragment on the wallet's coins that traces back to a pool draw or a
+placeholder, keeps the fragments that trace back to a link, and fills the coins whose fragments it
+replaced, oldest coin first, its lots oldest first. A shortfall is a placeholder; a surplus stays in the
+pool. Hand-worked figures, synthetic outpoints."""
 
 from __future__ import annotations
 
@@ -326,7 +326,7 @@ def test_identical_outputs_that_would_get_different_allocated_lots_block() -> No
     lots = (OpeningLot(350, D("7.00"), date(2022, 1, 1)), OpeningLot(350, D("7.00"), date(2023, 1, 1)))
     result = run([*LINKED, consolidate, opening(*lots, account="w")], wallets=WALLETS)
     assert [(b.event, b.reason) for b in result.blocking if isinstance(b, Untraced)] == [
-        ("open", "identical_outputs")
+        ("open", "opening_identical_outputs")
     ]
 
 
@@ -339,3 +339,63 @@ def test_identical_outputs_holding_only_linked_lots_don_t_block() -> None:
     result = run([*LINKED, consolidate, opening(lot, account="w")], wallets=WALLETS)
     assert result.blocking == ()
     assert coins(result) == {("tx:0", "A1", 300), ("tx:1", "A1", 300), ("r:0", "open@1", 700)}
+
+
+def test_every_group_of_identical_outputs_an_allocation_would_split_is_named() -> None:
+    """Two pairs of identical outputs (200 and 150): three lots fill them so that each pair's outputs
+    get different lots, and the block names all four."""
+    outs = (
+        *(Output(v, 200, CHANGE, account="w", kind="self_custody") for v in (0, 1)),
+        *(Output(v, 150, PAY, account="w", kind="self_custody") for v in (2, 3)),
+    )
+    consolidate = WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("r:0", 700, "w"),), outs)
+    lots = (
+        OpeningLot(250, D("1.00"), date(2021, 1, 1)),
+        OpeningLot(225, D("1.00"), date(2022, 1, 1)),
+        OpeningLot(225, D("1.00"), date(2023, 1, 1)),
+    )
+    result = run([*LINKED, consolidate, opening(*lots, account="w")], wallets=WALLETS)
+    (block,) = [b for b in result.blocking if isinstance(b, Untraced)]
+    assert (block.event, block.reason) == ("open", "opening_identical_outputs")
+    assert block.detail == "outputs tx:0, tx:1, tx:2, tx:3 would get different lots from it"
+
+
+def test_identical_outputs_a_lots_linked_and_drawn_sats_split_block_until_the_links_change() -> None:
+    """A3: 350 linked on m:0, 350 drawn onto r:0, consolidated into two identical outputs of 350. Tracing
+    gives both A3, but linked first (ADR 0052) puts the linked 350 on tx:0 and the drawn 350 on tx:1, by
+    position alone. The allocation replaces tx:1's and keeps tx:0's, so the two differ: it blocks."""
+    outs = tuple(Output(v, 350, CHANGE, account="w", kind="self_custody") for v in (0, 1))
+    inputs = (Spent("m:0", 350, "w"), Spent("r:0", 350, "w"))
+    events: list[Event] = [
+        Acquisition("A3", "w", date(2024, 1, 1), "buy", 700, D("7.00"), coins=(Coin("m:0", 350, 350),)),
+        received("rm", "m:0", 350, 1, 2),
+        received("r", "r:0", 350, 3, 1),
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", inputs, outs),
+        opening(OpeningLot(350, D("3.50"), date(2023, 1, 1)), account="w"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert coins(result) == {("tx:0", "A3", 350), ("tx:1", "open@1", 350)}
+    (block,) = [b for b in result.blocking if isinstance(b, Untraced)]
+    assert (block.reason, block.detail) == (
+        "opening_identical_outputs",
+        "outputs tx:0, tx:1 would get different lots from it",
+    )
+
+
+def test_a_self_transfer_of_a_partly_linked_lot_keeps_its_linked_part_in_the_other_wallet() -> None:
+    """A3: 400 linked on m:0, 600 drawn onto r:0. Both move whole to wallet v (one output of 1,000): the
+    moved lot A3@m carries 400 linked and 600 drawn, so v's allocation replaces 600 and keeps 400."""
+    move = Transfer("m", "w", "v", date(2024, 4, 1), at(4, 1), "self_transfer", 1_000)
+    outs = (Output(0, 1_000, PAY, account="v", event="m", kind="self_custody"),)
+    inputs = (Spent("m:0", 400, "w"), Spent("r:0", 600, "w"))
+    events: list[Event] = [
+        Acquisition("A3", "w", date(2024, 1, 1), "buy", 1_000, D("10.00"), coins=(Coin("m:0", 400, 400),)),
+        received("rm", "m:0", 400, 1, 2),
+        received("r", "r:0", 600, 3, 1),
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", inputs, outs, move),
+        opening(OpeningLot(600, D("6.00"), date(2023, 1, 1)), account="v"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert [(lot.id, lot.sats) for lot in result.replaced] == [("A3@m", 600)]
+    assert coins(result) == {("tx:0", "A3@m", 400), ("tx:0", "open@1", 600)}

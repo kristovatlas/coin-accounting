@@ -623,6 +623,7 @@ type UntracedReason = (
         "bad_link",
         "unrecorded_receipt",
         "no_tracking_start",
+        "opening_identical_outputs",
         "chain_order",
     ]
 )
@@ -1016,7 +1017,7 @@ class _Engine:
     def _opening_traced(self, e: OpeningAllocation, bases: list[Decimal]) -> None:
         """A coin-traced wallet's 2025 opening allocation (ADR 0041 §5): it replaces the undrawn pool and
         every fragment on the wallet's coins that traces back to a pool draw or a placeholder, and keeps
-        the fragments that trace back to a link. Its lots fill the coins the wallet then holds, oldest
+        the fragments that trace back to a link. Its lots fill the coins whose fragments it replaced, oldest
         coin first (chain order, then the canonical order), its lots oldest first, each coin up to its
         value less the fragments it keeps. A shortfall is a placeholder of unknown basis (blocking); a
         surplus stays in the pool (the leftover warning). More sats than it replaces block, unapplied,
@@ -1093,7 +1094,7 @@ class _Engine:
                     queue.pop(0)
             if room:
                 short.append((outpoint, room))
-        self._identical_fills(e, replaced)
+        self._identical_fills(e)
         if not short:
             return
         lot_id = f"{e.id}{PLACEHOLDER}"
@@ -1105,21 +1106,27 @@ class _Engine:
         for outpoint, n in short:
             coins[outpoint][lot_id] = n
 
-    def _identical_fills(self, e: OpeningAllocation, replaced: set[str]) -> None:
-        """Block an allocation that gives identical outputs of one transaction (same value and script)
-        different lots (the room each has left follows from its lots): which got which would depend on
-        their position in it (ADR 0041 §2.3, §3). The figures stand provisionally."""
+    def _identical_fills(self, e: OpeningAllocation) -> None:
+        """Block an allocation that leaves identical outputs of one transaction (same value and script)
+        the wallet holds with different lots (the room each has left follows from its lots): which got
+        which would depend on their position in it (ADR 0041 §2.3, §3). Every such output counts, an
+        all-linked one too: where one lot's linked sats reached one twin and its drawn sats the other
+        (ADR 0052), they keep different lots, and the block stands until the links change. The figures
+        stand provisionally."""
         groups: dict[tuple[str, int, bytes], list[str]] = {}
-        for outpoint in sorted(replaced):
+        for outpoint in sorted(self._coins[e.account]):
             if outpoint in self._twin:
                 groups.setdefault(self._twin[outpoint], []).append(outpoint)
         coins = self._coins[e.account]
-        for group in groups.values():
-            held = {tuple(sorted(coins[op].items())) for op in group}
-            if len(held) > 1:
-                detail = f"outputs {', '.join(group)} would get different lots from it"
-                self._blocking.append(Untraced(e.id, "identical_outputs", detail))
-                return
+        named = [
+            op
+            for group in groups.values()
+            if len({tuple(sorted(coins[o].items())) for o in group}) > 1
+            for op in group
+        ]
+        if named:  # every such group, named in a fixed order
+            detail = f"outputs {', '.join(named)} would get different lots from it"
+            self._blocking.append(Untraced(e.id, "opening_identical_outputs", detail))
 
     def _opening_groups(self) -> dict[tuple[date, bool, date | None, date, bool], list[Any]]:
         """The applied allocations' and the replaced lots' sats, gain basis, loss basis and effective
@@ -2211,7 +2218,8 @@ def _unlinked_out(
         for lot, n in lots.items():
             first = min(n, linked[lot])
             linked[lot] -= first
-            drawn[lot] = n - first  # 0 where all its sats here are linked
+            if n > first:
+                drawn[lot] = n - first
         return drawn
 
     out = {v: place(_summed(by_vout[v])) for v in leaving}
