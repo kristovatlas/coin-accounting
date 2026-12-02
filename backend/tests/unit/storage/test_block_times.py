@@ -341,7 +341,7 @@ def test_the_copy_it_was_set_against_is_the_one_judged_among_two_479(conn: sqlit
 
 
 def test_a_damaged_cached_copy_is_said_on_its_override_and_never_refuses_the_list_t408(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Every override can still be listed, and so withdrawn, though one transaction's cached copy can't
     be read; the others are judged as ever."""
@@ -357,8 +357,10 @@ def test_a_damaged_cached_copy_is_said_on_its_override_and_never_refuses_the_lis
     bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
     bt.set_block_time(conn, other, BLOCK_TIME + timedelta(hours=1), made_at=AT)
     conn.execute("UPDATE tx_cache SET data = '{}' WHERE txid = ?", (TXID,))
-    first, second = bt.held(conn)
+    with caplog.at_level("WARNING", logger="coinacct.storage.block_times"):
+        first, second = bt.held(conn)
     assert (first.override.txid, first.block_time, first.not_applying) == (TXID, None, "cache_damaged")
+    assert [r.getMessage() for r in caplog.records] == [bt.CACHE_DAMAGED]  # logged, and never the txid
     assert (second.override.txid, second.not_applying) == (other, None)
 
 
@@ -369,10 +371,14 @@ def test_applies_is_the_block_and_the_range_adr0046() -> None:
     assert not bt.applies(o, h(10_120), BLOCK_TIME - timedelta(seconds=1))  # a second over
 
 
-def test_a_confirmed_cached_copy_with_no_block_time_is_said_damaged_479(conn: sqlite3.Connection) -> None:
+def test_a_confirmed_cached_copy_with_no_block_time_is_said_damaged_479(
+    conn: sqlite3.Connection, caplog: pytest.LogCaptureFixture
+) -> None:
     """The ledger refuses such a copy as damage (`_CACHE_DAMAGED`); the listing says so, not "not cached"."""
     cache(conn)
     bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
     conn.execute("UPDATE tx_cache SET data = json_set(data, '$.time', NULL) WHERE txid = ?", (TXID,))
-    [held] = bt.held(conn)
+    with caplog.at_level("WARNING", logger="coinacct.storage.block_times"):
+        [held] = bt.held(conn)
     assert (held.block_time, held.not_applying) == (None, "cache_damaged")
+    assert [r.getMessage() for r in caplog.records] == [bt.CACHE_DAMAGED]

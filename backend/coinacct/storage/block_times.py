@@ -15,6 +15,7 @@ origin `user`, with the txid as the subject and `what` `block_time`.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -33,6 +34,11 @@ NOT_CACHED: Final = "that transaction isn't in the chain cache, confirmed in one
 OUT_OF_RANGE: Final = "a block time override is within two hours of the block's own time"
 UNCHANGED: Final = "that transaction already has that time"
 NOT_HOLDING: Final = "that override no longer holds: reload"
+CACHE_DAMAGED: Final = (
+    "a block time override's cached transaction is damaged (T-408); remove the user DB's cache"
+)
+
+log = logging.getLogger(__name__)
 
 
 class BlockTimeConflict(AccountsError):
@@ -127,16 +133,15 @@ def held(conn: sqlite3.Connection) -> list[Held]:
     out: list[Held] = []
     for o in holding(conn):
         try:
-            confirmed = [tx for tx in cached_txs(conn, o.txid) if tx.blockhash is not None]
+            copies = cached_txs(conn, o.txid)
         except DbError:
+            damaged = True
+        else:  # a cached copy is confirmed, and always has a block time (the ledger's rule)
+            damaged = any(tx.blockhash is None or tx.block_time is None for tx in copies)
+        if damaged:
+            log.warning(CACHE_DAMAGED)  # fixed: no txid in the log (T-403); the screen names the override
             out.append(Held(o, None, "cache_damaged"))
             continue
-        if any(
-            tx.block_time is None for tx in confirmed
-        ):  # a confirmed copy always has one (the ledger's rule)
-            out.append(Held(o, None, "cache_damaged"))
-            continue
-        copies = confirmed
         mine = [tx for tx in copies if tx.blockhash == o.blockhash]
         if not copies:
             out.append(Held(o, None, "not_cached"))

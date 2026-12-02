@@ -47,7 +47,8 @@ const STALE: Record<NonNullable<BlockTime["not_applying"]>, string> = {
   out_of_range:
     "Not applied: the time is more than two hours from its block's. A report that uses it is blocked until you withdraw it or set a new one.",
   not_cached: "Not applied: the transaction isn't in the chain cache. Sync first, then check it again.",
-  cache_damaged: "Not applied: the transaction's cached copy is damaged. See the log; you can still withdraw it.",
+  cache_damaged:
+    "Not applied: the transaction's cached copy is damaged (T-408). Remove the user DB's chain cache and sync again; you can still withdraw it.",
 };
 
 export function Tracing({ session }: { session: string }) {

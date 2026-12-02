@@ -191,8 +191,10 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
       for (const b of body.block_times) Object.assign(b, { block_time: null, applies: false, not_applying: "moved" });
       await route.fulfill({ response: real, json: body });
     });
+    await page.locator("#override-txid").fill(txid); // a set clears both fields
     await page.locator("#override-at").fill(new Date(((blockTime ?? 0) + 120) * 1000).toISOString().slice(0, 16));
     await page.locator("#override-set").click();
+    await expect(page.locator("#tracing-error")).toHaveCount(0);
     await expect(override.locator(".override-stale")).toContainText("now in another block");
     await expect(override.locator(".override-stale")).toContainText("A report that uses it is blocked");
     await expect(override.locator(".override-block-time")).toHaveText("—");
