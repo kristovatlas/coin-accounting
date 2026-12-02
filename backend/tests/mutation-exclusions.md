@@ -1,6 +1,6 @@
 # Mutation exclusions
 
-Equivalent mutants from `make mutation` (mutmut 3.7.0 on `coinacct/tax/` and `coinacct/doxx/`; ENGINEERING §3.4): changes no input the code accepts can tell apart from the original, with the reason for each. Every other mutant is killed by a test.
+Equivalent mutants from `make mutation` (mutmut 3.7.0 on `coinacct/tax/` and `coinacct/doxx/`; ENGINEERING §3.4): changes no input the code accepts can tell apart from the original, with the reason for each. Every other mutant is killed by a test. The last section is a record of M4's earlier manual sample, not `mutmut` output.
 
 - **Runs:** three full runs on 2026-12-01 (#499).
   - **The first:** 5,490 mutants: 5,128 killed, 9 timed out, 353 survived. 264 of the survivors are now killed by new tests (`tests/unit/tax/test_engine_kills_*.py`, `test_tax_kills_*.py`, `tests/unit/doxx/test_doxx_kills_*.py`), and 89 are listed below as equivalent (91 before review: see "Review").
