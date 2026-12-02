@@ -197,6 +197,8 @@ OPENING_DAY: Final = date(2025, 1, 1)  # the 2025 opening allocation's date (Rev
 # before): an allocation must be complete before it (Rev. Proc. 2024-28 §5.02(4)) wherever the user is,
 # and an extension isn't counted: both only warn more
 RETURN_DUE_2025: Final = datetime(2026, 4, 14, 10, tzinfo=UTC)
+# 2025-01-01 begins here first, at UTC+14: no block before it is in 2025 in any zone (#481)
+EARLIEST_2025: Final = datetime(2024, 12, 31, 10, tzinfo=UTC)
 OVERRIDE_RANGE: Final = timedelta(hours=2)  # a block time override's range either side (ADR 0046 §6)
 RESERVED: Final = ("@", "#")  # the separators in the lot ids the engine builds (lot@transfer, lot@tx#vout)
 SPLIT: Final = "#"  # in a per-output moved or split-off lot's id: lot@event#vout
@@ -787,13 +789,14 @@ class _Engine:
             if isinstance(event, OpeningAllocation) and in_2025:
                 raise EngineError(f"opening allocation {event.id!r} comes before every other 2025 event")
             in_2025 = in_2025 or (not isinstance(event, OpeningAllocation) and event.on >= OPENING_DAY)
-            _check_new_year(event, self._blocks_2025)
+            _check_named_kind(event, self._blocks_2025)
             if not isinstance(event, Acquisition | OpeningAllocation):
                 if isinstance(event, WalletTx):
                     _check_shape(event)
                 last_moment = _checked_moment(event, last_moment)
                 if isinstance(event, WalletTx | Received):
                     chain, placed = _checked_place(event, chain, placed)
+                    _check_new_year(event, self._blocks_2025)  # its place checked first
                     self._crossed(event, recorded)
                 else:
                     for account in _touched(event):
@@ -2115,20 +2118,30 @@ def _raw(event: Disposal | Transfer | WalletTx | Received) -> datetime:
     return _recorded(event)
 
 
-def _check_new_year(event: Event, named: frozenset[str]) -> None:
+_NOT_NEW_YEAR: Final = "blocks_2025 names it, but no override dates its block into 2024"
+
+
+def _check_named_kind(event: Event, named: frozenset[str]) -> None:
+    """`blocks_2025` names only wallet transactions: any other event named is refused at once (#481)."""
+    if event.id in named and not isinstance(event, WalletTx):
+        raise EngineError(f"event {event.id!r}: {_NOT_NEW_YEAR}")
+
+
+def _check_new_year(event: WalletTx | Received, named: frozenset[str]) -> None:
     """A caller's `blocks_2025` (`named`) names only a wallet transaction dated before 2025-01-01 by an
-    override earlier than its block time (#481): the engine can't see the zone, but it checks the shape,
-    so a caller's bug fails closed rather than moving the deadline."""
+    override earlier than its block time, in a block that is in 2025 in some zone (#481): the engine can't
+    see the user's zone, but it checks the rest, so a caller's bug fails closed rather than moving the
+    deadline. Called once the event's place is checked (`_checked_place`); any other kind of event named
+    is refused before."""
     if event.id in named and not (
         isinstance(event, WalletTx)
         and event.place is not None
         and event.place.override is not None
         and event.place.override < event.place.block_time
+        and event.place.block_time >= EARLIEST_2025
         and event.on < OPENING_DAY
     ):
-        raise EngineError(
-            f"event {event.id!r}: blocks_2025 names it, but no override dates its block into 2024"
-        )
+        raise EngineError(f"event {event.id!r}: {_NOT_NEW_YEAR}")
 
 
 def _deadline_time(event: Disposal | Transfer | WalletTx | Received) -> datetime:

@@ -521,4 +521,73 @@ def test_blocks_2025_naming_anything_but_a_wallet_tx_dated_2024_by_its_override_
     plain = placed(spend("s", NOON), NOON, ChainPlace(100, 3, NOON))
     with pytest.raises(EngineError, match="blocks_2025 names it"):
         run([*COIN, plain], wallets=WALLETS, blocks_2025=frozenset({"txt1"}))
-    assert _new_year_spend(frozenset({"txt1", "never-seen"}))
+    assert _new_year_spend(frozenset({"txt1", "never-seen"})) == _new_year_spend(frozenset({"txt1"}))
+
+
+_BLOCK = datetime(2025, 1, 1, 0, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("on", "place"),
+    [
+        # a later override, though the event is dated 2024
+        (date(2024, 12, 31), ChainPlace(100, 3, _BLOCK, _BLOCK + timedelta(minutes=30))),
+        # dated 2025: it counts anyway, and naming it is a caller's bug
+        (date(2025, 1, 1), ChainPlace(100, 3, _BLOCK, _BLOCK - timedelta(minutes=10))),
+        # a block in 2024 in every zone: 2025 begins first at 2024-12-31 10:00 UTC (UTC+14)
+        (
+            date(2024, 12, 31),
+            ChainPlace(
+                100, 3, datetime(2024, 12, 31, 9, 59, tzinfo=UTC), datetime(2024, 12, 31, 9, tzinfo=UTC)
+            ),
+        ),
+    ],
+)
+def test_blocks_2025_naming_a_wallet_tx_no_override_dates_from_2025_into_2024_is_refused_481(
+    on: date, place: ChainPlace
+) -> None:
+    leaving = Disposal("s", "w", on, place.start, "spend", BTC // 2, D("50000.00"), raw_at=place.block_time)
+    outs = (Output(0, BTC // 2, PAY, event="s"), change(1, BTC // 2 - FEE))
+    wallet_tx = WalletTx(
+        "txt1", "w", on, place.start, "t1", (Spent("c0:0", BTC, "w"),), outs, leaving, (), place
+    )
+    wallets = {"w": Wallet(datetime(2024, 12, 1, tzinfo=UTC))}
+    with pytest.raises(EngineError, match="blocks_2025 names it"):
+        run([*COIN, wallet_tx], wallets=wallets, blocks_2025=frozenset({"txt1"}))
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        (100, 3, _BLOCK, _BLOCK - timedelta(hours=1)),
+        ChainPlace(100, 3, _BLOCK, (_BLOCK - timedelta(hours=1)).replace(tzinfo=None)),
+    ],
+)
+def test_a_named_wallet_tx_with_a_malformed_place_is_refused_as_the_engines_error_481(place: object) -> None:
+    """Its place is checked before the new-year check reads it: a damaged one is the engine's own
+    refusal, never an AttributeError or TypeError."""
+    on = date(2024, 12, 31)
+    early = _BLOCK - timedelta(hours=1)
+    leaving = Disposal("s", "w", on, early, "spend", BTC // 2, D("50000.00"), raw_at=_BLOCK)
+    outs = (Output(0, BTC // 2, PAY, event="s"), change(1, BTC // 2 - FEE))
+    wallet_tx = WalletTx("txt1", "w", on, early, "t1", (Spent("c0:0", BTC, "w"),), outs, leaving, (), place)  # type: ignore[arg-type]
+    wallets = {"w": Wallet(datetime(2024, 12, 1, tzinfo=UTC))}
+    with pytest.raises(EngineError):  # whichever check finds it first; never AttributeError or TypeError
+        run([*COIN, wallet_tx], wallets=wallets, blocks_2025=frozenset({"txt1"}))
+
+
+def test_blocks_2025_takes_a_block_at_the_first_moment_of_2025_anywhere_481() -> None:
+    """The bound is inclusive: a block at 2024-12-31 10:00 UTC is 2025-01-01 00:00 at UTC+14."""
+    block = datetime(2024, 12, 31, 10, tzinfo=UTC)
+    early = block - timedelta(hours=1)
+    on = date(2024, 12, 31)
+    leaving = Disposal("s", "w", on, early, "spend", BTC // 2, D("50000.00"), raw_at=block)
+    outs = (Output(0, BTC // 2, PAY, event="s"), change(1, BTC // 2 - FEE))
+    place = ChainPlace(100, 3, block, early)
+    wallet_tx = WalletTx("txt1", "w", on, early, "t1", (Spent("c0:0", BTC, "w"),), outs, leaving, (), place)
+    allocation = opening(OpeningLot(1_000, D("12.00"), date(2023, 1, 1)), account="x", recorded_at=block)
+    wallets = {"w": Wallet(datetime(2024, 12, 1, tzinfo=UTC))}
+    late = run(
+        [HELD[0], *COIN, HELD[1], wallet_tx, allocation], wallets=wallets, blocks_2025=frozenset({"txt1"})
+    )
+    assert late.opening_late == (LateOpening("open", block, early, "s"),)
