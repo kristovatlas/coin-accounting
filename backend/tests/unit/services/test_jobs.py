@@ -819,3 +819,9 @@ def test_a_split_buckets_busy_scripts_are_left_uncovered_t205(
     )
     poller._refresh(threading.Event())
     assert last.get() == MempoolView((), frozenset({quiet}), bh(500))
+
+
+def test_a_pass_is_current_for_a_few_minutes_602() -> None:
+    """The Reports view tells the user a mempool pass is current "for a few minutes" (#602, T-207): a
+    longer bound would make that line understate how old the check can be, so change both together."""
+    assert jobs.MEMPOOL_MAX_AGE <= 5 * 60

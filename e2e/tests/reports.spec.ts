@@ -32,6 +32,10 @@ async function post(page: Page, path: string, body: object): Promise<number> {
   );
 }
 
+// the Reports view's online mempool line, in full, so a dropped caveat fails (#602)
+const MEMPOOL_CHECKED =
+  "Coin-traced wallets are checked against your node's mempool: one with an unconfirmed transaction blocks this report, and so does one that no recent pass covered (each pass is current for a few minutes; there is none just after start-up or when the node stops answering). A transaction your node hasn't received, or received after the last pass began, isn't seen. Other accounts aren't checked.";
+
 async function open(page: Page, launchFile: string, year: string) {
   await page.goto(pathToFileURL(launchFile).href);
   await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
@@ -79,7 +83,7 @@ test("the reports view shows a year's sale, its audit trail and every report's e
       await expect(report.locator(".envelope-time-zone")).toHaveText("UTC");
       await expect(report.locator(".envelope-confirmations")).toHaveText("6");
       // online, with the chain jobs running, unconfirmed transactions are checked (#475, T-207)
-      await expect(report.locator(".envelope-mempool")).toContainText("Coin-traced wallets are checked against your node's mempool");
+      await expect(report.locator(".envelope-mempool")).toHaveText(MEMPOOL_CHECKED);
       await expect(report.locator(".envelope-input-hash")).toHaveText(/^[0-9a-f]{64}$/);
       await expect(report.locator(".envelope-unsupported li").filter({ hasText: "state taxes" })).toHaveCount(1);
       await expect(report.locator(".report-position-late")).toContainText("ADR 0040");
