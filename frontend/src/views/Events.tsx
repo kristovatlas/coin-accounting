@@ -5,7 +5,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   type Accounts,
+  addEntity,
   addEvent,
+  addTaxAccount,
   btc,
   type Choice,
   type EventInput,
@@ -82,6 +84,10 @@ export function Events({ session }: { session: string }) {
   const [missingBasis, setMissingBasis] = useState("");
   const [missingDate, setMissingDate] = useState("");
   const [choosing, setChoosing] = useState<number | null>(null);
+  // a new exchange account (#319): its exchange, whether it issues Form 1099-DA, and who picks its lots
+  const [exchange, setExchange] = useState("");
+  const [issues1099da, setIssues1099da] = useState(false);
+  const [byHand, setByHand] = useState(false);
   const [lots, setLots] = useState("");
 
   // each load takes a number; only the latest one's answer is used, so a slow earlier load never
@@ -116,6 +122,23 @@ export function Events({ session }: { session: string }) {
       return false;
     } finally {
       setBusy(false);
+    }
+  }
+
+  // An exchange account (#319): the exchange as an entity, reused when one of that name exists, and a
+  // custodial account at it. Without it a fresh install can't enter a deposit, withdrawal or exchange sale.
+  async function onAddExchange() {
+    const name = exchange.trim();
+    if (name === "") return setError("Enter the exchange's name.");
+    const done = await run(async () => {
+      const known = accounts?.entities.find((e) => e.kind === "exchange" && e.name === name);
+      const entity = known ? known.id : (await addEntity(session, name, "exchange")).id;
+      await addTaxAccount(session, name, "custodial", entity, !byHand, issues1099da);
+    });
+    if (done) {
+      setExchange("");
+      setIssues1099da(false);
+      setByHand(false);
     }
   }
 
@@ -224,6 +247,29 @@ export function Events({ session }: { session: string }) {
         Refresh
       </button>
       {error && <p id="events-error">{error}</p>}
+      <fieldset id="new-exchange" disabled={busy}>
+        <legend>Add an exchange account</legend>
+        <input
+          autoComplete="off"
+          id="exchange-name"
+          aria-label="Exchange"
+          placeholder="Exchange name"
+          maxLength={200}
+          value={exchange}
+          onChange={(e) => setExchange(e.target.value)}
+        />
+        <label>
+          <input id="exchange-1099da" type="checkbox" checked={issues1099da} onChange={(e) => setIssues1099da(e.target.checked)} />{" "}
+          It sends me Form 1099-DA (sets which Form 8949 box its sales go in)
+        </label>
+        <label>
+          <input id="exchange-by-hand" type="checkbox" checked={byHand} onChange={(e) => setByHand(e.target.checked)} /> I choose
+          which lots each sale uses (otherwise first in, first out)
+        </label>
+        <button id="exchange-add" type="button" onClick={() => void onAddExchange()}>
+          Add
+        </button>
+      </fieldset>
       <fieldset id="new-event" disabled={busy}>
         <legend>Add an event</legend>
         <select autoComplete="off" id="event-kind" value={kind} onChange={(e) => setKind(e.target.value as EventKind)}>
