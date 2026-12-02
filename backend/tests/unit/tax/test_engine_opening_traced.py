@@ -167,8 +167,8 @@ def test_the_replay_follows_a_traced_allocation() -> None:
 
 def test_a_coin_fills_by_when_it_arrived_not_when_a_link_first_named_it() -> None:
     """a:0 is linked (100 of its 500) in January but arrives in March, after r:0 (300) in February, so
-    r:0 fills first (and the outpoints' order says nothing). And the lots go by the date each reached the user: Y (2021) before X, a gift
-    acquired in 2019 but received in 2022."""
+    r:0 fills first (the outpoints' order would put a:0 first). And the lots go by the date each reached
+    the user: Y (2021) before X, a gift acquired in 2019 but received in 2022."""
     events: list[Event] = [
         Acquisition("A1", "w", date(2024, 1, 1), "buy", 100, D("1.00"), coins=(Coin("a:0", 100, 500),)),
         Acquisition("A2", "w", date(2024, 1, 5), "buy", 1_000, D("20.00")),
