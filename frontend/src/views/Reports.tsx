@@ -291,8 +291,9 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
         <dt>Unconfirmed transactions</dt>
         <dd className="envelope-mempool">
           {r.mempool_checked
-            ? "Coin-traced wallets are checked against your node's mempool: one with an unconfirmed transaction, or that no current pass covered, blocks this report. Other accounts aren't checked."
-            : "Not checked: the app ran offline, so an unconfirmed transaction in a coin-traced wallet couldn't block this report."}
+            ? // the pass is at most MEMPOOL_MAX_AGE old (services/jobs.py, 150 s): #602
+              "Coin-traced wallets are checked against your node's last mempool pass, at most a few minutes old: one with an unconfirmed transaction, or that no current pass covered, blocks this report. A transaction broadcast since that pass isn't seen. Other accounts aren't checked."
+            : "Not checked: the app ran offline, so an unconfirmed transaction in a coin-traced wallet, if you have any, couldn't block this report."}
         </dd>
         <dt>Accounts</dt>
         <dd className="envelope-accounts">

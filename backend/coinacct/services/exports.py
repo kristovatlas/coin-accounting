@@ -18,10 +18,11 @@ trail, and sent to one of architecture §6's two destinations (ADR 0045 §2):
 record yet) come a `late` part, every late choice with the standing method's figures it is judged
 against (ADR 0040), and a part of `field,value` rows: the report's parameter, the app version, the
 rule set, the input hash and its format, the time zone, the confirmation threshold and each
-account's settings, every stated position, every stale choice's warning, a stopped late-choice
-replay, each choice automatic mode set aside, and the situations the app doesn't handle. Each part
-has its own header, and a blank line before it (`storage.exports.join`). The audit trail's JSON
-export is the JSON route's reply, which carries the envelope too.
+account's settings, whether coin-traced wallets were checked against the node's mempool
+(`mempool_checked`: no offline; #475), every stated position, every stale choice's warning, a
+stopped late-choice replay, each choice automatic mode set aside, and the situations the app doesn't
+handle. Each part has its own header, and a blank line before it (`storage.exports.join`). The audit
+trail's JSON export is the JSON route's reply, which carries the envelope too.
 
 **Names** are `<report>-<year or date>-<UTC time>.<csv|json>`, such as `form-8949-2025-20261129t120000z.csv`,
 from the app's clock: no user text reaches a path (T-401). A name already taken (two exports in one

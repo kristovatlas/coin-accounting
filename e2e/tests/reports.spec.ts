@@ -79,7 +79,7 @@ test("the reports view shows a year's sale, its audit trail and every report's e
       await expect(report.locator(".envelope-time-zone")).toHaveText("UTC");
       await expect(report.locator(".envelope-confirmations")).toHaveText("6");
       // online, with the chain jobs running, unconfirmed transactions are checked (#475, T-207)
-      await expect(report.locator(".envelope-mempool")).toContainText("Coin-traced wallets are checked against your node's mempool");
+      await expect(report.locator(".envelope-mempool")).toContainText("Coin-traced wallets are checked against your node's last mempool pass");
       await expect(report.locator(".envelope-input-hash")).toHaveText(/^[0-9a-f]{64}$/);
       await expect(report.locator(".envelope-unsupported li").filter({ hasText: "state taxes" })).toHaveCount(1);
       await expect(report.locator(".report-position-late")).toContainText("ADR 0040");
