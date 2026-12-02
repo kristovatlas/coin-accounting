@@ -60,8 +60,9 @@ run (THREAT_MODEL T-501, T-507, T-508).
   - **a link** (an arrival's lots on a wallet output, `storage.tracing`) is passed as a `Coin` with
     the output's value, in the canonical order (largest first, then by script, §2.3), only if the
     output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
-    a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
-    the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
+    a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, the
+    lot entered no more than two hours after the output's block time (§1), and, when the transaction
+    spends any of the user's own coins, the links cover the output whole (T-508). Otherwise the event's
     links are left out and it blocks (`bad_link`): its lots stay in the wallet's pool, so spending
     the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
     transaction with the same value and script (`identical_outputs`, §3), whichever events link them:
@@ -575,7 +576,7 @@ def traced_wallets(
         overrides,
         {i: p for i, p in moved.items() if i in coins},  # an arrival whose links were left out isn't moved
         chain,
-        frozenset(_covered(chain, links)),
+        frozenset(whole),
     )
 
 
@@ -1445,9 +1446,11 @@ def _identical(
 
 def _part_of_own_coin(tx: Tx, held: Sequence[Linked], whole: Set[str], owners: Mapping[str, int]) -> bool:
     """Whether an arrival links part of a coin made by a transaction spending the user's own coins
-    (T-508, #293): it isn't a receipt from outside (§4), so nothing would account for the rest, which
-    would hold no lot, unreported, until spent. A traced spend's outputs are refused already (§2.6); this
-    covers one from a wallet that isn't traced (no tracking start), whatever the links' events."""
+    (T-508, #293): it isn't a receipt from outside (§4), so nothing would account for the rest. A traced
+    spend's outputs are refused already (§2.6); this covers any other own spend, such as one from a
+    wallet with no tracking start. Each such case blocks already through that wallet (its missing
+    start, or its being left out); this makes the link itself block, naming it, so the block holds
+    whatever happens to the spending wallet."""
     spends_own = any(i.spent is not None and i.spent.script_hex in owners for i in tx.inputs)
     return spends_own and any(h.link.outpoint not in whole for h in held)
 

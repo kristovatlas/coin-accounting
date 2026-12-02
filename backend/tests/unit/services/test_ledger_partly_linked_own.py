@@ -3,7 +3,9 @@ user's own coins, must never let a report through with its uncovered part unacco
 isn't a receipt from outside (ADR 0041 §4), so it isn't passed as one; each way it can arise blocks every
 report instead: a traced spend's outputs hold that spend's lots, so a link onto one is a bad link
 (§2.6), whether an event records the spend or not; an unrecorded spend paying anyone else blocks
-(`unclassified_output`); and a spend from a wallet left out of the run blocks through that wallet."""
+(`unclassified_output`); and a spend from a wallet that isn't traced blocks through that wallet. The
+"every report blocks" checks hold through those other blocks too; the `bad_link` assertions are what pin
+`_part_of_own_coin`, which makes the partly linked arrival block itself."""
 
 from __future__ import annotations
 
@@ -123,9 +125,9 @@ def test_a_partly_linked_coin_from_an_unrecorded_payment_blocks_t508(
 def test_a_link_onto_part_of_a_coin_an_untraced_wallets_spend_made_is_a_bad_link_t508(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
-    """The release blocker (#293): the spending wallet has no tracking start, so its spend isn't traced
-    and nothing refused the link before. The coin isn't a receipt from outside, so the 790 sats its link
-    doesn't cover would hold no lot, unreported, until spent: the link blocks instead."""
+    """The spending wallet has no tracking start, so its spend isn't traced: the reports blocked through
+    that wallet already (`no_tracking_start`), but not through the link. The coin isn't a receipt from
+    outside, so nothing accounts for the 790 sats the link doesn't cover: the link blocks itself now."""
     conn, ledger = db
     chain.bought()
     unnamed(chain, (TxOut(990, OTHER_SCRIPT, KEYHASH),))
@@ -149,3 +151,20 @@ def test_links_covering_the_whole_of_such_a_coin_still_run_t508(
     )
     tr.add_link(conn, buy, tr.Link(h(60), 0, 990), at=AT)
     assert not [u for u in ledger.run().unchecked if isinstance(u, Unchecked) and u.event == buy]
+
+
+def test_one_whole_link_doesnt_excuse_a_partial_one_t508(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """An arrival with two links into such a transaction, one covering its output whole and one only
+    part of another, still blocks: every coin it links must be covered whole."""
+    conn, ledger = db
+    chain.bought()
+    unnamed(chain, (TxOut(600, OTHER_SCRIPT, KEYHASH), TxOut(390, OTHER_SCRIPT, KEYHASH)))
+    tr.clear_tracking_start(conn, chain.wallet, at=AT)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.other, MOVED - timedelta(minutes=1), 700, D("7.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(h(60), 0, 600), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(60), 1, 100), at=AT)
+    assert Unchecked(buy, "bad_link") in ledger.run().unchecked
