@@ -1026,8 +1026,9 @@ class _Engine:
         every fragment on the wallet's coins that traces back to a pool draw or a placeholder, and keeps
         the fragments that trace back to a link. Its lots fill the coins whose fragments it replaced, oldest
         coin first (chain order, then the canonical order), its lots oldest first, each coin up to its
-        value less the fragments it keeps. A shortfall is a placeholder of unknown basis (blocking); a
-        surplus stays in the pool (the leftover warning). More sats than it replaces block, unapplied,
+        value less the fragments it keeps. A shortfall against the sats it replaces, the pool's included,
+        is a placeholder of unknown basis (blocking), as on the account path; a surplus stays in the pool
+        (the leftover warning). More sats than it replaces block, unapplied,
         as `OpeningMismatch`, naming the linked sats it can't replace."""
         kept = self._kept(e.account)
         replaceable = self._held(e.account) - sum(kept.values())
@@ -1052,7 +1053,7 @@ class _Engine:
         self._unlinked[e.account].clear()
         made = self._allocate(e, bases)
         order = sorted(range(len(e.lots)), key=lambda i: (e.lots[i].received or e.lots[i].acquired, i))
-        self._fill(e, [(made[i], e.lots[i].sats) for i in order], replaced)
+        self._fill(e, [(made[i], e.lots[i].sats) for i in order], replaced, replaceable - e.sats)
         self._recorded.add(e.account)
 
     def _kept(self, account: str) -> dict[str, int]:
@@ -1080,13 +1081,13 @@ class _Engine:
             made.append(new.id)
         return made
 
-    def _fill(self, e: OpeningAllocation, lots: list[tuple[str, int]], replaced: set[str]) -> None:
+    def _fill(self, e: OpeningAllocation, lots: list[tuple[str, int]], replaced: set[str], gap: int) -> None:
         """Put the allocated lots (oldest first) onto the coins whose fragments the allocation replaced,
-        oldest coin first, each up to its value less what it keeps; the room left is a placeholder's, of
-        unknown basis (blocking). What doesn't fit stays in the pool; undrawn pool sats it replaced and
-        doesn't re-allocate leave the records, as no coin holds them (ADR 0041 §5: it replaces the pool).
-        A coin no fragment was replaced on (one received after the tracking start, say, which blocks
-        already) keeps its uncovered room."""
+        oldest coin first, each up to its value less what it keeps. What doesn't fit stays in the pool.
+        `gap`, the sats it replaced less those it allocated, is a placeholder of unknown basis (blocking),
+        as on the account path: the coins' room left, and the rest in the pool, so the basis of replaced
+        pool sats it doesn't re-allocate can't reach the coins unflagged. A coin no fragment was replaced
+        on (one received after the tracking start, say, which blocks already) keeps its uncovered room."""
         coins = self._coins[e.account]
         queue: list[list[str | int]] = [[lot_id, n] for lot_id, n in lots]
         short: list[tuple[str, int]] = []
@@ -1104,10 +1105,10 @@ class _Engine:
             if room:
                 short.append((outpoint, room))
         self._identical_fills(e, replaced)
-        if not short:
+        if not gap:
             return
         lot_id = f"{e.id}{PLACEHOLDER}"
-        sats = sum(n for _, n in short)
+        sats = gap  # the coins' room left (all of it, as the lots ran out first) and the pool's
         placeholder = Lot(lot_id, e.account, e.on, sats, ZERO, False, None, None, True)
         self._insert(e.account, _Open(placeholder, sats, ZERO, None, False, e.on, created=True))
         self._placeholders.append(placeholder)

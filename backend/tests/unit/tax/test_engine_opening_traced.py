@@ -55,7 +55,7 @@ LINKED: list[Event] = [
     received("r", "r:0", 700, 3, 1),
 ]
 OLD = OpeningLot(500, D("9.00"), date(2022, 1, 1))
-NEW = OpeningLot(400, D("8.00"), date(2023, 1, 1))
+NEW = OpeningLot(500, D("8.00"), date(2023, 1, 1))
 
 
 def coins(result: Result) -> set[tuple[str, str, int]]:
@@ -65,24 +65,25 @@ def coins(result: Result) -> set[tuple[str, str, int]]:
 def test_linked_fragments_stay_and_the_drawn_ones_and_the_pool_are_replaced_adr0041() -> None:
     """Replaced: A2's 700 on r:0 and its 300 in the pool, with its $20. Kept: A1 on k:0. The lots fill
     r:0 (k:0 has no room), the older first: open@2 (2022) 500, then 200 of open@1 (2023); open@1's other
-    200 stay in the pool (the leftover warning)."""
+    300 take the replaced pool's place (the leftover warning)."""
     result = run([*LINKED, opening(NEW, OLD, account="w")], wallets=WALLETS)
     assert result.blocking == ()
     assert [(lot.id, lot.sats, lot.basis) for lot in result.replaced] == [("A2", 1_000, D("20.00"))]
     assert coins(result) == {("k:0", "A1", 600), ("r:0", "open@2", 500), ("r:0", "open@1", 200)}
-    assert result.pool == (PoolLot("w", "open@1", 200),)
-    assert {(lot.id, lot.sats) for lot in result.holdings} == {("A1", 600), ("open@1", 400), ("open@2", 500)}
+    assert result.pool == (PoolLot("w", "open@1", 300),)
+    assert {(lot.id, lot.sats) for lot in result.holdings} == {("A1", 600), ("open@1", 500), ("open@2", 500)}
 
 
 def test_the_coins_room_the_allocation_doesn_t_fill_is_a_placeholder_t509() -> None:
-    """300 sats for r:0's 700 of room: the other 400 are a placeholder of unknown basis, which blocks."""
+    """300 sats for the 1,000 it replaces (r:0's 700 and the pool's 300): the other 700 are a placeholder
+    of unknown basis, which blocks, 400 on r:0's room and 300 in the pool, as on the account path."""
     lot = OpeningLot(300, D("6.00"), date(2023, 1, 1))
     result = run([*LINKED, opening(lot, account="w")], wallets=WALLETS)
     assert result.blocking == (UnknownBasis("open@@placeholder"),)
     assert coins(result) == {("k:0", "A1", 600), ("r:0", "open@1", 300), ("r:0", "open@@placeholder", 400)}
-    assert result.pool == ()
+    assert result.pool == (PoolLot("w", "open@@placeholder", 300),)
     assert [(p.id, p.sats, p.unknown_basis) for p in result.placeholders] == [
-        ("open@@placeholder", 400, True)
+        ("open@@placeholder", 700, True)
     ]
 
 
@@ -332,10 +333,11 @@ def test_identical_outputs_that_would_get_different_allocated_lots_block() -> No
 
 def test_identical_outputs_holding_only_linked_lots_don_t_block() -> None:
     """k:0 (A1's linked 600) is consolidated into two identical outputs of 300: the allocation replaces
-    nothing on them and fills r:0 only, so nothing tells them apart."""
+    nothing on them and fills r:0 only (its other 300 take the pool's place), so nothing tells them
+    apart."""
     outs = tuple(Output(v, 300, CHANGE, account="w", kind="self_custody") for v in (0, 1))
     consolidate = WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("k:0", 600, "w"),), outs)
-    lot = OpeningLot(700, D("14.00"), date(2023, 1, 1))
+    lot = OpeningLot(1_000, D("14.00"), date(2023, 1, 1))
     result = run([*LINKED, consolidate, opening(lot, account="w")], wallets=WALLETS)
     assert result.blocking == ()
     assert coins(result) == {("tx:0", "A1", 300), ("tx:1", "A1", 300), ("r:0", "open@1", 700)}
@@ -488,3 +490,14 @@ def test_coins_from_split_twins_that_each_moved_on_alone_still_block() -> None:
     result = run(events, wallets=WALLETS)
     (block,) = [b for b in result.blocking if isinstance(b, Untraced)]
     assert (block.reason, block.outputs) == ("opening_identical_outputs", ("tx:0", "tx:1"))
+
+
+def test_replaced_pool_sats_it_doesn_t_re_allocate_are_a_placeholder_not_dropped_t509() -> None:
+    """A2: 700 drawn onto r:0 and 300 in the pool, $20. 700 sats at $20 fill r:0 exactly: the pool's 300
+    don't leave the records with their $6 moved onto r:0 unflagged. They are a placeholder of unknown
+    basis, which blocks, as an account's shortfall does (ADR 0008 §6)."""
+    lot = OpeningLot(700, D("20.00"), date(2023, 1, 1))
+    result = run([*LINKED, opening(lot, account="w")], wallets=WALLETS)
+    assert result.blocking == (UnknownBasis("open@@placeholder"),)
+    assert coins(result) == {("k:0", "A1", 600), ("r:0", "open@1", 700)}
+    assert result.pool == (PoolLot("w", "open@@placeholder", 300),)
