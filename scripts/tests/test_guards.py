@@ -246,9 +246,14 @@ class MakefileOverrideTests(unittest.TestCase):
         ini.read(backend / "mutation-pytest.ini")
         addopts = ini.get("pytest", "addopts").split()
         for opt in ("no:pastebin", "no:cacheprovider", "--strict-markers", "hypothesis.extra.pytestplugin",
-                    "--hypothesis-seed=0"):
+                    "--hypothesis-seed=0", "tests.mutation_basetemp"):
             with self.subTest(opt=opt):
                 self.assertIn(opt, addopts)
+        # Each run's own temporary directory, and none kept: without them concurrent mutmut runs
+        # delete each other's directories, and those failures count as kills (#499).
+        self.assertEqual(addopts[addopts.index("tests.mutation_basetemp") - 1], "-p")
+        self.assertTrue((backend / "tests" / "mutation_basetemp.py").is_file())
+        self.assertEqual(ini.get("pytest", "tmp_path_retention_policy"), "none")
         self.assertFalse(ini.has_option("pytest", "pythonpath"))
         # The root pyproject.toml no longer configures mutmut, so the two can't disagree.
         self.assertNotIn("[tool.mutmut]", (HERE.parent / "pyproject.toml").read_text())
