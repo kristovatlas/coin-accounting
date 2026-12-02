@@ -15,6 +15,7 @@ import pytest
 
 from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
+from coinacct.services import ledger as ledger_module
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet
 from coinacct.storage import accounts as ac
@@ -931,3 +932,73 @@ def test_a_partly_linked_output_of_a_spend_of_the_users_own_coin_isnt_blocked_as
     _bought(conn, chain, 2_000, 2_000)
     run = ledger.run()
     assert not [u for u in run.unchecked if isinstance(u, UncheckedCoin) and u.reason == "unscanned_output"]
+
+
+def test_a_tracking_start_moved_past_a_received_coin_is_marked_in_the_run_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §5: moving the start past a coin that had already arrived reclassifies it (an unrecorded
+    receipt becomes a pool draw), so the change is marked, naming the coin."""
+    conn, ledger = db
+    coin = receive(chain)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    last = run.tracing_log[-1]
+    assert last.kind == "tracking_start"
+    assert [(m.kind, m.subject, m.txid, m.coin_at) for m in run.after_the_fact if m.log == last.id] == [
+        ("tracking_start", str(chain.wallet), coin.split(":")[0], ARRIVED)
+    ]
+
+
+@pytest.mark.parametrize("where", ["history", "after_the_fact"])
+def test_a_damaged_change_log_row_refuses_the_run_with_its_remedy_t408(
+    db: tuple[sqlite3.Connection, Ledger], monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """T-408: coin tracing's change log, read for the input hash and the after-the-fact marks, refuses a
+    damaged row with the fixed remedy, never a crash."""
+    _conn, ledger = db
+
+    def damaged(*_args: object) -> object:
+        raise tr.TracingError(
+            "a stored tracking record is damaged (T-408): restore the user DB from a backup"
+        )
+
+    target = tr if where == "history" else ledger_module
+    monkeypatch.setattr(target, where, damaged)
+    with pytest.raises(ImportRefused, match="restore the user DB from a backup"):
+        ledger.run()
+
+
+def test_a_coin_linked_whole_isnt_marked_by_a_tracking_start_moved_past_it_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §4, §5: a coin its links cover whole is its link's, so no start classifies it: moving the
+    start past it marks nothing, judged by the current links (`Traced.covered`)."""
+    conn, ledger = db
+    coin = receive(chain)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), 2_000, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(coin.split(":")[0], 0, 2_000), at=AT)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    assert [m for m in run.after_the_fact if m.kind == "tracking_start"] == []
+
+
+def test_a_coin_linked_in_part_is_marked_by_a_tracking_start_moved_past_it_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §4, #293: the part its link doesn't cover is the start's to classify, so moving the start
+    past the coin marks it (`_covered` leaves a coin linked in part out of `Traced.covered`)."""
+    conn, ledger = db
+    coin = receive(chain)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), 1_000, D("2.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(coin.split(":")[0], 0, 1_000), at=AT)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    last = run.tracing_log[-1]
+    assert [(m.kind, m.txid) for m in run.after_the_fact if m.log == last.id] == [
+        ("tracking_start", coin.split(":")[0])
+    ]

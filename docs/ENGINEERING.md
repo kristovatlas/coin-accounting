@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| Version | 0.2.36 |
-| Last updated | 2026-11-30 |
+| Version | 0.2.37 |
+| Last updated | 2026-12-01 |
 | Related | [`PLAN.md`](../PLAN.md) · [`THREAT_MODEL.md`](THREAT_MODEL.md) · [`DEPENDENCIES.md`](DEPENDENCIES.md) · `docs/adr/` · `docs/architecture.md` |
 
 Items marked **(verify at setup)** depend on tool behaviour to be confirmed when M0 configures the toolchain. If a tool doesn't behave as described, the M0 PR must propose an equivalent control here. Tool versions referenced: pnpm 12.x, uv (current), Socket Firewall Free 1.15.x, as of 2026-09.
@@ -246,6 +246,8 @@ Price-fetch tests use a local stub server. The guard catches accidental phoning 
 
 **Budget: zero unexplained survivors** in `tax/engine.py` and the box-selection rules, and ≤ 5 % elsewhere in those modules. An equivalent mutant is excluded only when it is listed with a reason in `tests/mutation-exclusions.md`.
 
+mutmut counts any failing test run as a kill, so a test that fails for a reason other than the mutant hides a survivor. Each pytest run in a mutation run therefore gets a temporary directory of its own (`tests/mutation_basetemp.py`, loaded by `backend/mutation-pytest.ini`): mutmut runs several at once, and in pytest's shared numbered directory one run could delete another's mid-test (#499).
+
 ### 3.5 Anti-test-slop rules
 
 A test exists to fail when behaviour breaks. Reviewers (human and AI) reject tests that:
@@ -440,3 +442,4 @@ A change is done only when:
 | 2026-10-06 | 0.2.34 | §3.1: the first E2E test (M0.3 H4). `make frontend` builds the production bundle, which the launcher reads into memory at start-up (`api/` has no filesystem access; architecture §2, ADR 0034) and the app serves under its CSP. `make e2e` starts a regtest node and the real launcher (`e2e/harness/app_under_test.py`), and drives the pinned headless Chrome through the launch file, the session claim, the status and Quit, failing on any CSP violation. CI's `tests` job runs it on Linux and macOS |
 | 2026-10-09 | 0.2.35 | §4.1: what "storage format changes" covers for user-DB migrations, per ADR 0038 (#232), which the owner accepts before this lands: a migration within PLAN §2's data model needs no ADR of its own; the cases that still do are listed there |
 | 2026-11-30 | 0.2.36 | §2.3: the `make mutation` target, so §3.4's mutation runs can happen (#499): `mutmut` 3.7.0 joins the dev group, with `libcst` pinned at 1.8.6 and its native dependencies allowed by ADR 0049 (DEPENDENCIES.md), and the agent guard allows the target with `MUTANTS` patterns of module-name characters and `*` only. §3.4 itself is unchanged. |
+| 2026-12-01 | 0.2.37 | §3.4: each pytest run in a mutation run gets its own temporary directory. mutmut's concurrent runs shared pytest's numbered directory, where one could delete another's mid-test, and the failures counted as kills: the first two full runs missed 33 and 15 survivors (#499). |
