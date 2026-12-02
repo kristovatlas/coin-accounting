@@ -437,18 +437,20 @@ export function SellPlanner({ session }: { session: string }) {
       // a hash is 64 hex digits, and a reply with figures carries the day they're for (a blocked one has
       // none): a reply of another shape is an error, never agreement (#585)
       const dated = (r: Report<HoldingsReport>): unknown => ("as_of" in r ? r.as_of : null);
-      // a calendar day as text, YYYY-MM-DD, that is one (never another kind of value coerced to text)
+      // a calendar day as text, YYYY-MM-DD, that is one (never another kind of value coerced to text), from
+      // year 1 on as the server's dates are
       const day = (v: unknown) =>
         typeof v === "string" &&
         /^\d{4}-\d{2}-\d{2}$/.test(v) &&
+        !v.startsWith("0000") &&
         !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) &&
         new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
       const shape = (r: Report<HoldingsReport>): string | null => {
         const valid = typeof r === "object" && r !== null; // a body of another kind: the fixed text too
         if (!valid || typeof r.input_hash !== "string" || !/^[0-9a-f]{64}$/.test(r.input_hash))
           return "the holdings report carries no valid input hash";
-        const on = dated(r);
-        if (on === null ? !isBlocked(r) : !day(on)) return "the holdings report carries no valid date";
+        // a date present is checked, null too; only a blocked reply may have none at all
+        if ("as_of" in r ? !day(r.as_of) : !isBlocked(r)) return "the holdings report carries no valid date";
         return null;
       };
       // the second reply's shape first: a failed first read never hides a malformed second one

@@ -268,20 +268,28 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     expect(first).toBe(2);
     await page.unroute("**/api/reports/holdings**");
 
-    // #585: a date that isn't one, on either reply, is an error (here on a blocked reply, which may carry none)
-    let baddate = 0;
-    await page.route("**/api/reports/holdings**", async (route) => {
-      baddate += 1;
-      const response = await route.fetch();
-      const body = (await response.json()) as { as_of: string };
-      body.as_of = baddate === 1 ? "x" : "2026-02-30"; // not a date; then one the calendar doesn't have
-      await route.fulfill({ response, json: body });
-    });
-    await page.locator("#planner-refresh").click();
-    await expect(page.locator("#planner-basis-error")).toContainText("carries no valid date");
-    await expect(page.locator("#planner-basis-changed, #planner-basis-blocked")).toHaveCount(0);
-    expect(baddate).toBe(2);
-    await page.unroute("**/api/reports/holdings**");
+    // #585: a date that isn't one is an error on either reply, the other untouched: text that isn't a date, a
+    // null date, a day the calendar doesn't have, and year 0 (the server's dates start at year 1)
+    for (const [which, bad] of [
+      [1, "x"],
+      [1, null],
+      [2, "2026-02-30"],
+      [2, "0000-01-01"],
+    ] as const) {
+      let n = 0;
+      await page.route("**/api/reports/holdings**", async (route) => {
+        n += 1;
+        const response = await route.fetch();
+        const body = (await response.json()) as { as_of: string | null };
+        if (n === which) body.as_of = bad;
+        await route.fulfill({ response, json: body });
+      });
+      await page.locator("#planner-refresh").click();
+      await expect(page.locator("#planner-basis-error")).toContainText("carries no valid date");
+      await expect(page.locator("#planner-basis-changed, #planner-basis-blocked")).toHaveCount(0);
+      expect(n).toBe(2);
+      await page.unroute("**/api/reports/holdings**");
+    }
 
     // #585: two replies with figures but no date never agree: an error, no figures
     let undated = 0;
@@ -313,6 +321,38 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
     expect(malformed).toBe(2);
     await page.unroute("**/api/reports/holdings**");
+
+    // #585: a load another one overtakes never asks for the plan. A refresh's first holdings read is held;
+    // meanwhile an edit (removing a link) starts a newer load, which runs in full; once the held reply is
+    // released, the older load stops. A refresh after that settles: two plan requests, the newer load's
+    // and the refresh's, never the overtaken one's.
+    let read = 0;
+    let freeA = () => {};
+    const heldA = new Promise<void>((resolve) => (freeA = resolve));
+    await page.route("**/api/reports/holdings**", async (route) => {
+      read += 1;
+      if (read === 1) await heldA;
+      await route.fulfill({ response: await route.fetch() });
+    });
+    let plans = 0;
+    await page.route("**/api/sell-planner", async (route) => {
+      plans += 1;
+      await route.fulfill({ response: await route.fetch() });
+    });
+    await page.locator("#planner-refresh").click();
+    await expect.poll(() => read).toBe(1);
+    page.once("dialog", (d) => void d.accept());
+    await received.locator(".planner-remove-link").click();
+    await expect(page.locator("#planner-overrides li")).toHaveCount(1); // the newer load's plan is shown
+    await expect.poll(() => read).toBe(3); // and both its holdings reads are made
+    expect(plans).toBe(1);
+    freeA();
+    await page.locator("#planner-overrides .planner-undo-override").click(); // a load after the release
+    await expect(page.locator("#planner-overrides")).toHaveCount(0);
+    await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
+    expect(plans).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
+    await page.unroute("**/api/sell-planner");
 
     await page.locator("#planner-refresh").click();
     await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
