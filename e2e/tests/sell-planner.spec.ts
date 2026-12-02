@@ -143,6 +143,37 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(page.locator("#planner-suppressed")).toHaveCount(0);
     await expect(row.locator(".planner-link", { hasText: "received from them" })).toHaveClass(/planner-certain/);
     await expect(row.locator(".planner-removed")).toHaveCount(0);
+
+    // Two withdrawals that link nothing, each named in its own notice (T-511, #611): one names no
+    // transaction, and one names a transaction that pays none of the Miner wallet's coins.
+    const ids = await page.evaluate(async () => {
+      const headers = {
+        Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}`,
+        "Content-Type": "application/json",
+      };
+      const accounts = (await (await fetch("/api/accounts", { headers })).json()) as {
+        tax_accounts: { id: number; name: string }[];
+      };
+      const id = (name: string) => accounts.tax_accounts.find((t) => t.name === name)?.id;
+      const withdraw = async (txid: string | null) => {
+        const body = { kind: "withdrawal", account: id("Broker"), to: id("Miner"), at: "2025-01-03T10:00:00Z", sats: 1_000 };
+        const response = await fetch("/api/events", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(txid === null ? body : { ...body, txid }),
+        });
+        return { status: response.status, id: ((await response.json()) as { id?: number }).id };
+      };
+      return [await withdraw(null), await withdraw("11".repeat(32))];
+    });
+    expect(ids.map((r) => r.status)).toEqual([201, 201]);
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-no-txid")).toContainText("name no transaction");
+    await expect(page.locator("#planner-no-txid li")).toHaveText([String(ids[0].id)]);
+    await expect(page.locator("#planner-unmatched")).toContainText("pay none of their wallet's coins");
+    await expect(page.locator("#planner-unmatched li")).toHaveText([String(ids[1].id)]);
+    // the withdrawal that did pay a coin still links it
+    await expect(row.locator(".planner-link", { hasText: "received from them" })).toHaveClass(/planner-certain/);
     expect(await violations()).toEqual([]);
   } finally {
     await stop(app);
