@@ -658,6 +658,9 @@ class Untraced:
     event: str
     reason: UntracedReason
     detail: str
+    # an allocation's `opening_identical_outputs`: the outputs it would leave with different lots, by
+    # outpoint (`txid:vout`), each group's in turn
+    outputs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1076,8 +1079,10 @@ class _Engine:
     def _fill(self, e: OpeningAllocation, lots: list[tuple[str, int]], replaced: set[str]) -> None:
         """Put the allocated lots (oldest first) onto the coins whose fragments the allocation replaced,
         oldest coin first, each up to its value less what it keeps; the room left is a placeholder's, of
-        unknown basis (blocking). What doesn't fit stays in the pool. A coin no fragment was replaced on
-        (one received after the tracking start, say, which blocks already) keeps its uncovered room."""
+        unknown basis (blocking). What doesn't fit stays in the pool; undrawn pool sats it replaced and
+        doesn't re-allocate leave the records, as no coin holds them (ADR 0041 §5: it replaces the pool).
+        A coin no fragment was replaced on (one received after the tracking start, say, which blocks
+        already) keeps its uncovered room."""
         coins = self._coins[e.account]
         queue: list[list[str | int]] = [[lot_id, n] for lot_id, n in lots]
         short: list[tuple[str, int]] = []
@@ -1094,7 +1099,7 @@ class _Engine:
                     queue.pop(0)
             if room:
                 short.append((outpoint, room))
-        self._identical_fills(e)
+        self._identical_fills(e, replaced)
         if not short:
             return
         lot_id = f"{e.id}{PLACEHOLDER}"
@@ -1106,13 +1111,14 @@ class _Engine:
         for outpoint, n in short:
             coins[outpoint][lot_id] = n
 
-    def _identical_fills(self, e: OpeningAllocation) -> None:
+    def _identical_fills(self, e: OpeningAllocation, replaced: set[str]) -> None:
         """Block an allocation that leaves identical outputs of one transaction (same value and script)
         the wallet holds with different lots (the room each has left follows from its lots): which got
         which would depend on their position in it (ADR 0041 §2.3, §3). Every such output counts, an
         all-linked one too: where one lot's linked sats reached one twin and its drawn sats the other
-        (ADR 0052), they keep different lots, and the block stands until the links change. The figures
-        stand provisionally."""
+        (ADR 0052), they keep different lots, and the block stands until the links change. Only groups
+        the allocation changed count: twins it left alone differ at most by their lots' names (a lot a
+        transfer split across them, `lot@transfer#vout`). The figures stand provisionally."""
         groups: dict[tuple[str, int, bytes], list[str]] = {}
         for outpoint in sorted(self._coins[e.account]):
             if outpoint in self._twin:
@@ -1121,12 +1127,12 @@ class _Engine:
         named = [
             op
             for group in groups.values()
-            if len({tuple(sorted(coins[o].items())) for o in group}) > 1
+            if replaced.intersection(group) and len({tuple(sorted(coins[o].items())) for o in group}) > 1
             for op in group
         ]
         if named:  # every such group, named in a fixed order
             detail = f"outputs {', '.join(named)} would get different lots from it"
-            self._blocking.append(Untraced(e.id, "opening_identical_outputs", detail))
+            self._blocking.append(Untraced(e.id, "opening_identical_outputs", detail, tuple(named)))
 
     def _opening_groups(self) -> dict[tuple[date, bool, date | None, date, bool], list[Any]]:
         """The applied allocations' and the replaced lots' sats, gain basis, loss basis and effective

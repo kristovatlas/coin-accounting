@@ -76,7 +76,7 @@ const parts = (p: Part[]) => p.map((x) => `${x.lot}: ${figures(x)}`).join("; ");
 const alternatives = (p: Part[]) => p.map(figures).join("; ");
 
 // A traced spend that can't run in chain order names the other event and the remedy (ADR 0046 §1).
-function untraced(event: number, reason: string, other?: number, otherTxid?: string): string {
+function untraced(event: number, reason: string, other?: number, otherTxid?: string, outputs?: string[]): string {
   // links that over-fill an output with earlier events' links, the first of them `other` (#534): the
   // wrong link may be any of them
   if (reason === "bad_link" && other !== undefined)
@@ -98,7 +98,7 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "arrival_date")
     return `Event ${event} is recorded after its coin's block time, on a later date, so it can't run before the coin as a linked arrival must. Correct its timestamp to the date of the coin's block (or the block-time override), or unlink it.`;
   if (reason === "opening_identical_outputs")
-    return `Event ${event}, the 2025 opening allocation, would give two identical outputs of one transaction (the same value and script) different lots, so which got which would depend only on their order in it (ADR 0041). Change the allocation's lots so those outputs can get the same ones (one lot covering both, say). If one of them keeps a linked lot the other doesn't, no allocation can: correct the links of the coins that transaction spent.`;
+    return `Event ${event}, the 2025 opening allocation, would give identical outputs of one transaction (the same value and script) different lots${outputs?.length ? ` (${outputs.join(", ")})` : ""}, so which got which would depend only on their order in it (ADR 0041). Change the allocation's lots so those outputs can get the same ones (one lot covering them all, say). If one of them keeps a linked lot another doesn't, no allocation can: correct the links of the coins that transaction spent.`;
   if (reason === "no_txid")
     return `Event ${event} spends from a coin-traced wallet but names no transaction. Remove the event and add it again with its transaction ID (events can't be edited yet).`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
@@ -228,7 +228,7 @@ function blocking(b: Blocking): string {
         return b.reason === "mempool_unchecked"
           ? `Wallet account ${b.account}'s unconfirmed transactions couldn't all be checked: the app's check of the node's mempool hasn't covered every one of its addresses yet (it runs after start-up, at each new block and every half minute), or an address has more unconfirmed activity than the check's limit, or the node stopped answering. This clears by itself once a check covers every address; a very busy address's clears once its transactions confirm.`
           : `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start under Coin tracing.`;
-      return untraced(b.event, b.reason, b.other, b.other_txid);
+      return untraced(b.event, b.reason, b.other, b.other_txid, b.outputs);
     case "unknown_basis":
       return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
     case "reorged":

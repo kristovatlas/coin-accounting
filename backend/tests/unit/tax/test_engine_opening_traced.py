@@ -358,6 +358,7 @@ def test_every_group_of_identical_outputs_an_allocation_would_split_is_named() -
     (block,) = [b for b in result.blocking if isinstance(b, Untraced)]
     assert (block.event, block.reason) == ("open", "opening_identical_outputs")
     assert block.detail == "outputs tx:0, tx:1, tx:2, tx:3 would get different lots from it"
+    assert block.outputs == ("tx:0", "tx:1", "tx:2", "tx:3")
 
 
 def test_identical_outputs_a_lots_linked_and_drawn_sats_split_block_until_the_links_change() -> None:
@@ -399,3 +400,21 @@ def test_a_self_transfer_of_a_partly_linked_lot_keeps_its_linked_part_in_the_oth
     assert result.blocking == ()
     assert [(lot.id, lot.sats) for lot in result.replaced] == [("A3@m", 600)]
     assert coins(result) == {("tx:0", "A3@m", 400), ("tx:0", "open@1", 600)}
+
+
+def test_twins_a_transfer_split_one_lot_across_don_t_block_an_allocation_that_leaves_them_alone() -> None:
+    """k:0 (A1's linked 600) moves whole to v as two identical outputs of 300 with no fee: they hold
+    A1@m#0 and A1@m#1, the same lot under two names. v's allocation fills only its drawn coin s:0, so
+    nothing tells the twins apart: no block."""
+    move = Transfer("m", "w", "v", date(2024, 4, 1), at(4, 1), "self_transfer", 600)
+    outs = tuple(Output(v, 300, PAY, account="v", event="m", kind="self_custody") for v in (0, 1))
+    events: list[Event] = [
+        *LINKED[:2],
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("k:0", 600, "w"),), outs, move),
+        Acquisition("B", "v", date(2024, 5, 1), "buy", 100, D("1.00")),
+        Received("s", "v", date(2024, 6, 1), at(6, 1), "s:0", 100),
+        opening(OpeningLot(100, D("1.00"), date(2023, 1, 1)), account="v"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert coins(result) == {("tx:0", "A1@m#0", 300), ("tx:1", "A1@m#1", 300), ("s:0", "open@1", 100)}

@@ -1072,7 +1072,10 @@ def _untraced(item: Any) -> dict[str, Any]:
             "reason": item.reason,
         }
     named = "account" if item.reason == "no_tracking_start" else "event"
-    return {"kind": "untraced", named: int(item.event), "reason": item.reason}
+    found = {"kind": "untraced", named: int(item.event), "reason": item.reason}
+    if item.outputs:  # an allocation's identical outputs, by outpoint (stored chain data, not free text)
+        found["outputs"] = list(item.outputs)
+    return found
 
 
 def _blocking(item: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per kind of item
