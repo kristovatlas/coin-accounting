@@ -159,19 +159,21 @@ def test_an_override_that_pushes_the_next_spend_past_midnight_blocks_it_naming_t
     assert baseline.blocking == ()  # without the override, both run on 1 March, nothing blocks
     traced = {w.txid for w in wallet_txs(baseline)}
     assert traced == {h(2), h(3)}  # (#597) so the check that the wallet is left out means something
-    override = bt.set_block_time(conn, h(2), datetime(2025, 3, 2, 0, 20, tzinfo=UTC), made_at=AT)
+    bt.set_block_time(conn, h(2), datetime(2025, 3, 2, 0, 20, tzinfo=UTC), made_at=AT)
     run = ledger.run()
     assert run.blocking == (Unchecked(second, "chain_date", first),)
     assert wallet_txs(run) == []  # the wallet is left out
-    # the remedy the block names is the first spend's override: replace it with one that keeps it before
-    # midnight, and the block clears; so does withdrawing it (#597)
-    replaced = bt.set_block_time(conn, h(2), datetime(2025, 3, 1, 23, 52, tzinfo=UTC), made_at=AT)
+    # the remedy the block names is the first spend's override (#597). Replace it with one that keeps it
+    # before midnight, and the block clears:
+    bt.set_block_time(conn, h(2), datetime(2025, 3, 1, 23, 52, tzinfo=UTC), made_at=AT)
     run = ledger.run()
     assert (run.blocking, {w.txid for w in wallet_txs(run)}) == ((), traced)
-    bt.withdraw_block_time(conn, replaced, at=AT)
+    # or, the blocking override back again, withdraw it, and the block clears too
+    again = bt.set_block_time(conn, h(2), datetime(2025, 3, 2, 0, 20, tzinfo=UTC), made_at=AT)
+    assert ledger.run().blocking == (Unchecked(second, "chain_date", first),)
+    bt.withdraw_block_time(conn, again, at=AT)
     run = ledger.run()
     assert (run.blocking, {w.txid for w in wallet_txs(run)}) == ((), traced)
-    assert override != replaced
 
 
 def test_an_override_that_pushes_the_next_spend_past_an_off_chain_event_blocks_it_479(

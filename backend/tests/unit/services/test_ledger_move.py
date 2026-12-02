@@ -115,7 +115,8 @@ def test_an_arrival_recorded_before_its_coins_block_isnt_moved(
 def test_a_move_onto_another_date_blocks_adr0046(db: tuple[sqlite3.Connection, Ledger], chain: Chain) -> None:
     """The coin's block is dated before midnight, the withdrawal after: its tax date is later than its
     coin's, so it can't be moved (§3), and its wallet is left out: the wallet's spend of the coin, traced
-    in a run where the withdrawal is recorded the same day (#582), isn't."""
+    in a run where the withdrawal is recorded the same day (#582), isn't. The withdrawal is edited across
+    midnight here; one recorded there from the start is the Tokyo test's case, below."""
     conn, ledger = db
     midnight = datetime(2025, 3, 2, tzinfo=UTC)
     _funded(chain, midnight - timedelta(minutes=20))
@@ -135,7 +136,7 @@ def test_a_move_onto_another_date_blocks_adr0046(db: tuple[sqlite3.Connection, L
     later = ev.Event("withdrawal", x, midnight + timedelta(minutes=10), 1_000, to=chain.wallet)
     ev.update_event(conn, out, later, at=AT)
     run = ledger.run()
-    assert Unchecked(out, "arrival_date") in run.unchecked
+    assert run.blocking == (Unchecked(out, "arrival_date"),)  # that, and nothing else, leaves it out
     assert wallet_txs(run) == []
 
 
