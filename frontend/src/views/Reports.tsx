@@ -256,6 +256,21 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
           {r.automatic.join(", ")}: the account's standing method chose them (ADR 0021).
         </p>
       )}
+      {r.after_the_fact.length > 0 && (
+        <div className="report-warning report-after-the-fact">
+          <h4>Coin tracing records changed after the fact</h4>
+          <ul>
+            {r.after_the_fact.map((m) => (
+              <li key={m.log}>
+                {m.kind === "link"
+                  ? `A link to output ${m.subject} was changed on ${m.at}, after transaction ${m.txid} spent it (${m.coin_at}).`
+                  : `Account ${m.subject}'s tracking start was changed on ${m.at}, after a coin it classifies (as a pool draw or an unrecorded receipt) arrived in transaction ${m.txid} (${m.coin_at}).`}
+              </li>
+            ))}
+          </ul>
+          <p>The figures use the records as they are now (ADR 0041 §5, ADR 0050). A record's first entry is never listed here.</p>
+        </div>
+      )}
       {r.late !== undefined && r.late.length > 0 && (
         <div className="report-warning report-late">
           <h4>Late choices of lots</h4>
