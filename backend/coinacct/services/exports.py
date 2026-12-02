@@ -36,7 +36,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
 
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import RECEIVED, UNNAMED
+from coinacct.services.ledger import RECEIVED, UNNAMED, AfterTheFact
 from coinacct.services.reports import (
     AuditTrail,
     Blocked,
@@ -520,8 +520,41 @@ def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
         fields.append(("late_choice_replay_stopped_at", _stopped_at(report.replay_stopped)))
     fields += [("late_choice", f"event {late.disposal}") for late in report.late]
     fields += [("automatic_unused_choice", f"event {i}") for i in out.automatic]
+    fields += _marks(out.after_the_fact, isinstance(report, AuditTrail))
     fields += [("unsupported", u) for u in out.unsupported]
     return render([Column("field", T), Column("value", T)], fields)
+
+
+def _marks(marks: Sequence[AfterTheFact], trail: bool) -> list[tuple[str, str]]:
+    """The after-the-fact records (ADR 0041 §5): each in full in the audit trail's CSV; in the other
+    reports' CSVs, the files most likely to leave the machine (a preparer, a return), only how many and
+    their change-log rows, never the outputs and txids that would let a reader cluster the user's coins
+    on-chain. The JSON envelopes and the Reports view name them all."""
+    if trail:
+        return [("after_the_fact", _after_the_fact(m)) for m in marks]
+    if not marks:
+        return []
+    rows = ", ".join(str(m.log) for m in marks)
+    return [
+        (
+            "after_the_fact",
+            f"{len(marks)} coin tracing record(s) changed after the fact (change log {rows}):"
+            " the audit trail names each",
+        )
+    ]
+
+
+def _after_the_fact(m: AfterTheFact) -> str:
+    """A coin tracing record entered after the chain had settled what it changes (ADR 0041 §5)."""
+    if m.kind == "link":
+        return (
+            f"link change {m.log} at {m.at}: output {m.subject} was spent by {m.txid}"
+            f" at {m.coin_at.isoformat()}"
+        )
+    return (
+        f"tracking start change {m.log} at {m.at}: account {m.subject}'s coin {m.txid}"
+        f" it classifies arrived at {m.coin_at.isoformat()}"
+    )
 
 
 _CSV: Final[dict[type, Callable[[Any], list[Rendered]]]] = {

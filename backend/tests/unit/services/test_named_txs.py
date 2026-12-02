@@ -280,7 +280,7 @@ def test_a_copy_cached_without_spent_outputs_is_asked_for_again_and_completed_t5
 
 def test_a_cached_coinbase_isnt_asked_for_again(conn: sqlite3.Connection) -> None:
     """A coinbase is never whole, having nothing to spend: asking again could add nothing, so it isn't
-    fetched every sync (the ledger blocks a link to it as `bad_link`)."""
+    fetched every sync (the ledger takes it as it is, #372)."""
     t = tx(LINKED)
     coinbase = Tx(t.txid, t.blockhash, t.confirmations, t.block_time, (TxIn(None, 0xFFFFFFFF),), t.outputs)
     assert coinbase.coinbase and not coinbase.whole

@@ -33,12 +33,12 @@ Routes:
   set or cleared, is a 422 refusal, as is any other, with a fixed message that never repeats the input
   (T-403); a busy DB 503. A SQLite error is never a 500: busy is 503, anything else a fixed 422.
 - Ledger (bearer; PLAN §7, ADR 0021 §1, T-507, T-508), through `services.ledger.Ledger`:
-  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and
-  each move's, the lots held, the late choices with the standing method's figures, what blocks a
-  report (the ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which
-  stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
-  coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
-  busy DB 503.
+  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and each
+  move's, the lots held, the late choices with the standing method's figures, what blocks a report (the
+  ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which stored choices weren't
+  used (automatic mode's, stale ones, to warn about, and wallet spends', whose coins identify the lots, unless
+  the engine blocks the spend: then FIFO's, provisionally). A refusal is a 422 with a fixed message naming at
+  most the event's id, a busy DB 503.
 - Report exports (bearer; PLAN §8, M7, ADR 0045, T-702, T-108), through `services.exports`: `POST
   /api/exports/<report>` with `{"year": "YYYY"}` (or `{"as_of": "YYYY-MM-DD"}` for holdings) and
   `"format": "csv"` (any report) or `"json"` (the audit trail) writes the report under
@@ -997,7 +997,8 @@ def _untraced(item: Any) -> dict[str, Any]:
     """A coin-tracing block (ADR 0041, ADR 0046): the ledger's own checks', or the engine's."""
     if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
         found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
-        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
+        # the other stored event a chain-order block (ADR 0046 §1) or an over-filling `bad_link` (#534) names
+        if item.other is not None:
             found["other"] = item.other
         if item.other_txid is not None:  # or a date block the received transaction that pushed it
             found["other_txid"] = item.other_txid
@@ -1085,7 +1086,11 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
     return {
         "automatic": list(run.automatic),
         "stale": list(run.stale),
-        "traced": list(run.traced),  # wallet spends whose stored choice wasn't used: the coins decide
+        # wallet spends whose stored choice wasn't used: the coins decide, unless the engine blocked the
+        # transaction (then it is in `blocking` too, and figured by FIFO provisionally); one the ledger's
+        # `unconfirmed` check, or `other_method` on a self-transfer into an untraced wallet, blocks is in
+        # `blocking` too, its lots still the coins' unless the engine blocks it as well (`Run.traced`)
+        "traced": list(run.traced),
         "allocations": [_part(a) for a in r.allocations],
         "gifts": [_part(g) for g in r.gifts],
         "moves": [_part(m) for m in r.moves],
@@ -1340,6 +1345,18 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
             for s in out.stale
         ],
         "automatic": list(out.automatic),
+        # coin tracing records entered after the chain had settled what they change (ADR 0041 §5)
+        "after_the_fact": [
+            {
+                "log": m.log,
+                "at": m.at,
+                "kind": m.kind,
+                "subject": m.subject,
+                "txid": m.txid,
+                "coin_at": m.coin_at.isoformat(),
+            }
+            for m in out.after_the_fact
+        ],
         # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
         "app_version": out.app_version,
         "ruleset": out.ruleset,
