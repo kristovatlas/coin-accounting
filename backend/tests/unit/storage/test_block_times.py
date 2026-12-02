@@ -409,7 +409,8 @@ def test_damage_is_logged_once_per_listing_with_its_count_593(
 def test_a_cached_block_time_of_zero_is_a_time_to_the_write_and_the_listing_alike_593(
     conn: sqlite3.Connection,
 ) -> None:
-    """The ledger takes only a missing time as damage; so do the write and the listing now."""
+    """The write and the listing take a time of 0 as a time, not as missing: the rule the ledger's
+    `_place` uses (only a missing time is damage), which this test doesn't run."""
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
     Chain(conn).tx(
         TXID,

@@ -155,14 +155,23 @@ def test_an_override_that_pushes_the_next_spend_past_midnight_blocks_it_naming_t
     chain.bought()
     first = _first_spend_at(chain, datetime(2025, 3, 1, 23, 50, tzinfo=UTC))
     second = _second_spend(chain, datetime(2025, 3, 1, 23, 55, tzinfo=UTC))
-    assert ledger.run().blocking == ()  # without the override, both run on 1 March, nothing blocks
+    baseline = ledger.run()
+    assert baseline.blocking == ()  # without the override, both run on 1 March, nothing blocks
+    traced = {w.txid for w in wallet_txs(baseline)}
+    assert traced == {h(2), h(3)}  # (#597) so the check that the wallet is left out means something
     override = bt.set_block_time(conn, h(2), datetime(2025, 3, 2, 0, 20, tzinfo=UTC), made_at=AT)
     run = ledger.run()
     assert run.blocking == (Unchecked(second, "chain_date", first),)
     assert wallet_txs(run) == []  # the wallet is left out
-    # the remedy the block names: change the first spend's override (here, withdraw it), and it clears
-    bt.withdraw_block_time(conn, override, at=AT)
-    assert ledger.run().blocking == ()
+    # the remedy the block names is the first spend's override: replace it with one that keeps it before
+    # midnight, and the block clears; so does withdrawing it (#597)
+    replaced = bt.set_block_time(conn, h(2), datetime(2025, 3, 1, 23, 52, tzinfo=UTC), made_at=AT)
+    run = ledger.run()
+    assert (run.blocking, {w.txid for w in wallet_txs(run)}) == ((), traced)
+    bt.withdraw_block_time(conn, replaced, at=AT)
+    run = ledger.run()
+    assert (run.blocking, {w.txid for w in wallet_txs(run)}) == ((), traced)
+    assert override != replaced
 
 
 def test_an_override_that_pushes_the_next_spend_past_an_off_chain_event_blocks_it_479(
@@ -180,7 +189,9 @@ def test_an_override_that_pushes_the_next_spend_past_an_off_chain_event_blocks_i
     buy = ev.add_event(
         conn, ev.Event("buy", chain.wallet, datetime(2025, 3, 1, 13, tzinfo=UTC), 500, D("5.00")), at=AT
     )
-    assert ledger.run().blocking == ()  # the buy is after both: nothing crosses it, nothing blocks
+    baseline = ledger.run()
+    assert baseline.blocking == ()  # the buy is after both: nothing crosses it, nothing blocks
+    assert {w.txid for w in wallet_txs(baseline)} == {h(2), h(3)}  # (#597) traced, until the override
     bt.set_block_time(conn, h(2), datetime(2025, 3, 1, 13, 30, tzinfo=UTC), made_at=AT)
     run = ledger.run()
     assert run.blocking == (Unchecked(second, "chain_order", buy),)
