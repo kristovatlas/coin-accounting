@@ -24,6 +24,8 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   ledger passes no other method).
 - **Holdings** as of a date are the lots the engine's run up to that date left (`ledger.run_upto`),
   blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
+  `holdings_today` takes the date from the injected clock in the run's time zone (the sell planner's
+  "today", PLAN §7).
 - **Income** rows name no source yet.
 - **The audit trail** (`audit_trail`) is the tax year's events with the lot movements the engine
   recorded for each, and the events whose choice went stale marked as taking FIFO, with the choice
@@ -54,6 +56,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Final, Literal, Protocol
+from zoneinfo import ZoneInfo
 
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
@@ -453,8 +456,9 @@ def _checked_year(tax_year: object) -> int:
 class Reports:
     """The reports over the ledger's run of everything stored, for the API's report routes."""
 
-    def __init__(self, ledger: Ledger) -> None:
+    def __init__(self, ledger: Ledger, now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self._ledger = ledger
+        self._now = now  # an aware datetime: the clock "today" is read from
 
     def form_8949(self, tax_year: int) -> Report[Form8949]:
         year = _checked_year(tax_year)
@@ -505,6 +509,18 @@ class Reports:
                 run.inputs, named(run.result), named(run_upto(run, as_of)), as_of, blocking=blocking
             )
         )
+
+    def holdings_today(self) -> Report[Holdings]:
+        """The holdings on today's date in the time zone the run takes tax dates in (PLAN §7), from the
+        same snapshot: what a sale now would fall on, for the sell planner. The report names the date."""
+
+        def build(run: Run, blocking: list[object]) -> Holdings | Blocked:
+            today = self._now().astimezone(ZoneInfo(run.time_zone)).date()
+            return builders.holdings(
+                run.inputs, named(run.result), named(run_upto(run, today)), today, blocking=blocking
+            )
+
+        return self._report(build)
 
     def _report[T: _Ruled](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()

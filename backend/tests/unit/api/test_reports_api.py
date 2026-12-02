@@ -78,7 +78,7 @@ class World:
             status=lambda: NodeStatus(online=False, chain="regtest", reasons=()),
             on_quit=lambda: None,
             events=Events(self.db, reader, now=lambda: NOW),
-            reports=Reports(Ledger(reader)),
+            reports=Reports(Ledger(reader), now=lambda: datetime.fromisoformat(NOW)),  # a fixed clock
         )
         session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
         self.auth = {"Authorization": f"Bearer {session}"}
@@ -240,6 +240,39 @@ def test_holdings_are_the_lots_held_on_the_date(world: World) -> None:
         (str(ids["wb"]), 500, "10.00", True)
     ]
 
+    # the coin-traced wallet's coins, each with its lot's share of the basis and the holding period on
+    # the date: what a sale of that coin would take, for the sell planner (ADR 0041)
+    def coin(n: int, vout: int) -> str:  # an output of the world's nth cached transaction
+        return f"{n:064x}:{vout}"
+
+    picked = ("outpoint", "lot", "sats", "basis", "loss_basis", "acquired", "long_term", "loss_long_term")
+    assert [tuple(c[k] for k in picked) for c in out["coins"]] == [
+        (coin(1, 0), str(ids["wa"]), 1_000, "10.00", None, "2024-01-02", True, None),
+        (coin(2, 0), str(ids["wb"]), 1_000, "20.00", None, "2025-01-02", False, None),
+    ]
+    assert [set(c) for c in out["coins"]] == [set(picked)] * 2
+    # after the spend: the change holds half of the later lot, now long-term
+    assert [tuple(c[k] for k in picked) for c in later["coins"]] == [
+        (coin(3, 1), str(ids["wb"]), 500, "10.00", None, "2025-01-02", True, None)
+    ]
+
+
+def test_holdings_today_are_on_the_date_the_server_takes_in_the_tax_time_zone(world: World) -> None:
+    """`as_of=today`: the server picks the date (the sell planner's), in the zone tax dates are taken in,
+    and names it; any other word is refused like a malformed date."""
+    _sales(world)
+    out = world.get("/api/reports/holdings?as_of=today").json()
+    # the fixture's clock, 2026-10-14T12:00Z, in the zone tax dates are taken in (the service test
+    # covers one where the date differs from UTC's)
+    assert (out["as_of"], out["settings"]["time_zone"]) == ("2026-10-14", "UTC")
+    assert "blocked" not in out, out
+    # the coins come from the run up to that date: the change holds half of the later lot, long-term
+    assert [(c["outpoint"], c["sats"], c["basis"], c["long_term"]) for c in out["coins"]] == [
+        (f"{3:064x}:1", 500, "10.00", True)
+    ]
+    reply = world.get("/api/reports/holdings?as_of=tomorrow")
+    assert (reply.status, reply.json()) == (422, {"error": "as_of is a date, YYYY-MM-DD"})
+
 
 def test_an_unknown_basis_blocks_every_report_t509(world: World) -> None:
     gift = world.add(
@@ -369,7 +402,7 @@ def test_a_year_without_a_rule_set_is_a_422(world: World, year: str) -> None:
         )
 
 
-@pytest.mark.parametrize("as_of", ["2025-02-30", "2025-1-01", "20250101", "2025-01-01T00:00", ""])
+@pytest.mark.parametrize("as_of", ["2025-02-30", "2025-1-01", "20250101", "2025-01-01T00:00", "", "Today"])
 def test_a_malformed_date_is_a_422(world: World, as_of: str) -> None:
     reply = world.get(f"/api/reports/holdings?as_of={as_of}")
     assert (reply.status, reply.json()) == (422, {"error": "as_of is a date, YYYY-MM-DD"})
@@ -427,6 +460,7 @@ def test_the_audit_trail_lists_the_years_lot_movements_t503(world: World) -> Non
         "moves": [],
         "created": [],
         "draws": [],
+        "fees": [],
         "method": None,
         "late": None,
         "stale": False,
@@ -833,6 +867,28 @@ def test_the_audit_trail_shows_a_transaction_no_event_records_by_its_txid_adr004
         [],
         [],
     )
+
+
+def test_the_audit_trail_shows_where_a_fee_basis_went_293() -> None:
+    """A consolidation's fee sats whose basis joined another lot, and a wallet gift's, whose basis isn't
+    recovered (`onto` null), as the trail's JSON shows them (ADR 0043)."""
+    from datetime import UTC, date, datetime  # noqa: PLC0415 - this test's own
+    from decimal import Decimal  # noqa: PLC0415 - this test's own
+
+    from coinacct.api import app as api  # noqa: PLC0415 - its movement serializer
+    from coinacct.tax import engine, reports  # noqa: PLC0415 - the trail's types
+
+    at = datetime(2025, 3, 1, 12, tzinfo=UTC)
+    tx = engine.WalletTx("tx1", "1", date(2025, 3, 1), at, "t1", (engine.Spent("a:0", 1_000, "1"),), (), None)
+    fees = (
+        engine.FeeBasis("tx1", "L1", 100, Decimal("10.00"), Decimal("8.00"), "L2"),
+        engine.FeeBasis("g", "L3", 50, Decimal("1.50"), None, None),
+    )
+    shown = api._movement(reports.Movement(tx, "wallet_tx", method="coins", txid="t1", fees=fees))
+    assert shown["fees"] == [
+        {"lot": "L1", "sats": 100, "basis": "10.00", "loss_basis": "8.00", "onto": "L2", "kept": False},
+        {"lot": "L3", "sats": 50, "basis": "1.50", "loss_basis": None, "onto": None, "kept": False},
+    ]
 
 
 def _mark() -> ledger_service.AfterTheFact:

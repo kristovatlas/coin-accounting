@@ -1442,6 +1442,44 @@ def test_a_self_transfer_whose_fee_isnt_its_transactions_blocks_adr0043(
     assert (moved.transfer, moved.lot, moved.to, moved.sats) == (str(move), str(buy), str(chain.other), 600)
 
 
+def test_a_spend_a_ledger_check_leaves_out_isnt_traced_and_its_choice_is_used_372_536(
+    db: tuple[sqlite3.Connection, Ledger],
+) -> None:
+    """A deposit whose recorded fee isn't its transaction's blocks (`fee_mismatch`), leaving its wallet
+    out of tracing, so it never reaches the engine as a transaction: it isn't in `traced`, and its
+    stored choice, in a wallet that uses choices (not automatic), isn't dropped as unused but figures
+    it, provisionally, while the report is blocked. A check that leaves the spend traced (`unconfirmed`,
+    or `other_method` on a self-transfer into an untraced wallet) lists it instead (#536, #372)."""
+    conn, ledger = db
+    chain = Chain(conn, automatic=False)
+    x = ac.add_tax_account(
+        conn, "Exchange", "custodial", entity_id=ac.add_entity(conn, "An exchange", "exchange")
+    )
+    earlier = _earlier_lot(conn, chain)
+    buy = chain.bought()
+    chain.tx(
+        h(2),
+        150,
+        SPENT,
+        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
+    )
+    deposit = ev.add_event(
+        conn, ev.Event("deposit", chain.wallet, SPENT, 609, to=x, fee_sats=9, txid=h(2)), at=AT
+    )
+    ev.identify(conn, deposit, (ev.Choice(str(buy), 609),), SPENT, at=AT)
+    run = ledger.run()
+    assert run.unchecked == (Unchecked(deposit, "fee_mismatch"),)
+    assert wallet_txs(run) == []
+    assert (run.traced, run.automatic, run.stale, run.ignored) == ((), (), (), ())
+    assert Unchecked(deposit, "fee_mismatch") in run.blocking  # the report is blocked
+    (moved,) = run.result.moves  # by the stored choice, provisionally: the later buy's lot, not FIFO's
+    assert (moved.transfer, moved.lot, moved.to, moved.sats) == (str(deposit), str(buy), str(x), 600)
+    ev.identify(conn, deposit, (), SPENT, at=AT)  # without the choice: FIFO's lot, the earlier buy's
+    (moved,) = ledger.run().result.moves
+    assert (moved.transfer, moved.lot) == (str(deposit), str(earlier))
+
+
 def test_a_self_transfer_paying_a_stranger_too_blocks_its_transaction_adr0041(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:

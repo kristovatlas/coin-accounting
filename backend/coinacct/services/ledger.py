@@ -45,7 +45,8 @@ run (THREAT_MODEL T-501, T-507, T-508).
     event (a deposit's, to its exchange account), so an output no event covers, or sats that don't
     match, block in the engine (§2, §3). A zero-value output (an OP_RETURN, say) pays no event and
     carries no lots. Its stored choice of lots isn't used: the coins identify them (`Run.traced`),
-    whatever the account's mode (#315's note on #293). A spend that can't be traced leaves its
+    whatever the account's mode (#315's note on #293), unless the engine blocks the spend, which is
+    then figured by its account's FIFO order, provisionally. A spend that can't be traced leaves its
     account out of this run's coin-traced wallets, so the account is figured by FIFO, provisionally,
     and the spend blocks: one with no txid, or whose transaction isn't in the chain cache whole
     (`no_transaction`; every chain sync caches the confirmed transactions events and links name, a
@@ -2072,8 +2073,10 @@ class Run:
     # wallet spends whose stored choice wasn't used, since the ledger passed their transactions to the engine:
     # the coins identify lots. The engine can still block one (`Run.blocking`, an `Untraced` naming it):
     # that spend is then figured by its account's FIFO order, provisionally, and the report is blocked. The
-    # ledger's own `unconfirmed` check (T-207) can block one too: its lots are still its coins', and the
-    # report is blocked. Every other spend check leaves its account out, so the spend isn't listed (#372)
+    # ledger's own `unconfirmed` check (T-207) can block one too, as can `other_method` on a self-transfer
+    # into a wallet coin tracing doesn't follow (`_into_other_method`): its lots are still its coins', unless
+    # the engine blocks it as well (then FIFO's, as above), and the report is blocked. Every other spend
+    # check leaves its account out, so the spend isn't listed (#372, #536)
     traced: tuple[int, ...] = ()
     unchecked: tuple[Blocked, ...] = ()  # what the ledger's own chain checks block (`traced_wallets`)
     tax_accounts: tuple[accounts.TaxAccount, ...] = ()  # from the same snapshot: kinds and methods
