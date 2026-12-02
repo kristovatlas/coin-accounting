@@ -10,7 +10,7 @@ of every chain sync (`services.chain_sync.sync`), caches the rest of what the le
   account's script (`storage.chain_cache.activity_for`: the coins it received, which the ledger passes
   to the engine as `Received`, ADR 0041 §4), read in one snapshot. A txid is skipped once the cache
   holds a copy the ledger can use (`Tx.whole`, as `services.ledger` reads it), or a coinbase, which
-  never is whole (the ledger takes one as received as it is, and blocks a link to it, `bad_link`),
+  never is whole (the ledger takes one as it is, received or linked: `services.ledger._linked`),
   and every copy's position in its block is
   known: asking again could add nothing.
 - **Positions (ADR 0046 §5):** the ledger orders chain events by height, then position in the block.
