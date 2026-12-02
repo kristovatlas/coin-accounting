@@ -1328,6 +1328,18 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
             for s in out.stale
         ],
         "automatic": list(out.automatic),
+        # coin tracing records entered after the chain had settled what they change (ADR 0041 §5)
+        "after_the_fact": [
+            {
+                "log": m.log,
+                "at": m.at,
+                "kind": m.kind,
+                "subject": m.subject,
+                "txid": m.txid,
+                "coin_at": m.coin_at.isoformat(),
+            }
+            for m in out.after_the_fact
+        ],
         # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
         "app_version": out.app_version,
         "ruleset": out.ruleset,
