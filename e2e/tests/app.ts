@@ -44,25 +44,55 @@ function checkedDeposit(value: unknown): HarnessDeposit {
   return d as HarnessDeposit;
 }
 
+/** A transaction spending three coins together, which the harness made (e2e/harness/cospend.py, #411):
+ * the funding transaction pays `owned_address`, `tagged_address` and `unknown_address` at outputs 0, 1
+ * and 2, and `cospend_txid` spends all three. */
+export type HarnessCoSpend = {
+  funding_txid: string;
+  cospend_txid: string;
+  owned_address: string;
+  tagged_address: string;
+  unknown_address: string;
+};
+
+/** The harness's co-spend, checked before a spec types it into the UI or a selector. */
+function checkedCoSpend(value: unknown): HarnessCoSpend {
+  const c = value as Partial<Record<keyof HarnessCoSpend, unknown>> | null;
+  const addresses = c === null || typeof c !== "object" ? [] : [c.owned_address, c.tagged_address, c.unknown_address];
+  const ok =
+    typeof c === "object" &&
+    c !== null &&
+    [c.funding_txid, c.cospend_txid].every((t) => typeof t === "string" && TXID.test(t)) &&
+    c.funding_txid !== c.cospend_txid &&
+    addresses.every((a) => typeof a === "string" && ADDRESS.test(a)) &&
+    new Set(addresses).size === 3;
+  if (!ok) throw new Error(`unexpected harness co-spend: ${JSON.stringify(value)}`);
+  return c as HarnessCoSpend;
+}
+
 export type Started = {
   proc: ChildProcessWithoutNullStreams;
   launchFile: string;
   port: number;
   workdir: string;
   deposit?: HarnessDeposit;
+  cospend?: HarnessCoSpend;
 };
 
 /** The harness's regtest node mines its first 101 blocks to this public test address
- * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. With `withDeposit`,
- * only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
+ * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. With `withDeposit` or
+ * `withCoSpend`, only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
 export const MINED_TO = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
 
 /** `withDeposit`: the chain also holds a wallet's coin and its deposit to an exchange, with fixed block
- * times (`Started.deposit`, e2e/harness/deposit.py). */
-export async function startApp(options: { withDeposit?: boolean } = {}): Promise<Started> {
+ * times (`Started.deposit`, e2e/harness/deposit.py). `withCoSpend`: it holds three coins spent together
+ * (`Started.cospend`, e2e/harness/cospend.py). At most one of them. */
+export async function startApp(options: { withDeposit?: boolean; withCoSpend?: boolean } = {}): Promise<Started> {
   if (!python) throw new Error("COINACCT_E2E_PYTHON is not set: run the E2E tests with `make e2e`");
+  if (options.withDeposit && options.withCoSpend) throw new Error("the harness makes one chain: a deposit or a co-spend");
   const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-"));
-  const args = ["-m", "harness.app_under_test", workdir, ...(options.withDeposit ? ["--with-deposit"] : [])];
+  const chain = options.withDeposit ? ["--with-deposit"] : options.withCoSpend ? ["--with-cospend"] : [];
+  const args = ["-m", "harness.app_under_test", workdir, ...chain];
   const proc = spawn(python, args, {
     cwd: join(root, "e2e"),
     env: {
@@ -78,10 +108,17 @@ export async function startApp(options: { withDeposit?: boolean } = {}): Promise
       lines.once("line", done);
       proc.once("exit", (code) => fail(new Error(`the harness exited (${code}) before the app served`)));
     });
-    const info = JSON.parse(line) as { launch_file?: string; port?: number; error?: string; deposit?: unknown };
+    const info = JSON.parse(line) as {
+      launch_file?: string;
+      port?: number;
+      error?: string;
+      deposit?: unknown;
+      cospend?: unknown;
+    };
     if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
     const deposit = options.withDeposit ? checkedDeposit(info.deposit) : undefined;
-    return { proc, launchFile: info.launch_file, port: info.port, workdir, deposit };
+    const cospend = options.withCoSpend ? checkedCoSpend(info.cospend) : undefined;
+    return { proc, launchFile: info.launch_file, port: info.port, workdir, deposit, cospend };
   } catch (error) {
     await stop({ proc, launchFile: "", port: 0, workdir }, false);
     throw error;
