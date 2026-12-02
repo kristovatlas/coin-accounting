@@ -58,6 +58,7 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await expect(page.locator("#event-account option")).toHaveText(["Account…", "Cold wallet", "Broker", "Broker savings"]);
     await expect(page.locator("#exchange-account-name")).toHaveValue("");
     await expect(page.locator("#exchange-1099da")).not.toBeChecked();
+    await expect(page.locator("#events-error")).toHaveCount(0); // the earlier refusal is gone
     // The API refuses a hand-picked self-custody wallet (its lots follow its coins), with the page's own
     // session (same origin, under the CSP).
     const created = await page.evaluate(async () => {

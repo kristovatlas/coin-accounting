@@ -283,8 +283,8 @@ export function Events({ session }: { session: string }) {
         <label>
           <input id="exchange-1099da" type="checkbox" checked={issues1099da} onChange={(e) => setIssues1099da(e.target.checked)} />{" "}
           It sends me Form 1099-DA: from 2025, coins spent straight from this account then count as reported to the IRS
-          (Form 8949 box H/K, not I/L). Its sales are always taken as reported exchange sales. This can't be changed
-          later.
+          (Form 8949 box H/K, not I/L). Its sales are taken as exchange sales either way: reported (H/K) from 2025, not
+          reported (C/F) before. This can't be changed later.
         </label>
         <label>
           <input id="exchange-by-hand" type="checkbox" checked={byHand} onChange={(e) => setByHand(e.target.checked)} /> I choose
