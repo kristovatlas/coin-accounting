@@ -1033,7 +1033,7 @@ def _spends(
     by_id = {s.id: s.event for s in stored}
     for s in sorted(stored, key=lambda s: s.id):
         e = s.event
-        # an opening allocation leaves nothing: in a traced wallet the engine blocks it (ADR 0041 §5)
+        # an opening allocation leaves nothing: the engine places it on the wallet's coins (ADR 0041 §5)
         if e.account not in chain.self_custody or e.kind in ACQUISITIONS or e.kind == OPENING:
             continue
         if e.account in chain.other_method:

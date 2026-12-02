@@ -1099,6 +1099,7 @@ def _blocking(item: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per ki
             "event": int(item.event),
             "held": item.held,
             "allocated": item.allocated,
+            "linked": item.linked,  # a coin-traced wallet's sats on linked coins, which it can't replace
         }
     if isinstance(item, ledger_service.OpeningBasisAdded):  # more basis allocated than replaced
         return {

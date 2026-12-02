@@ -18,7 +18,6 @@ from coinacct.tax.engine import (
     OpeningLot,
     Transfer,
     UnknownBasis,
-    Untraced,
     Wallet,
     run,
 )
@@ -57,19 +56,16 @@ def withdraw(id: str, account: str, to: str, on: date, sats: int) -> Transfer:
     return Transfer(id, account, to, on, at(on), "withdrawal", sats)
 
 
-def test_a_coin_traced_wallets_allocation_blocks_with_its_reason_spelled_out() -> None:
+def test_a_coin_traced_wallets_allocation_with_no_coins_stays_in_the_pool() -> None:
+    """Nothing is on a coin: the whole pool is replaced, and the allocated lots stay in it (ADR 0041 §5)."""
     wallet = Acquisition("w1", "w", date(2024, 1, 1), "buy", 50, D("1.00"))
     result = run(
         [wallet, opening(OpeningLot(50, D("1.00"), date(2024, 1, 1)), account="w")],
         wallets={"w": Wallet(datetime(2024, 1, 1, tzinfo=UTC))},
     )
-    assert result.blocking == (
-        Untraced(
-            "open",
-            "opening_allocation",
-            "a coin-traced wallet's opening allocation isn't supported yet (ADR 0041 §5)",
-        ),
-    )
+    assert result.blocking == ()
+    assert [(lot.id, lot.sats) for lot in result.replaced] == [("w1", 50)]
+    assert [(p.lot, p.sats) for p in result.pool] == [("open@1", 50)]
 
 
 def test_only_lots_still_holding_sats_are_replaced_a_single_sat_included() -> None:

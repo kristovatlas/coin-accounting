@@ -530,11 +530,14 @@ class UnknownBasis:
 
 @dataclass(frozen=True)
 class OpeningMismatch:
-    """Blocking: an opening allocation of more sats than its account held on 2025-01-01, not applied."""
+    """Blocking: an opening allocation of more sats than its account held on 2025-01-01, not applied. In a
+    coin-traced wallet `held` leaves out the sats on coins that trace back to a link, `linked`: those
+    keep their lots (ADR 0041 §5)."""
 
     event: str
     held: int
     allocated: int
+    linked: int = 0
 
 
 @dataclass(frozen=True)
@@ -618,7 +621,6 @@ type UntracedReason = (
         "bad_link",
         "unrecorded_receipt",
         "no_tracking_start",
-        "opening_allocation",
         "chain_order",
     ]
 )
@@ -773,6 +775,14 @@ class _Engine:
         self._placeholders: list[Lot] = []
         self._coins: dict[str, dict[str, dict[str, int]]] = {w: {} for w in wallets}
         self._untraced: set[str] = set()  # wallets whose coins stopped matching their lots
+        # each coin's sats per lot that trace back to a pool draw or a placeholder, not a link: what a
+        # 2025 opening allocation replaces (ADR 0041 §5). Within one lot, tracing spends the linked sats
+        # first: they were on coins before any draw from the pool.
+        self._unlinked: dict[str, dict[str, dict[str, int]]] = {w: {} for w in wallets}
+        # each wallet coin's place once its transaction has run: (that transaction's run order, the
+        # coin's place in its canonical order). Chain events run in chain order (ADR 0046 §1).
+        self._arrived: dict[str, tuple[int, int]] = {}
+        self._chain_runs = 0
         self._values: dict[str, int] = {}  # each linked output's value, as its links gave it
         self._spent: set[str] = set()  # the outpoints wallet transactions spent
         self._replay_stopped: str | None = None
@@ -976,9 +986,8 @@ class _Engine:
         if e.account in self._openings:
             raise EngineError(f"opening allocation {e.id!r}: {e.account!r} has one already")
         self._openings[e.account] = e
-        if e.account in self._wallets:
-            detail = "a coin-traced wallet's opening allocation isn't supported yet (ADR 0041 §5)"
-            self._blocking.append(Untraced(e.id, "opening_allocation", detail))
+        if e.account in self._wallets and e.account not in self._untraced:
+            self._opening_traced(e, bases)
             return
         held = self._held(e.account)
         if e.sats > held:
@@ -989,6 +998,60 @@ class _Engine:
                 self._replaced.append(_left(o))
                 self._replaced_places.append((o.fifo, o.gift))
                 o.sats, o.basis, o.loss_basis = 0, ZERO, None
+        self._allocate(e, bases)
+        if held > e.sats:
+            lot_id = f"{e.id}{PLACEHOLDER}"
+            placeholder = Lot(lot_id, e.account, e.on, held - e.sats, ZERO, False, None, None, True)
+            self._insert(e.account, _Open(placeholder, held - e.sats, ZERO, None, False, e.on, created=True))
+            self._placeholders.append(placeholder)
+            self._blocking.append(UnknownBasis(lot_id))
+        self._recorded.add(e.account)
+
+    def _opening_traced(self, e: OpeningAllocation, bases: list[Decimal]) -> None:
+        """A coin-traced wallet's 2025 opening allocation (ADR 0041 §5): it replaces the undrawn pool and
+        every fragment on the wallet's coins that traces back to a pool draw or a placeholder, and keeps
+        the fragments that trace back to a link. Its lots fill the coins the wallet then holds, oldest
+        coin first (chain order, then the canonical order), its lots oldest first, each coin up to its
+        value less the fragments it keeps. A shortfall is a placeholder of unknown basis (blocking); a
+        surplus stays in the pool (the leftover warning). More sats than it replaces block, unapplied,
+        as `OpeningMismatch`, naming the linked sats it can't replace."""
+        kept = self._kept(e.account)
+        replaceable = self._held(e.account) - sum(kept.values())
+        if e.sats > replaceable:
+            self._blocking.append(OpeningMismatch(e.id, replaceable, e.sats, sum(kept.values())))
+            return
+        for o in list(self._open.get(e.account, [])):
+            n = o.sats - kept.get(o.lot.id, 0)
+            if n > 0:
+                before = _left(o)
+                basis, loss = self._take(o.lot.id, n)
+                self._replaced.append(replace(before, sats=n, basis=basis, loss_basis=loss))
+                self._replaced_places.append((o.fifo, o.gift))
+        coins = self._coins[e.account]
+        for outpoint, drawn in self._unlinked[e.account].items():  # the replaced fragments leave
+            coin = coins[outpoint]
+            for lot_id, n in drawn.items():
+                coin[lot_id] -= n
+                if not coin[lot_id]:
+                    del coin[lot_id]
+        self._unlinked[e.account].clear()
+        made = self._allocate(e, bases)
+        order = sorted(range(len(e.lots)), key=lambda i: (e.lots[i].received or e.lots[i].acquired, i))
+        self._fill(e, [(made[i], e.lots[i].sats) for i in order])
+        self._recorded.add(e.account)
+
+    def _kept(self, account: str) -> dict[str, int]:
+        """Each lot's sats on the wallet's coins that trace back to a link (ADR 0041 §5)."""
+        kept: dict[str, int] = {}
+        for outpoint, lots in self._coins[account].items():
+            drawn = self._unlinked[account].get(outpoint, {})
+            for lot_id, n in lots.items():
+                kept[lot_id] = kept.get(lot_id, 0) + n - drawn.get(lot_id, 0)
+        return kept
+
+    def _allocate(self, e: OpeningAllocation, bases: list[Decimal]) -> list[str]:
+        """The allocation's lots, made and placed in the account's FIFO order; their ids, in its order."""
+        made = []
         for i, (lot, basis) in enumerate(zip(e.lots, bases, strict=True), start=1):
             loss = None if lot.loss_basis is None else _usd(lot.loss_basis, e.id)
             received = lot.acquired if lot.received is None else lot.received
@@ -999,13 +1062,39 @@ class _Engine:
             self._allocated.append(new)
             self._allocated_places.append((received, lot.received is not None))
             self._insert(e.account, _Open(new, lot.sats, basis, loss, lot.received is not None, received))
-        if held > e.sats:
-            lot_id = f"{e.id}{PLACEHOLDER}"
-            placeholder = Lot(lot_id, e.account, e.on, held - e.sats, ZERO, False, None, None, True)
-            self._insert(e.account, _Open(placeholder, held - e.sats, ZERO, None, False, e.on, created=True))
-            self._placeholders.append(placeholder)
-            self._blocking.append(UnknownBasis(lot_id))
-        self._recorded.add(e.account)
+            made.append(new.id)
+        return made
+
+    def _fill(self, e: OpeningAllocation, lots: list[tuple[str, int]]) -> None:
+        """Put the allocated lots (oldest first) onto the coins the wallet holds, oldest coin first, each up
+        to its value less what it keeps; the room left is a placeholder's, of unknown basis (blocking).
+        What doesn't fit stays in the pool."""
+        coins = self._coins[e.account]
+        queue: list[list[str | int]] = [[lot_id, n] for lot_id, n in lots]
+        short: list[tuple[str, int]] = []
+        for outpoint in sorted((op for op in coins if op in self._arrived), key=self._arrived.__getitem__):
+            coin = coins[outpoint]
+            room = self._values[outpoint] - sum(coin.values())
+            while room and queue:
+                lot_id, n = str(queue[0][0]), int(queue[0][1])
+                take = min(n, room)
+                coin[lot_id] = coin.get(lot_id, 0) + take
+                room -= take
+                queue[0][1] = n - take
+                if n == take:
+                    queue.pop(0)
+            if room:
+                short.append((outpoint, room))
+        if not short:
+            return
+        lot_id = f"{e.id}{PLACEHOLDER}"
+        sats = sum(n for _, n in short)
+        placeholder = Lot(lot_id, e.account, e.on, sats, ZERO, False, None, None, True)
+        self._insert(e.account, _Open(placeholder, sats, ZERO, None, False, e.on, created=True))
+        self._placeholders.append(placeholder)
+        self._blocking.append(UnknownBasis(lot_id))
+        for outpoint, n in short:
+            coins[outpoint][lot_id] = n
 
     def _opening_groups(self) -> dict[tuple[date, bool, date | None, date, bool], list[Any]]:
         """The applied allocations' and the replaced lots' sats, gain basis, loss basis and effective
@@ -1307,6 +1396,8 @@ class _Engine:
             raise EngineError(f"received coin {r.id!r}: {r.outpoint} is another wallet's coin")
         if r.account in self._untraced:  # its coin records were dropped, and it blocks already
             return
+        self._chain_runs += 1
+        self._arrived[r.outpoint] = (self._chain_runs, r.rank)
         on = self._coins[r.account].setdefault(r.outpoint, {})
         need = r.value - sum(on.values())
         if need <= 0:  # covered by links (links over its value blocked when they were made)
@@ -1319,9 +1410,11 @@ class _Engine:
             detail = f"{need} sats of {r.outpoint} no link covers, received after the tracking start"
             self._blocking.append(Untraced(r.id, "unrecorded_receipt", detail))
             return
+        drawn = self._unlinked[r.account].setdefault(r.outpoint, {})
         for lot, free in self._pool(r.account):  # only lots already here: events come in time order
             take = min(free, need)
             on[lot] = on.get(lot, 0) + take
+            drawn[lot] = drawn.get(lot, 0) + take
             self._draws.append(Drawn(r.id, r.outpoint, lot, take))
             need -= take
             if not need:
@@ -1332,6 +1425,7 @@ class _Engine:
         self._placeholders.append(placeholder)
         self._blocking.append(UnknownBasis(lot_id))
         on[lot_id] = need
+        drawn[lot_id] = need
 
     def _pool(self, account: str) -> list[tuple[str, int]]:
         """The wallet's lots on no coin, oldest first (by the date each reached the user, then its event
@@ -1510,6 +1604,7 @@ class _Engine:
     def _apply_traced(self, c: WalletTx, leaving: Disposal | Transfer | None, traced: tracing.Traced) -> None:
         self._spent.update(i.outpoint for i in c.inputs)
         held = self._coins[c.account]
+        drawn_in = self._spend_unlinked(c)
         for i in c.inputs:
             held.pop(i.outpoint, None)
         by_vout = dict(traced.outputs)
@@ -1518,11 +1613,16 @@ class _Engine:
         paid = [v for v in canonical if leaving is not None and out_ids[v].event == leaving.id]
         leave = _summed(f for v in paid for f in by_vout[v])
         fee = _summed(traced.fee)
+        drawn_out = _unlinked_out(by_vout, paid, fee, [v for v in canonical if v not in paid], drawn_in)
+        self._chain_runs += 1
         for o in c.outputs:  # the new coins' values, for the links and spends that name them
             self._values[f"{c.txid}:{o.vout}"] = o.value
+        self._arrived.update({f"{c.txid}:{v}": (self._chain_runs, rank) for rank, v in enumerate(canonical)})
         for v in sorted(by_vout):  # the change stays on the wallet's new coins, under the same lots
             if out_ids[v].account == c.account and v not in paid:
                 held[f"{c.txid}:{v}"] = _summed(by_vout[v])
+                if drawn_out.get(v):
+                    self._unlinked[c.account][f"{c.txid}:{v}"] = drawn_out[v]
         if isinstance(leaving, Disposal):
             self._traced_disposal(leaving, leave, fee)
         elif isinstance(leaving, Transfer):
@@ -1533,8 +1633,21 @@ class _Engine:
                     self._coins[leaving.to][f"{c.txid}:{v}"] = {
                         moved[lot, v].into: n for lot, n in lots.items()
                     }
+                    if drawn_out.get(v):
+                        self._unlinked[leaving.to][f"{c.txid}:{v}"] = {
+                            moved[lot, v].into: n for lot, n in drawn_out[v].items()
+                        }
         else:  # a consolidation: the fee's basis stays in the wallet, on the change (ADR 0043)
             self._consolidated(c, traced.carries)
+
+    def _spend_unlinked(self, c: WalletTx) -> dict[str, int]:
+        """The sats per lot on the coins `c` spends that trace back to a pool draw or a placeholder; their
+        records leave with the coins."""
+        drawn: dict[str, int] = {}
+        for i in c.inputs:
+            for lot, n in self._unlinked[c.account].pop(i.outpoint, {}).items():
+                drawn[lot] = drawn.get(lot, 0) + n
+        return drawn
 
     def _consolidated(self, c: WalletTx, carries: tuple[tracing.FeeCarry, ...]) -> None:
         """A consolidation's fee basis joins the fragment tracing names on the change. Where that lot is
@@ -1569,6 +1682,9 @@ class _Engine:
                 new = f"{onto}@{c.id}{SPLIT}{vout}"
                 self._split_off(c.account, onto, coin.pop(onto), new)
                 coin[new] = self._lots[new].sats
+                drawn = self._unlinked[c.account].get(f"{c.txid}:{vout}", {})
+                if onto in drawn:
+                    drawn[new] = drawn.pop(onto)
                 lots[onto, vout] = new
         for k, basis, loss in taken:  # then the fee's basis onto them
             onto = lots.get((k.onto, k.vout), k.onto)
@@ -2043,6 +2159,39 @@ def _leaving(leaving: Disposal | Transfer | None) -> tracing.Leaving | None:
         return tracing.Leaving(leaving.id, leaving.kind, leaving.sats)
     kind: tracing.LeavingKind = "deposit" if leaving.kind == "deposit" else "transfer"
     return tracing.Leaving(leaving.id, kind, leaving.sats - leaving.fee_sats, leaving.to)
+
+
+def _unlinked_out(
+    by_vout: Mapping[int, tuple[tracing.Fragment, ...]],
+    leaving: Sequence[int],
+    fee: Mapping[str, int],
+    change: Sequence[int],
+    drawn_in: Mapping[str, int],
+) -> dict[int, dict[str, int]]:
+    """Each output's sats per lot that trace back to a pool draw or a placeholder (ADR 0041 §5). Tracing
+    fills the leaving outputs, then the fee, then the change, each lot oldest first; within one lot the
+    linked sats go first, so the drawn ones are the last of the lot's sats to be placed."""
+    linked: dict[str, int] = {}
+    for v in (*leaving, *change):
+        for f in by_vout[v]:
+            linked[f.lot] = linked.get(f.lot, 0) + f.sats
+    for lot, n in fee.items():
+        linked[lot] = linked.get(lot, 0) + n
+    for lot, n in drawn_in.items():
+        linked[lot] -= n
+
+    def place(lots: Mapping[str, int]) -> dict[str, int]:
+        drawn = {}
+        for lot, n in lots.items():
+            first = min(n, linked[lot])
+            linked[lot] -= first
+            drawn[lot] = n - first  # 0 where all its sats here are linked
+        return drawn
+
+    out = {v: place(_summed(by_vout[v])) for v in leaving}
+    place(fee)
+    out.update({v: place(_summed(by_vout[v])) for v in change})
+    return out
 
 
 def _summed(fragments: Iterable[tracing.Fragment]) -> dict[str, int]:

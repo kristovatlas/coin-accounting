@@ -528,7 +528,7 @@ export type Blocking =
   | { kind: "reorged"; event: number }
   // a 2025 opening allocation of more sats than its account held, or allocating more basis in all than the
   // lots it replaced (ADR 0008 §6)
-  | { kind: "opening_mismatch"; event: number; held: number; allocated: number }
+  | { kind: "opening_mismatch"; event: number; held: number; allocated: number; linked: number }
   | {
       kind: "opening_basis_added";
       allocated: string;
