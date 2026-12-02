@@ -300,7 +300,9 @@ class Unchecked:
 
     event: int
     reason: Check
-    other: int | None = None  # the other stored event a chain-order block names
+    # the other stored event a chain-order block names, or, for a `bad_link` that over-fills an output
+    # with earlier events' links, the first of those events (#534): the wrong link may be another of them
+    other: int | None = None
     other_txid: str | None = (
         None  # or the transaction no event names (received, or unnamed) that pushed a `chain_date` block
     )
@@ -454,7 +456,16 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
       or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or the
       node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
       wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
-      is traced: if its wallet stays out of tracing, the link may stand, so it waits."""
+      is traced: if its wallet stays out of tracing, the link may stand, so it waits.
+    This judges one event's links. `traced_wallets` then judges a waiting link against every other
+    link to the same copy, so what is known already contradicts it across events too (#534): a link that,
+    with the links before it in the engine's order, claims more of an output than it holds is `bad_link`,
+    naming the first earlier event whose links count (the wrong link may be another), while the earlier
+    links still wait, as the engine takes them once the copy is placed; and links to identical outputs
+    are `identical_outputs` unless one acquisition links them all (`_identical`). The over-fill check
+    (`_overfilled`) runs only on a transaction no withdrawal or self-transfer links, and leaves out the
+    links on identical outputs. A link to a coin already spent is the engine's, once the copy is placed,
+    since only then is it known which came first."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -537,25 +548,12 @@ def traced_wallets(
     spent_txs = {tx.txid for tx in spends.values()} | {
         u.tx.txid for k, u in unnamed.items() if k in order.received
     }
-    arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
-    for event_id, held in sorted(links.items()):
-        e = by_id[event_id]
-        wallet = e.account if e.kind in ACQUISITIONS else e.to
-        if wallet is not None and wallet in chain.other_method:  # an untraced method: its arrivals block too
-            unchecked.append(Unchecked(event_id, "other_method"))
-            continue
-        if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
-            continue
-        tx = _linked(chain, held[0].link.txid) if held else None
-        # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
-        checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
-        if tx is None or checked is None:
-            # a link the next sync can still settle says so, as a spend does, so a correct link isn't
-            # taken for a wrong one (#527)
-            unchecked.append(Unchecked(event_id, _link_block(chain, held, e, wallet)))
-            continue
-        arrivals[event_id] = (tx, held, checked)
-    same = _identical({i: (tx, held) for i, (tx, held, _) in arrivals.items()}, by_id)
+    arrivals, waiting = _arrivals(
+        links, by_id, chain, left_out=left_out, spent_txs=spent_txs, unchecked=unchecked
+    )
+    known = {**{i: (tx, held) for i, (tx, held, _) in arrivals.items()}, **waiting}
+    same = _identical(known, by_id)
+    unchecked.extend(_waiting(waiting, known, same, by_id))
     coins: dict[int, tuple[Coin, ...]] = {}
     for event_id, (tx, _, checked) in arrivals.items():
         if event_id in same:
@@ -1473,6 +1471,111 @@ def _identical(
         named = set().union(*by_vout.values())
         if len(named) > 1 or by_id[min(named)].kind not in ACQUISITIONS:
             out |= named
+    return out
+
+
+def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what the run left out
+    links: Mapping[int, Sequence[Linked]],
+    by_id: Mapping[int, events.Event],
+    chain: Chain,
+    *,
+    left_out: set[int],
+    spent_txs: set[str],
+    unchecked: list[Blocked],
+) -> tuple[dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]], dict[int, tuple[Tx, Sequence[Linked]]]]:
+    """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a
+    sync may still settle (`waiting`, with their one cached copy), which the caller judges across events
+    (#534). Every other left-out link blocks here (`_link_block`)."""
+    arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
+    waiting: dict[int, tuple[Tx, Sequence[Linked]]] = {}
+    for event_id, held in sorted(links.items()):
+        e = by_id[event_id]
+        wallet = e.account if e.kind in ACQUISITIONS else e.to
+        if wallet is not None and wallet in chain.other_method:  # an untraced method: its arrivals block too
+            unchecked.append(Unchecked(event_id, "other_method"))
+            continue
+        if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
+            continue
+        tx = _linked(chain, held[0].link.txid) if held else None
+        # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
+        checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
+        if tx is None or checked is None:
+            # a link the next sync can still settle says so, as a spend does, so a correct link isn't
+            # taken for a wrong one (#527)
+            reason = _link_block(chain, held, e, wallet)
+            copies = chain.txs.get(held[0].link.txid, ()) if held else ()
+            if reason == "no_transaction" and len(copies) == 1:  # its one copy's outputs are known
+                waiting[event_id] = (copies[0], held)
+            else:
+                unchecked.append(Unchecked(event_id, reason))
+            continue
+        arrivals[event_id] = (tx, held, checked)
+    return arrivals, waiting
+
+
+def _waiting(
+    waiting: Mapping[int, tuple[Tx, Sequence[Linked]]],
+    known: Mapping[int, tuple[Tx, Sequence[Linked]]],
+    same: set[int],
+    by_id: Mapping[int, events.Event],
+) -> list[Unchecked]:
+    """The links waiting for a sync, judged against every other link to the same copy (#534): what is
+    known already contradicts them across events, or they still wait (`no_transaction`).
+    `identical_outputs`: `_identical`, over `known`; such an arrival never reaches the engine, so it
+    holds none of an output for the over-fill check. `bad_link`: with the links before it, it over-fills
+    an output (`_overfilled`), naming the first earlier event whose links count toward it. A usable copy
+    and a waiting one never share a txid, so only waiting links meet here: the usable ones' over-fill
+    is the engine's."""
+    # an arrival in `same` never reaches the engine, so it holds none of any output for the links after it
+    over = _overfilled({i: w for i, w in waiting.items() if i not in same}, by_id)
+    return [
+        Unchecked(i, "identical_outputs")
+        if i in same
+        else Unchecked(i, "bad_link", over[i])
+        if i in over
+        else Unchecked(i, "no_transaction")
+        for i in sorted(waiting)
+    ]
+
+
+def _overfilled(
+    arrivals: Mapping[int, tuple[Tx, Sequence[Linked]]], by_id: Mapping[int, events.Event]
+) -> dict[int, int | None]:
+    """The arrivals whose links, with the links before them, claim more sats of an output than it holds
+    (ADR 0041 §1), each with the first earlier event whose links count toward that output: it runs the
+    engine's link check ahead of the sync, so the engine blocks just those once the copy is placed (if
+    the wallet is still traced then), and the first, correct link isn't taken for a wrong one (#534,
+    #527). The order is the engine's for arrivals into a wallet, by recorded time and then id, and, as
+    the engine does, an arrival that over-fills any output takes none of its links' sats, so the links
+    after it are judged without it.
+    The check runs only on a transaction whose every link here is an acquisition's: an acquisition's
+    links hold exactly their sats, or none when it over-fills, so the run is exact. A withdrawal's or
+    self-transfer's hold only the lots its account has (all its sats as an unrecorded lot, from an
+    account whose buys were never entered; part or none, short of lots, when the rest blocks as missing
+    lots), so what it holds isn't known before the run, and it can make the engine drop an acquisition,
+    on any output they share, freeing room on the others: a transaction one links is left to the sync.
+    The caller left out the arrivals on identical outputs, which never reach the engine, and checked
+    each vout is its transaction's."""
+    unsure = {tx.txid for i, (tx, _) in arrivals.items() if by_id[i].kind not in ACQUISITIONS}
+    held: dict[tuple[str, int], int] = {}
+    first: dict[tuple[str, int], int] = {}
+    out: dict[int, int | None] = {}
+    for event_id in sorted(arrivals, key=lambda i: (by_id[i].at, i)):
+        tx, links = arrivals[event_id]
+        if tx.txid in unsure:
+            continue
+        keys = [(tx.txid, h.link.vout) for h in links]
+        over = [
+            k
+            for k, h in zip(keys, links, strict=True)
+            if held.get(k, 0) + h.link.sats > tx.outputs[k[1]].sats
+        ]
+        if over:
+            out[event_id] = first.get(over[0])  # none: a link alone over its value (`_link_block`'s)
+            continue
+        for k, h in zip(keys, links, strict=True):
+            held[k] = held.get(k, 0) + h.link.sats
+            first.setdefault(k, event_id)  # the first event whose links count toward it
     return out
 
 
