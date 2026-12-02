@@ -27,6 +27,7 @@ A scan this check starts is aborted if the check is interrupted or loses the nod
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -76,7 +77,7 @@ class Scanner:
     rpc: Any
     abort_rpc: Any
     clock: Callable[[], float] = time.perf_counter
-    aborted: list[bool] = field(default_factory=list)
+    aborted: list[bool | None] = field(default_factory=list)
 
     def scan(self, scanobject: object, start: int, stop: int) -> Timed:
         began = self.clock()
@@ -101,8 +102,9 @@ class Scanner:
         return Timed(seconds, tuple(blocks))
 
     def _abort(self) -> None:
-        # recorded before the call, so an interrupt during the abort still reports a scan left running
-        self.aborted.append(False)
+        # None until the node answers, so a failed or interrupted abort says its outcome is unknown;
+        # Core answers false when no scan was running any more
+        self.aborted.append(None)
         try:
             self.aborted[-1] = self.abort_rpc.call("scanblocks", ["abort"]) is True
         except RpcError:
@@ -197,7 +199,7 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     descriptor: str | None,
     busy: bool | None,
     abort_rpc: Any = None,
-    aborts: list[bool] | None = None,
+    aborts: list[bool | None] | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> list[str]:
     """The report's lines. `descriptor` is a ranged descriptor to measure off mainnet; on mainnet
@@ -208,7 +210,9 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     )
     info = rpc.call("getblockchaininfo")
     chain, tip = info["chain"], int(info["blocks"])
-    version = rpc.call("getnetworkinfo")["subversion"]
+    # the version only: a node's -uacomment can add its own text to the subversion string
+    match = re.match(r"/Satoshi:([0-9.]+)", str(rpc.call("getnetworkinfo").get("subversion", "")))
+    version = f"Bitcoin Core {match.group(1)}" if match else "Bitcoin Core (version unknown)"
     stop = tip - TIP_MARGIN
     if stop < 0:
         raise CheckError(f"the chain has {tip} blocks; it needs more than {TIP_MARGIN}")
@@ -232,27 +236,33 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     out += [f"- `{a}`" for a in addresses]
     out += [
         "",
-        "Timings: the first `scanblocks` row below is the only cold one; later rows reuse what the node "
-        "and the OS have cached, so they understate a first scan.",
+        "Before pasting: confirm you have no transaction in this block; otherwise rerun with another "
+        "`--pick-height`.",
+        "",
+        "Timings: each table's rows run in order, and only the first `scanblocks` row of the first table, "
+        "and the first `getdescriptoractivity` row, are cold. Later rows reuse what the node and the OS "
+        "have cached, so they understate a first scan or read.",
         "",
     ]
 
-    one = f"addr({addresses[0]})"
+    all_ranges = ranges(stop, range_sizes)
+    widest = max(windows)
+    ranged = {"desc": desc, "range": [0, widest - 1]}
     out += [
-        "### `scanblocks`, one script (the first smoke-test address)",
+        f"### `scanblocks`, ranged descriptor ({label}, {widest} indexes), per range",
         "",
-        "| Blocks | Range | Seconds | Candidate blocks (true matches included) |",
+        "| Blocks | Range | Seconds | Candidate blocks |",
         "|---|---|---|---|",
     ]
-    for i, (start, end) in enumerate(ranges(stop, range_sizes)):
-        t = scanner.scan(one, start, end)
+    for i, (start, end) in enumerate(all_ranges):
+        t = scanner.scan(ranged, start, end)
         cold = " (cold)" if i == 0 else ""
         out.append(f"| {end - start + 1} | {start}-{end} | {t.seconds:.2f}{cold} | {len(t.candidates)} |")
 
-    start, end = ranges(stop, range_sizes)[0]
+    start, end = all_ranges[0]
     out += [
         "",
-        f"### `scanblocks`, ranged descriptor: {label}, blocks {start}-{end}",
+        f"### Ranged descriptor per window, blocks {start}-{end}",
         "",
         "| Window (indexes) | Seconds | Candidate blocks | With activity | False positives"
         " | `getdescriptoractivity` s/block |",
@@ -266,6 +276,20 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
         per = f"{seconds / len(t.candidates):.4f}" if t.candidates else "-"
         found = len(t.candidates)
         out.append(f"| {window} | {t.seconds:.2f} | {found} | {real} | {found - real} | {per} |")
+
+    one = f"addr({addresses[0]})"
+    out += [
+        "",
+        "### `scanblocks`, one script (the first smoke-test address), per range",
+        "",
+        "| Blocks | Range | Seconds | Candidate blocks (true matches included) |",
+        "|---|---|---|---|",
+    ]
+    for start_one, end_one in all_ranges:
+        t = scanner.scan(one, start_one, end_one)
+        out.append(
+            f"| {end_one - start_one + 1} | {start_one}-{end_one} | {t.seconds:.2f} | {len(t.candidates)} |"
+        )
 
     if busy if busy is not None else chain == "main":
         busy_object = f"addr({BUSY_ADDRESS})"
@@ -293,10 +317,22 @@ def _sizes(text: str) -> list[int]:
     return values
 
 
-def _aborted(aborts: list[bool]) -> str:
+def _positive(text: str) -> int:
+    values = _sizes(text)
+    if len(values) != 1:
+        raise argparse.ArgumentTypeError("a positive whole number")
+    return values[0]
+
+
+def _aborted(aborts: list[bool | None]) -> str:
     if not aborts:
         return "no scan of this check's was running"
-    return "its scan was aborted" if aborts[-1] else "its scan couldn't be aborted: run `scanblocks abort`"
+    if aborts[-1] is None:
+        return (
+            "its scan may still be running (the abort failed): check `scanblocks status`, and abort it "
+            "only if no other program is scanning"
+        )
+    return "its scan was aborted" if aborts[-1] else "its scan had already ended"
 
 
 def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcClient) -> int:
@@ -307,7 +343,7 @@ def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcCli
         type=int,
         help="the block to take smoke-test addresses from: one you have no transaction in",
     )
-    parser.add_argument("--pick", type=int, default=5, help="how many smoke-test addresses (default 5)")
+    parser.add_argument("--pick", type=_positive, default=5, help="how many smoke-test addresses (default 5)")
     parser.add_argument(
         "--ranges", type=_sizes, default=[10_000, 50_000, 100_000], help="range sizes, in blocks"
     )
@@ -317,7 +353,7 @@ def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcCli
     parser.add_argument("--descriptor", help="off mainnet only: a public ranged descriptor to measure")
     parser.add_argument("--busy", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args(argv)
-    aborts: list[bool] = []
+    aborts: list[bool | None] = []
     try:
         rpc_config = parse(args.config.read_text(encoding="utf-8")).rpc
         endpoint = (rpc_config.host, rpc_config.port, rpc_config.user, rpc_config.password)

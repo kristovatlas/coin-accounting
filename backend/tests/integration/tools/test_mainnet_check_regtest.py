@@ -82,11 +82,14 @@ def test_the_report_lists_a_blocks_addresses_and_finds_the_descriptors_activity(
     assert len(picked) == 3
     assert sorted(paid_there[a] for a in picked) == sorted(to)
     assert {to["pubkeyhash"], to["scripthash"]} <= set(picked)
-    # the scans covered each range, and the wallet's payments are real activity at either window
-    # the largest range runs first, cold, and is cut at block 0; it holds the block that paid the address
-    rows = re.findall(r"^\| (\d+) \| (\d+)-\d+ \| [\d.]+( \(cold\))? \| (\d+) \|$", text, re.MULTILINE)
-    assert [(r[1], r[2]) for r in rows] == [("0", " (cold)"), (str(int(rows[1][1])), "")]
-    assert int(rows[0][3]) >= 1 and int(rows[1][0]) == 50
+    # each table covers both ranges, largest first and cut at block 0; the descriptor's first row is
+    # the one cold row, and both 200-block scans hold the blocks that paid the wallet
+    stop = node.admin("getblockcount") - 100
+    rows = re.findall(r"^\| (\d+) \| (\d+)-(\d+) \| [\d.]+( \(cold\))? \| (\d+) \|$", text, re.MULTILINE)
+    expected = [("0", str(stop)), (str(stop - 49), str(stop))]
+    assert [(r[1], r[2]) for r in rows] == expected * 2
+    assert [r[3] for r in rows] == [" (cold)", "", "", ""]
+    assert int(rows[0][4]) >= 1 and int(rows[2][4]) >= 1
     for window in (5, 50):
         row = re.search(
             rf"^\| {window} \| [\d.]+ \| (\d+) \| (\d+) \| (\d+) \| [\d.]+ \|$", text, re.MULTILINE

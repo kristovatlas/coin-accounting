@@ -4,12 +4,13 @@ refuses, and what it measures on mainnet, where only the human runs it. No node,
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from coinacct.rpc import RpcCallError, RpcTransportError
-from harness.mainnet_check import BUSY_ADDRESS, TEST_DESCRIPTOR, CheckError, Scanner, report
+from harness.mainnet_check import BUSY_ADDRESS, TEST_DESCRIPTOR, CheckError, Scanner, main, report
 
 BLOCK = {"tx": [{"vout": []}, {"vout": [{"scriptPubKey": {"address": "1Pub", "type": "pubkeyhash"}}]}]}
 
@@ -38,7 +39,9 @@ class Node:
         return reply(params) if callable(reply) else reply
 
 
-def _report(node: Node, abort: Node | None = None, aborts: list[bool] | None = None, **kw: Any) -> list[str]:
+def _report(
+    node: Node, abort: Node | None = None, aborts: list[bool | None] | None = None, **kw: Any
+) -> list[str]:
     options: dict[str, Any] = {
         "pick_height": 1_000,
         "pick_count": 1,
@@ -106,11 +109,11 @@ def test_the_report_asks_the_human_to_check_the_addresses() -> None:
 
 def test_an_interrupt_during_the_abort_reports_the_scan_left_running_t212() -> None:
     abort = Node(scanblocks=KeyboardInterrupt())
-    aborts: list[bool] = []
+    aborts: list[bool | None] = []
     scanner = Scanner(Node(scanblocks=KeyboardInterrupt()), abort, lambda: 0.0, aborts)
     with pytest.raises(KeyboardInterrupt):
         scanner.scan("addr(x)", 0, 1)
-    assert aborts == [False]
+    assert aborts == [None]
 
 
 def test_a_pick_height_past_the_stop_height_is_refused() -> None:
@@ -120,7 +123,7 @@ def test_a_pick_height_past_the_stop_height_is_refused() -> None:
 
 @pytest.mark.parametrize("failure", [KeyboardInterrupt(), RpcTransportError("scanblocks: timed out")])
 def test_a_scan_of_its_own_that_fails_is_aborted_t212(failure: BaseException) -> None:
-    node, abort, aborts = Node(scanblocks=failure), Node(scanblocks=True), list[bool]()
+    node, abort, aborts = Node(scanblocks=failure), Node(scanblocks=True), list[bool | None]()
     with pytest.raises(type(failure)):
         _report(node, abort, aborts)
     assert abort.calls == [("scanblocks", ["abort"])]
@@ -131,7 +134,7 @@ def test_an_interrupt_outside_its_scan_aborts_nothing_t212() -> None:
     node, abort, aborts = (
         Node(get_descriptor_activity=KeyboardInterrupt()),
         Node(scanblocks=True),
-        list[bool](),
+        list[bool | None](),
     )
     with pytest.raises(KeyboardInterrupt):
         _report(node, abort, aborts)
@@ -139,13 +142,21 @@ def test_an_interrupt_outside_its_scan_aborts_nothing_t212() -> None:
     assert aborts == []
 
 
-def test_an_abort_the_node_refuses_is_recorded_as_not_done() -> None:
-    abort = Node(scanblocks=RpcTransportError("scanblocks: unreachable"))
-    aborts: list[bool] = []
-    scanner = Scanner(Node(scanblocks=KeyboardInterrupt()), abort, lambda: 0.0, aborts)
+def test_an_abort_that_finds_no_scan_says_it_had_ended_t212() -> None:
+    aborts: list[bool | None] = []
+    scanner = Scanner(Node(scanblocks=KeyboardInterrupt()), Node(scanblocks=False), lambda: 0.0, aborts)
     with pytest.raises(KeyboardInterrupt):
         scanner.scan("addr(x)", 0, 1)
     assert aborts == [False]
+
+
+def test_an_abort_the_node_refuses_is_recorded_as_unknown() -> None:
+    abort = Node(scanblocks=RpcTransportError("scanblocks: unreachable"))
+    aborts: list[bool | None] = []
+    scanner = Scanner(Node(scanblocks=KeyboardInterrupt()), abort, lambda: 0.0, aborts)
+    with pytest.raises(KeyboardInterrupt):
+        scanner.scan("addr(x)", 0, 1)
+    assert aborts == [None]
 
 
 def test_a_scan_the_node_refuses_says_another_may_be_running() -> None:
@@ -154,3 +165,55 @@ def test_a_scan_the_node_refuses_says_another_may_be_running() -> None:
 
     with pytest.raises(CheckError, match="is the app running"):
         _report(Node(scanblocks=busy))
+
+
+def test_the_descriptor_is_scanned_once_per_range_at_the_widest_window() -> None:
+    node = Node()
+    _report(node, range_sizes=[100, 50], windows=[10, 20])
+    ranged = [
+        c[1][2:4]
+        for c in node.calls
+        if c[0] == "scanblocks" and c[1][1] == [{"desc": TEST_DESCRIPTOR + "#chk", "range": [0, 19]}]
+    ]
+    assert ranged == [[1_801, 1_900], [1_851, 1_900], [1_801, 1_900]]  # each range, then the window table's
+
+
+def test_the_header_prints_only_the_nodes_version() -> None:
+    node = Node(get_network_info={"subversion": "/Satoshi:31.1.0(my-node-name)/"})
+    assert _report(node)[0] == "## Mainnet check: main, Bitcoin Core 31.1.0, tip 2000"
+
+
+class Connect:
+    """`main`'s connect: the scan client first, then the abort client."""
+
+    def __init__(self, scan: Node, abort: Node) -> None:
+        self.nodes = [scan, abort]
+
+    def __call__(self, *_endpoint: Any, timeout: float) -> Node:
+        return self.nodes.pop(0)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (KeyboardInterrupt(), True, 130, "interrupted: its scan was aborted"),
+        (KeyboardInterrupt(), False, 130, "interrupted: its scan had already ended"),
+        (RpcTransportError("scanblocks: lost"), RpcTransportError("x"), 1, "its scan may still be running"),
+    ],
+)
+def test_the_command_says_what_became_of_its_scan_t212(
+    case: tuple[BaseException, Any, int, str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failure, abort_reply, code, said = case
+    config = tmp_path / "config.toml"
+    config.write_text('[rpc]\nhost = "127.0.0.1"\nport = 8332\nuser = "u"\npassword = "p"\n')
+    connect = Connect(Node(scanblocks=failure), Node(scanblocks=abort_reply))
+    assert main(["--config", str(config), "--pick-height", "1000", "--pick", "1"], connect=connect) == code
+    err = capsys.readouterr().err
+    assert said in err and err.count("\n") == 1
+
+
+def test_a_pick_count_below_one_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["--config", str(tmp_path / "c.toml"), "--pick", "0"])
+    assert "positive whole number" in capsys.readouterr().err
