@@ -108,7 +108,7 @@ def test_suggestions_unresolved_and_what_is_missing_come_too(data: DataDir) -> N
     assert body["detected_mixes"] == []
     assert body["incomplete"] == sorted(MINE.values())  # nothing scanned in this story (T-511)
     assert (body["complete"], body["catching_up"]) == (False, False)
-    assert body["not_yet"] == [{"field": "basis", "issue": 293}, {"field": "holding_period", "issue": 293}]
+    assert "not_yet" not in body  # basis and holding period come from the holdings report's coins
 
 
 def test_with_nothing_imported_the_reply_is_empty(data: DataDir) -> None:
@@ -121,7 +121,6 @@ def test_with_nothing_imported_the_reply_is_empty(data: DataDir) -> None:
     assert (body["as_of"], body["catching_up"], body["uncached"]) == (None, False, [])
     assert (body["complete"], body["incomplete"], body["partial"]) == (False, [], [])
     assert (body["unmatched_events"], body["withdrawals_without_txid"]) == ([], [])
-    assert [n["field"] for n in body["not_yet"]] == ["basis", "holding_period"]
 
 
 def test_a_busy_db_is_a_503(data: DataDir) -> None:

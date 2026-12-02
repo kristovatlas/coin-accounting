@@ -1,6 +1,6 @@
 // M4's sell planner (PLAN §5): import an address with real regtest history, let the chain jobs scan it,
-// and see its coins under "No known link" (never "private", T-505), with basis and holding period named
-// as not available yet (#293). Then record a withdrawal from an exchange whose transaction paid one of
+// and see its coins under "No known link" (never "private", T-505), with no basis figures: its wallet has
+// no tracking start, so the reports, and the planner's basis, are blocked (T-509). Then record a withdrawal from an exchange whose transaction paid one of
 // them: that coin is linked to the exchange, certainly, and its address's other coins by reuse (T-511).
 // Then the user removes that link (an override), sees it listed with what it kept off, and undoes it.
 // The production build under the real CSP. Synthetic regtest data only: the harness mines to a public
@@ -44,9 +44,13 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(unlinked.locator(".planner-utxos tbody tr")).toHaveCount(101);
     await expect(unlinked.locator(".planner-group-total")).toHaveText("5050.00000000 BTC in 101 outputs");
     await expect(page.locator("#sell-planner")).not.toContainText(/private|clean/i);
-    await expect(page.locator("#planner-not-yet")).toContainText(
-      "Not available yet: basis (#293) and holding period (#293).",
-    );
+    // Basis and term come from the holdings report, which the Miner wallet blocks: it has no tracking start
+    // (ADR 0041 §3). So no figures are shown, only the notice and a placeholder on each row, never a
+    // made-up basis (T-509).
+    await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
+    await expect(page.locator("#planner-basis-note, #planner-basis-error")).toHaveCount(0);
+    await expect(unlinked.locator(".planner-basis-hidden")).toHaveCount(101);
+    await expect(unlinked.locator(".planner-basis, .planner-basis-none")).toHaveCount(0);
     // The graph hasn't cached the coinbase transactions, so links through them may be missing (T-511).
     await expect(page.locator("#planner-uncached")).toContainText("links through them may be missing");
     await expect(unlinked.locator(".planner-set")).toHaveText(
