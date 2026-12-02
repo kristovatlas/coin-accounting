@@ -168,6 +168,8 @@ def _descriptor(rpc: Any, chain: str, given: str | None) -> tuple[str, str]:
     if has_private_material(given):
         raise CheckError("the descriptor holds a private key: give its public form")
     info = rpc.call("getdescriptorinfo", [given])
+    if info.get("hasprivatekeys") is not False:  # as chain/descriptors.py checks every import
+        raise CheckError("the node says the descriptor holds private keys; give a public one")
     if info.get("isrange") is not True:
         raise CheckError("the descriptor isn't ranged: give one with /* in it")
     return str(info["descriptor"]), label
@@ -224,7 +226,12 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     desc, label = _descriptor(rpc, chain, descriptor)
     out = [f"## Mainnet check: {chain}, {version}, tip {tip}", "", "### Indexes", ""]
     out += _filter_index_reaches(rpc, stop)
-    out += ["", "Sizes on disk: run `du -sh <bitcoin datadir>/indexes/*` and paste the result here.", ""]
+    out += [
+        "",
+        "Sizes on disk: from inside the Bitcoin datadir, run `du -sh indexes/*` (so no path of yours is "
+        "printed) and paste the result here.",
+        "",
+    ]
 
     addresses = pick_addresses(rpc, height, pick_count)
     out += [
@@ -239,9 +246,9 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
         "Before pasting: confirm you have no transaction in this block; otherwise rerun with another "
         "`--pick-height`.",
         "",
-        "Timings: each table's rows run in order, and only the first `scanblocks` row of the first table, "
-        "and the first `getdescriptoractivity` row, are cold. Later rows reuse what the node and the OS "
-        "have cached, so they understate a first scan or read.",
+        "Timings: each table's rows run in order. Only the row marked (first), and the first "
+        "`getdescriptoractivity` row, aren't warmed by this check; what the node and the OS had cached "
+        "before it is unknown. Later rows reuse what the check read, so they understate a first scan.",
         "",
     ]
 
@@ -256,7 +263,7 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     ]
     for i, (start, end) in enumerate(all_ranges):
         t = scanner.scan(ranged, start, end)
-        cold = " (cold)" if i == 0 else ""
+        cold = " (first)" if i == 0 else ""
         out.append(f"| {end - start + 1} | {start}-{end} | {t.seconds:.2f}{cold} | {len(t.candidates)} |")
 
     start, end = all_ranges[0]
@@ -355,7 +362,11 @@ def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcCli
     args = parser.parse_args(argv)
     aborts: list[bool | None] = []
     try:
-        rpc_config = parse(args.config.read_text(encoding="utf-8")).rpc
+        try:
+            text = args.config.read_text(encoding="utf-8")
+        except OSError:  # its message would print the path, which names the data volume
+            raise CheckError("can't read the config file given") from None
+        rpc_config = parse(text).rpc
         endpoint = (rpc_config.host, rpc_config.port, rpc_config.user, rpc_config.password)
         rpc, abort_rpc = connect(*endpoint, timeout=TIMEOUT), connect(*endpoint, timeout=ABORT_TIMEOUT)
         lines = report(

@@ -85,10 +85,10 @@ def test_the_report_lists_a_blocks_addresses_and_finds_the_descriptors_activity(
     # each table covers both ranges, largest first and cut at block 0; the descriptor's first row is
     # the one cold row, and both 200-block scans hold the blocks that paid the wallet
     stop = node.admin("getblockcount") - 100
-    rows = re.findall(r"^\| (\d+) \| (\d+)-(\d+) \| [\d.]+( \(cold\))? \| (\d+) \|$", text, re.MULTILINE)
+    rows = re.findall(r"^\| (\d+) \| (\d+)-(\d+) \| [\d.]+( \(first\))? \| (\d+) \|$", text, re.MULTILINE)
     expected = [("0", str(stop)), (str(stop - 49), str(stop))]
     assert [(r[1], r[2]) for r in rows] == expected * 2
-    assert [r[3] for r in rows] == [" (cold)", "", "", ""]
+    assert [r[3] for r in rows] == [" (first)", "", "", ""]
     assert int(rows[0][4]) >= 1 and int(rows[2][4]) >= 1
     for window in (5, 50):
         row = re.search(

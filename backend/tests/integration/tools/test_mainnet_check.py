@@ -23,7 +23,11 @@ class Node:
         self.replies: dict[str, Any] = {
             "getblockchaininfo": {"chain": chain, "blocks": 2_000},
             "getnetworkinfo": {"subversion": "/Satoshi:31.1.0/"},
-            "getdescriptorinfo": lambda p: {"descriptor": p[0] + "#chk", "isrange": "*" in p[0]},
+            "getdescriptorinfo": lambda p: {
+                "descriptor": p[0] + "#chk",
+                "isrange": "*" in p[0],
+                "hasprivatekeys": "prv" in p[0],
+            },
             "getindexinfo": {"basic block filter index": {"synced": True, "best_block_height": 2_000}},
             "getblockhash": "hash",
             "getblock": BLOCK,
@@ -217,3 +221,18 @@ def test_a_pick_count_below_one_is_refused(tmp_path: Path, capsys: pytest.Captur
     with pytest.raises(SystemExit):
         main(["--config", str(tmp_path / "c.toml"), "--pick", "0"])
     assert "positive whole number" in capsys.readouterr().err
+
+
+def test_a_descriptor_the_node_says_is_private_is_refused() -> None:
+    # past the local check (no key-shaped token), but Core says it holds a key
+    with pytest.raises(CheckError, match="holds private keys"):
+        _report(Node("regtest"), descriptor="wpkh(shortprv/0/*)")
+
+
+def test_a_config_it_cant_read_is_refused_without_its_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "secret-volume-name" / "config.toml"
+    assert main(["--config", str(missing), "--pick-height", "1"]) == 1
+    err = capsys.readouterr().err
+    assert "can't read the config file" in err and "secret-volume-name" not in err
