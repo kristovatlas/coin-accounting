@@ -327,7 +327,7 @@ export function Tracing({ session }: { session: string }) {
                 <td>
                   {o.at}
                   {o.not_applying !== null && (
-                    <span className="override-stale"> {STALE[o.not_applying as keyof typeof STALE]}</span>
+                    <span className="override-stale"> {STALE[o.not_applying as keyof typeof STALE] ?? "Not applied: reload."}</span>
                   )}
                 </td>
                 <td className="override-block-time">{o.block_time ?? "—"}</td>

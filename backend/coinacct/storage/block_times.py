@@ -35,7 +35,7 @@ OUT_OF_RANGE: Final = "a block time override is within two hours of the block's 
 UNCHANGED: Final = "that transaction already has that time"
 NOT_HOLDING: Final = "that override no longer holds: reload"
 CACHE_DAMAGED: Final = (
-    "a block time override's cached transaction is damaged (T-408); remove the user DB's cache"
+    "%d block time override(s): the cached transaction is damaged (T-408); remove the user DB's cache"
 )
 
 log = logging.getLogger(__name__)
@@ -131,6 +131,7 @@ def held(conn: sqlite3.Connection) -> list[Held]:
     override only, never refusing the whole list, so every override can still be withdrawn (T-408); a
     damaged override row is still refused, as `holding` does."""
     out: list[Held] = []
+    damages = 0
     for o in holding(conn):
         try:
             copies = cached_txs(conn, o.txid)
@@ -139,7 +140,7 @@ def held(conn: sqlite3.Connection) -> list[Held]:
         else:  # a cached copy is confirmed, and always has a block time (the ledger's rule)
             damaged = any(tx.blockhash is None or tx.block_time is None for tx in copies)
         if damaged:
-            log.warning(CACHE_DAMAGED)  # fixed: no txid in the log (T-403); the screen names the override
+            damages += 1
             out.append(Held(o, None, "cache_damaged"))
             continue
         mine = [tx for tx in copies if tx.blockhash == o.blockhash]
@@ -150,7 +151,12 @@ def held(conn: sqlite3.Connection) -> list[Held]:
             out.append(Held(o, other, "moved"))
         else:
             block_time = datetime.fromtimestamp(int(mine[0].block_time or 0), UTC)
-            out.append(Held(o, block_time, None if in_range(o.at, block_time) else "out_of_range"))
+            # the shared rule (#593): set against this block (it is), and within range of its time
+            out.append(
+                Held(o, block_time, None if applies(o, mine[0].blockhash, block_time) else "out_of_range")
+            )
+    if damages:  # once per listing (#593), fixed but for the count: no txid in the log (T-403)
+        log.warning(CACHE_DAMAGED, damages)
     return out
 
 
@@ -176,7 +182,9 @@ def set_block_time(conn: sqlite3.Connection, txid: str, at: datetime, *, made_at
         raise ValueError("an override is a timezone-aware time, in whole seconds")
     try:
         with transaction(conn):
-            copies = [tx for tx in cached_txs(conn, txid) if tx.blockhash is not None and tx.block_time]
+            copies = [
+                tx for tx in cached_txs(conn, txid) if tx.blockhash is not None and tx.block_time is not None
+            ]
             if len(copies) != 1:
                 raise BlockTimeConflict(NOT_CACHED)
             [tx] = copies

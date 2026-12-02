@@ -360,7 +360,7 @@ def test_a_damaged_cached_copy_is_said_on_its_override_and_never_refuses_the_lis
     with caplog.at_level("WARNING", logger="coinacct.storage.block_times"):
         first, second = bt.held(conn)
     assert (first.override.txid, first.block_time, first.not_applying) == (TXID, None, "cache_damaged")
-    assert [r.getMessage() for r in caplog.records] == [bt.CACHE_DAMAGED]  # logged, and never the txid
+    assert [r.getMessage() for r in caplog.records] == [bt.CACHE_DAMAGED % 1]  # logged, and never the txid
     assert (second.override.txid, second.not_applying) == (other, None)
 
 
@@ -381,4 +381,43 @@ def test_a_confirmed_cached_copy_with_no_block_time_is_said_damaged_479(
     with caplog.at_level("WARNING", logger="coinacct.storage.block_times"):
         [held] = bt.held(conn)
     assert (held.block_time, held.not_applying) == (None, "cache_damaged")
-    assert [r.getMessage() for r in caplog.records] == [bt.CACHE_DAMAGED]
+    assert [r.getMessage() for r in caplog.records] == [bt.CACHE_DAMAGED % 1]
+
+
+def test_damage_is_logged_once_per_listing_with_its_count_593(
+    conn: sqlite3.Connection, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two damaged copies: one line, counting both, and neither txid."""
+    chain = cache(conn)
+    other = h(6)
+    chain.tx(
+        other,
+        130,
+        BLOCK_TIME,
+        ((Outpoint(h(97), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(4_900, STRANGER, "witness_v0_keyhash"),),
+    )
+    bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    bt.set_block_time(conn, other, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    conn.execute("UPDATE tx_cache SET data = '{}'")
+    with caplog.at_level("WARNING", logger="coinacct.storage.block_times"):
+        assert [x.not_applying for x in bt.held(conn)] == ["cache_damaged", "cache_damaged"]
+    assert [r.getMessage() for r in caplog.records] == [bt.CACHE_DAMAGED % 2]
+    assert TXID not in caplog.text and other not in caplog.text
+
+
+def test_a_cached_block_time_of_zero_is_a_time_to_the_write_and_the_listing_alike_593(
+    conn: sqlite3.Connection,
+) -> None:
+    """The ledger takes only a missing time as damage; so do the write and the listing now."""
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    Chain(conn).tx(
+        TXID,
+        120,
+        epoch,
+        ((Outpoint(h(98), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(4_900, STRANGER, "witness_v0_keyhash"),),
+    )
+    bt.set_block_time(conn, TXID, epoch + timedelta(hours=1), made_at=AT)
+    [held] = bt.held(conn)
+    assert (held.block_time, held.not_applying) == (epoch, None)
