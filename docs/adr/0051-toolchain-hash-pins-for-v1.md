@@ -42,6 +42,8 @@ Chosen option: **2** (the owner, 2026-12-01: "hash pin without sig check is fine
 - Good: the documents match what runs, and v1 isn't held up by keyring management for tools that run only at development time.
 - Bad: a compromised release server or checksum file at the time a version is pinned isn't caught, where a signature or provenance check would have caught it. The exposure recurs at every re-pin (a Node LTS update, a new `bitcoind` version) until #15 is done. A tampered `bitcoind`, Node or pnpm is native code that runs as the developer wherever its targets run. On a development machine it can change the checkout, including code that ships, and use the owner's credentials: this is R-6's compromised development tool (ADR 0017). In CI, `contents: read` and the absence of secrets limit it. Node and pnpm also build the frontend bundle the app serves, so a tampered one could reach the user's data through it. What limits the exposure at a re-pin is the human's review of the lock diff (ENGINEERING §2.4) and `scripts/toolchain.lock`'s stated rule that a version is at least 7 days old when pinned. No check enforces that age, and neither control checks a checksum file's authenticity.
 
+THREAT_MODEL records the remaining risk as accepted risk R-16.
+
 ## References
 
 - ENGINEERING §2.1, §2.3; THREAT_MODEL T-603, R-6; DEPENDENCIES' toolchain table; PLAN M0.2; architecture §1, §5 (F2), §9
