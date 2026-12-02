@@ -143,7 +143,6 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
                 "mix_txid": cluster.mix_txid,
                 "a_address": cluster.a_address,
                 "b_address": cluster.b_address,
-                "c_address": cluster.c_address,
                 "d_address": cluster.d_address,
                 "exchange_address": cluster.exchange_address,
             }

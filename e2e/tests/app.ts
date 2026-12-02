@@ -103,10 +103,10 @@ function checkedPayment(value: unknown): HarnessPayment {
 }
 
 /** A common-input cluster and a likely mix, which the harness made (e2e/harness/cluster.py, #611): the
- * funding pays two coins at `a_address` (outputs 0, 1), two at `b_address` (2, 3), one at `c_address`
- * (4) and one nobody records (5); `payment_txid` spends A's first coin to `exchange_address`;
- * `cospend_txid` spends A's second coin with B's first; `mix_txid` spends C's coin with the unrecorded
- * one into three outputs of one value, the first to `d_address`. */
+ * funding pays coins at `a_address` (outputs 0, 1, 4), at `b_address` (2, 3) and one nobody records
+ * (5); `payment_txid` spends A's first coin to `exchange_address`; `cospend_txid` spends A's second coin
+ * with B's first; `mix_txid` spends A's third coin with the unrecorded one into three outputs of one
+ * value, the first to `d_address`. */
 export type HarnessCluster = {
   funding_txid: string;
   payment_txid: string;
@@ -114,7 +114,6 @@ export type HarnessCluster = {
   mix_txid: string;
   a_address: string;
   b_address: string;
-  c_address: string;
   d_address: string;
   exchange_address: string;
 };
@@ -126,13 +125,13 @@ function checkedCluster(value: unknown): HarnessCluster {
   const addresses =
     c === null || typeof c !== "object"
       ? []
-      : [c.a_address, c.b_address, c.c_address, c.d_address, c.exchange_address];
+      : [c.a_address, c.b_address, c.d_address, c.exchange_address];
   const ok =
     txids.length === 4 &&
     txids.every((t) => typeof t === "string" && TXID.test(t)) &&
     new Set(txids).size === 4 &&
     addresses.every((a) => typeof a === "string" && ADDRESS.test(a)) &&
-    new Set(addresses).size === 5;
+    new Set(addresses).size === 4;
   if (!ok) throw new Error(`unexpected harness cluster: ${JSON.stringify(value)}`);
   return c as HarnessCluster;
 }

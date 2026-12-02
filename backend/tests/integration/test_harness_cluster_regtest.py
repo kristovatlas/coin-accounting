@@ -58,13 +58,12 @@ def test_the_funding_pays_each_address_its_coins_from_block_1s_coinbase_611(chai
     funding = _only_tx(node, 102)
     assert funding["txid"] == ch.funding_txid
     assert _spent(funding) == [(_block(node, 1)["tx"][0]["txid"], 0)]
-    funded = [k.A, k.A, k.B, k.B, k.C, k.FOREIGN]
+    funded = [k.A, k.A, k.B, k.B, k.A, k.FOREIGN]
     rest = d.COINBASE_SATS - len(funded) * k.FUNDING - k.FEE_SATS
     assert _outputs(funding) == [*((k.FUNDING, s.hex()) for s in funded), (rest, d.SPARE.hex())]
     addresses = [o["scriptPubKey"]["address"] for o in funding["vout"]]
-    assert addresses[0] == addresses[1] == ch.a_address
+    assert addresses[0] == addresses[1] == addresses[4] == ch.a_address
     assert addresses[2] == addresses[3] == ch.b_address
-    assert addresses[4] == ch.c_address
 
 
 def test_the_payment_spends_as_first_coin_to_the_exchange_611(chain: Chain) -> None:
@@ -86,7 +85,7 @@ def test_the_cospend_spends_as_second_coin_with_bs_first_to_one_output_611(chain
     assert not looks_like_coinjoin([s for s, _ in outputs])  # so the cluster rule follows it
 
 
-def test_the_mix_spends_cs_coin_with_a_foreign_one_into_three_equal_outputs_611(chain: Chain) -> None:
+def test_the_mix_spends_as_third_coin_with_a_foreign_one_into_three_equal_outputs_611(chain: Chain) -> None:
     node, ch = chain
     mix = _only_tx(node, 105)
     assert mix["txid"] == ch.mix_txid
@@ -94,7 +93,11 @@ def test_the_mix_spends_cs_coin_with_a_foreign_one_into_three_equal_outputs_611(
     outputs = _outputs(mix)
     assert outputs == [(k.MIXED, k.D.hex()), (k.MIXED, d.SPARE.hex()), (k.MIXED, d.SPARE.hex())]
     assert mix["vout"][0]["scriptPubKey"]["address"] == ch.d_address
-    assert looks_like_mix([s for s, _ in outputs], [True, False])  # the wallet's coin and the foreign one
+    funding = _only_tx(node, 102)["vout"]
+    spent_scripts = [funding[vout]["scriptPubKey"]["hex"] for _, vout in _spent(mix)]
+    owned = [s in {k.A.hex(), k.B.hex(), k.D.hex()} for s in spent_scripts]
+    assert owned == [True, False]  # the wallet's coin at A, and the foreign one
+    assert looks_like_mix([s for s, _ in outputs], owned)
 
 
 def test_no_coin_or_fee_after_block_101_reaches_the_miner_address_611(chain: Chain) -> None:
@@ -116,7 +119,7 @@ def test_no_coin_or_fee_after_block_101_reaches_the_miner_address_611(chain: Cha
 
 
 def test_the_scripts_differ_from_each_other_and_the_other_chains_611() -> None:
-    mine = {k.A, k.B, k.C, k.D, k.EXCHANGE, k.FOREIGN}
+    mine = {k.A, k.B, k.D, k.EXCHANGE, k.FOREIGN}
     others = {
         p.PAYER,
         p.CHANGE,
@@ -129,7 +132,7 @@ def test_the_scripts_differ_from_each_other_and_the_other_chains_611() -> None:
         d.WALLET,
         d.EXCHANGE,
     }
-    assert len(mine) == 6
+    assert len(mine) == 5
     assert not mine & others
 
 
