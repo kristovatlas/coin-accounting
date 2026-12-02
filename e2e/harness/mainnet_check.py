@@ -9,25 +9,28 @@ prints a Markdown report to paste into PLAN, so it measures public scripts only:
 - a published test key (BIP 32's test vector 1), never a descriptor of the human's: on mainnet
   `--descriptor` is refused, and a descriptor given elsewhere is never printed;
 - the genesis address, as the high-volume script;
-- addresses paid in one block. Pick a block you have no transaction in (the default is 1,000 blocks
-  below the scan's stop height).
+- addresses paid in one block. Pick a block you have no transaction in: `--pick-height` is required
+  on mainnet (elsewhere the default is 1,000 blocks below the scan's stop height).
 
     PYTHONPATH=backend:e2e .toolchain/bin/python3 -m harness.mainnet_check --config <data>/config.toml
 
 It measures what PLAN §1 lists: the indexes' state (their sizes on disk need `du`, printed as a
 command), `scanblocks` time per range for one script and for a ranged descriptor, candidate blocks
 and false positives for several window sizes, `getdescriptoractivity` time per block, and a
-high-volume public script. The largest range runs first, so its row is the only cold timing; later
-rows reuse what the node and the OS have cached, and the report says so.
+high-volume public script. The ranged descriptor's largest range runs first, so only its row isn't
+warmed by the check; later rows reuse what the node and the OS have cached, and the report says so.
 
-A scan this check starts is aborted if the check is interrupted or loses the node, as the app does
-(T-212). Nothing else is aborted: Core can't say whose scan is running.
+When the check is interrupted (Ctrl-C, SIGTERM, SIGHUP) or loses the node while its own `scanblocks`
+may be running, it aborts the node's running scan (T-212). Core's abort isn't tied to a caller, so
+with the app running it could stop the app's scan instead: stop the app first. A node reply of the
+wrong shape is a one-line error.
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import signal
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -149,7 +152,7 @@ def pick_addresses(rpc: Any, height: int, count: int) -> list[str]:
 
 def ranges(stop: int, sizes: Sequence[int]) -> list[tuple[int, int]]:
     """Each size's range, ending at `stop`, largest first (so the first scan is the cold one)."""
-    return [(max(0, stop - size + 1), stop) for size in sorted(set(sizes), reverse=True)]
+    return sorted({(max(0, stop - size + 1), stop) for size in sizes})  # deduplicated after clamping
 
 
 def _descriptor(rpc: Any, chain: str, given: str | None) -> tuple[str, str]:
@@ -324,11 +327,18 @@ def _sizes(text: str) -> list[int]:
     return values
 
 
+def _interrupt(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
 def _positive(text: str) -> int:
-    values = _sizes(text)
-    if len(values) != 1:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
         raise argparse.ArgumentTypeError("a positive whole number")
-    return values[0]
+    return value
 
 
 def _aborted(aborts: list[bool | None]) -> str:
@@ -343,12 +353,24 @@ def _aborted(aborts: list[bool | None]) -> str:
 
 
 def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcClient) -> int:
+    # closing the terminal, or kill, takes the same path as Ctrl-C, so a running scan is aborted;
+    # the previous handlers come back on return
+    previous = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        return _main(argv, connect)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _main(argv: Sequence[str] | None, connect: Callable[..., Any]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path, required=True, help="the app's config.toml (its [rpc] user)")
     parser.add_argument(
         "--pick-height",
         type=int,
-        help="the block to take smoke-test addresses from: one you have no transaction in",
+        help="the block to take smoke-test addresses from: one you have no transaction in (required "
+        "on mainnet)",
     )
     parser.add_argument("--pick", type=_positive, default=5, help="how many smoke-test addresses (default 5)")
     parser.add_argument(
@@ -360,6 +382,7 @@ def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcCli
     parser.add_argument("--descriptor", help="off mainnet only: a public ranged descriptor to measure")
     parser.add_argument("--busy", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args(argv)
+    args.windows = sorted(set(args.windows))
     aborts: list[bool | None] = []
     try:
         try:
@@ -388,6 +411,9 @@ def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcCli
         return 1
     except (CheckError, RpcError, OSError, ValueError) as e:
         sys.stderr.write(f"mainnet check: {e}\n")
+        return 1
+    except (KeyError, TypeError, AttributeError, IndexError):
+        sys.stderr.write("mainnet check: a node reply wasn't of the expected shape\n")
         return 1
     sys.stdout.write("\n".join(lines) + "\n")
     return 0

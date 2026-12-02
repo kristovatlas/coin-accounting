@@ -3,6 +3,7 @@ refuses, and what it measures on mainnet, where only the human runs it. No node,
 
 from __future__ import annotations
 
+import signal
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -220,7 +221,7 @@ def test_the_command_says_what_became_of_its_scan_t212(
 def test_a_pick_count_below_one_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         main(["--config", str(tmp_path / "c.toml"), "--pick", "0"])
-    assert "positive whole number" in capsys.readouterr().err
+    assert "--pick: a positive whole number" in capsys.readouterr().err
 
 
 def test_a_descriptor_the_node_says_is_private_is_refused() -> None:
@@ -236,3 +237,74 @@ def test_a_config_it_cant_read_is_refused_without_its_path(
     assert main(["--config", str(missing), "--pick-height", "1"]) == 1
     err = capsys.readouterr().err
     assert "can't read the config file" in err and "secret-volume-name" not in err
+
+
+def _config(tmp_path: Path) -> str:
+    config = tmp_path / "config.toml"
+    config.write_text('[rpc]\nhost = "127.0.0.1"\nport = 8332\nuser = "u"\npassword = "p"\n')
+    return str(config)
+
+
+def test_an_interrupt_outside_its_scan_says_none_was_running_t212(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    abort = Node(scanblocks=True)
+    connect = Connect(Node(get_descriptor_activity=KeyboardInterrupt()), abort)
+    assert (
+        main(["--config", _config(tmp_path), "--pick-height", "1000", "--pick", "1"], connect=connect) == 130
+    )
+    assert "interrupted: no scan of this check's was running" in capsys.readouterr().err
+    assert abort.calls == []
+
+
+def test_sigterm_during_its_scan_aborts_it_and_the_handlers_come_back_t212(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], request: pytest.FixtureRequest
+) -> None:
+    def mine(_signum: int, _frame: object) -> None:  # the caller's own handler
+        raise AssertionError
+
+    original = signal.signal(signal.SIGTERM, mine)
+    request.addfinalizer(lambda: signal.signal(signal.SIGTERM, original))
+
+    def terminated(_params: Any) -> Any:
+        signal.raise_signal(signal.SIGTERM)  # as kill, or a closed terminal's SIGHUP, would
+
+    abort = Node(scanblocks=True)
+    connect = Connect(Node(scanblocks=terminated), abort)
+    assert (
+        main(["--config", _config(tmp_path), "--pick-height", "1000", "--pick", "1"], connect=connect) == 130
+    )
+    assert "interrupted: its scan was aborted" in capsys.readouterr().err
+    assert abort.calls == [("scanblocks", ["abort"])]
+    assert signal.getsignal(signal.SIGTERM) is mine
+
+
+def test_a_reply_of_the_wrong_shape_is_a_one_line_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect = Connect(Node(get_block={}), Node())
+    assert main(["--config", _config(tmp_path), "--pick-height", "1000", "--pick", "1"], connect=connect) == 1
+    err = capsys.readouterr().err
+    assert err == "mainnet check: a node reply wasn't of the expected shape\n"
+
+
+def test_activity_is_read_in_chunks_and_the_busy_script_up_to_the_budget() -> None:
+    hashes = [f"h{i}" for i in range(1_200)]
+
+    def scan(params: Any) -> Any:
+        found = hashes if params[1] == [f"addr({BUSY_ADDRESS})"] else hashes[:450]
+        return {"completed": True, "relevant_blocks": found}
+
+    node = Node(scanblocks=scan, get_descriptor_activity={"activity": []})
+    text = "\n".join(_report(node))
+    reads = [len(c[1][0]) for c in node.calls if c[0] == "getdescriptoractivity"]
+    assert reads == [200, 200, 50] + [200] * 5  # the window's 450, then the busy script's first 1000
+    assert "| 10 | 0.00 | 450 | 0 | 450 |" in text
+    assert "on the first 1000 (the app's activity budget)" in text
+
+
+def test_ranges_that_clamp_to_the_same_blocks_are_scanned_once() -> None:
+    node = Node()
+    _report(node, range_sizes=[5_000, 3_000], windows=[10])
+    scans = [c for c in node.calls if c[0] == "scanblocks"]
+    assert len(scans) == 1 + 1 + 1 + 1  # descriptor per range, one window, one script, busy
