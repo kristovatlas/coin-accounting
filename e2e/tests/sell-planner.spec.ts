@@ -217,6 +217,37 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
     expect(dated).toBe(2);
     await page.unroute("**/api/reports/holdings**");
+
+    // #585: a failed first read with a good second shows the refresh notice for a failed read, no figures
+    let failed = 0;
+    await page.route("**/api/reports/holdings**", async (route) => {
+      failed += 1;
+      if (failed === 1) await route.fulfill({ status: 503, json: { detail: "busy" } });
+      else await route.fulfill({ response: await route.fetch() });
+    });
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-changed")).toContainText("couldn't be read before the plan loaded");
+    await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
+    expect(failed).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
+
+    // #585: a reply whose hash isn't 64 hex digits is an error, never agreement, even after a failed first read
+    let malformed = 0;
+    await page.route("**/api/reports/holdings**", async (route) => {
+      malformed += 1;
+      if (malformed === 1) return route.fulfill({ status: 503, json: { detail: "busy" } });
+      const response = await route.fetch();
+      const body = (await response.json()) as { input_hash: string };
+      body.input_hash = "X";
+      await route.fulfill({ response, json: body });
+    });
+    await page.locator("#planner-refresh").click();
+    await expect(page.locator("#planner-basis-error")).toContainText("carries no input hash");
+    await expect(page.locator("#planner-basis-changed")).toHaveCount(0);
+    await expect(page.locator("#sell-planner .planner-basis, #sell-planner .planner-basis-none")).toHaveCount(0);
+    expect(malformed).toBe(2);
+    await page.unroute("**/api/reports/holdings**");
+
     await page.locator("#planner-refresh").click();
     await expect(page.locator("#planner-basis-blocked")).toContainText("the reports are blocked");
     await expect(page.locator("#planner-basis-changed")).toHaveCount(0);
