@@ -62,7 +62,8 @@ run (THREAT_MODEL T-501, T-507, T-508).
     output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
     a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
     the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
-    links are left out and it blocks (`bad_link`): its lots stay in the wallet's pool, so spending
+    links are left out and it blocks (`bad_link`; `no_transaction` while a sync can still settle it,
+    `_link_block`, #527): its lots stay in the wallet's pool, so spending
     the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
     transaction with the same value and script (`identical_outputs`, §3), whichever events link them:
     the canonical order can't tell them apart, and the lots they'd get may differ. A single
@@ -265,7 +266,9 @@ type Check = Literal[
 @dataclass(frozen=True, slots=True)
 class Unchecked:
     """Blocking: what the ledger's own checks of the chain data found (ADR 0041 §1, §3, §5; T-207),
-    naming the stored event. `bad_link`: its links were left out (`traced_wallets`).
+    naming the stored event. `bad_link`: its links were left out (`traced_wallets`), since the chain
+    contradicts them or no sync can settle them; while the next sync still can (their transaction isn't
+    cached, whole or placed yet), it is `no_transaction` instead, as for a spend (#527, `_link_block`).
     `identical_outputs`: its links were left out, since an output they name shares value and script
     with another linked output of its transaction, and more than one event, or one that isn't an
     acquisition, links them (§3).
@@ -273,7 +276,8 @@ class Unchecked:
     T-207). The rest are a spend from a self-custody account that can't be traced, so the account isn't
     coin-traced in this run and its figures are FIFO's, provisionally: `no_transaction`, its transaction
     isn't in the chain cache whole (the chain sync caches it once it is confirmed and the node has it,
-    `services.named_txs`); `shared_transaction`, another leaving event names its transaction (§3);
+    `services.named_txs`), though on a linked arrival it only drops the links, as `bad_link` does;
+    `shared_transaction`, another leaving event names its transaction (§3);
     `fee_mismatch`, a deposit's or self-transfer's fee isn't its transaction's (ADR 0043);
     `unpaid_output`, no output of its transaction would pay it (`_pays`), so the engine would refuse it
     (§2); `other_method`, its wallet's recorded standing method isn't oldest-first (`specific`), which
@@ -427,15 +431,43 @@ def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
 
 
 def _usable(chain: Chain, txid: str) -> Tx | None:
-    """The one cached copy of a transaction read only for its outputs, block time and place, or None. A
-    coinbase counts as it is cached: a miner's reward has no spent outputs to fetch, so its copy is never
-    whole (#372). It counts only once its position is known, which is checked to be its block's first
-    (`chain_cache.place`): the inputs a whole copy shows aren't there to vouch for it, and the next sync
-    fetches the position."""
+    """The one cached copy of a transaction, once its position in its block is known, or None. Until the
+    next sync fetches the position, a copy can't be ordered against the wallet's other transactions, so
+    whatever relies on it blocks (ADR 0046 §5, #524). It must be whole, or a coinbase: a miner's reward
+    has no spent outputs to fetch, so its copy is never whole (#372), and its position is checked to be
+    its block's first (`chain_cache.place`), since there are no inputs to vouch for it."""
     copies = chain.txs.get(txid, ())
-    if len(copies) != 1 or not (copies[0].whole or (copies[0].coinbase and txid in chain.places)):
+    if len(copies) != 1 or txid not in chain.places or not (copies[0].whole or copies[0].coinbase):
         return None
     return copies[0]
+
+
+def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int) -> Check:
+    """Why an arrival's links were left out (#527): `bad_link` when the cache contradicts them already, or
+    no sync can settle them; `no_transaction` while the next sync still can, as for a spend.
+    - `bad_link`: one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in
+      more than one block (only BIP30's duplicates are, so the cache is damaged); a copy, whole or not,
+      whose outputs or block time contradict the links (`_coins`), or whose output a link claims more
+      sats of than it holds; a placed whole copy or coinbase
+      (a traced spend's, `_place`, since its outputs hold that spend's lots).
+    - `no_transaction`: the transaction isn't cached yet, or its copy isn't whole (nor a coinbase) yet,
+      or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or the
+      node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
+      wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
+      is traced: if its wallet stays out of tracing, the link may stand, so it waits."""
+    txid = held[0].link.txid if held else None
+    if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
+        return "bad_link"
+    copies = chain.txs.get(txid, ())
+    if not copies:
+        return "no_transaction"  # the next sync caches it
+    if len(copies) != 1 or _coins(e, wallet, held, copies[0], chain.owners) is None:
+        return "bad_link"
+    if any(h.link.sats > copies[0].outputs[h.link.vout].sats for h in held):  # vouts checked by `_coins`
+        return "bad_link"  # over its output's value, which the engine would block (ADR 0041 §1)
+    if not (copies[0].whole or copies[0].coinbase):
+        return "no_transaction"  # the next sync completes it
+    return "bad_link" if txid in chain.places else "no_transaction"  # else the next sync places it
 
 
 def _linked(chain: Chain, txid: str) -> Tx | None:
@@ -518,7 +550,9 @@ def traced_wallets(
         # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
         checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
         if tx is None or checked is None:
-            unchecked.append(Unchecked(event_id, "bad_link"))
+            # a link the next sync can still settle says so, as a spend does, so a correct link isn't
+            # taken for a wrong one (#527)
+            unchecked.append(Unchecked(event_id, _link_block(chain, held, e, wallet)))
             continue
         arrivals[event_id] = (tx, held, checked)
     same = _identical({i: (tx, held) for i, (tx, held, _) in arrivals.items()}, by_id)

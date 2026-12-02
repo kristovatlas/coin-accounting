@@ -730,7 +730,8 @@ def test_a_link_the_chain_doesnt_bear_out_is_left_out_and_blocks_adr0041(
     run = ledger.run()
     (bought,) = [e for e in run.inputs if isinstance(e, Acquisition)]
     assert bought.coins == ()
-    assert Unchecked(buy, "bad_link") in run.unchecked
+    # a sync can still cache a missing transaction; the others contradict the cached copy (#527)
+    assert Unchecked(buy, "no_transaction" if fault == "not_cached" else "bad_link") in run.unchecked
     assert (str(spend), "uncovered") in [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)]
 
 
@@ -1165,10 +1166,22 @@ def test_a_link_to_a_coinbase_whose_position_isnt_known_yet_blocks_372(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
     """A coinbase has no inputs to vouch for its copy, so it counts only once its place is known, and
-    checked to be its block's first (ADR 0046 §5): until the next sync fetches it, the link blocks."""
+    checked to be its block's first (ADR 0046 §5): until the next sync fetches it, the link blocks, as a
+    spend waiting for its position does (`no_transaction`, #527)."""
     conn, ledger = db
     mined(conn, chain, 100, BOUGHT, positioned=False)
     mined_id = income(conn, chain)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "no_transaction"),)
+
+
+def test_a_late_income_linked_to_an_unplaced_coinbase_is_a_bad_link_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A coinbase's copy shows its block time before a sync places it: an income recorded more than two
+    hours later contradicts it now, so it is `bad_link`, not waiting for the sync (#527, ADR 0041 §1)."""
+    conn, ledger = db
+    mined(conn, chain, 100, BOUGHT, positioned=False)
+    mined_id = income(conn, chain, at=BOUGHT + ALLOWED + timedelta(seconds=1))
     assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
 
 
@@ -1184,11 +1197,23 @@ def test_a_link_to_a_bip30_duplicate_coinbase_blocks_t208(
     assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
 
 
-def test_a_link_to_a_copy_that_isnt_whole_or_a_coinbase_still_blocks_372(
-    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+@pytest.mark.parametrize("txid", sorted(BIP30_OVERWRITTEN))
+def test_a_link_to_a_bip30_duplicate_coinbase_is_wrong_even_before_its_position_is_known_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, txid: str
 ) -> None:
-    """Only a coinbase is taken without its inputs' spent outputs: any other copy missing one is
-    `bad_link` until the sync completes it."""
+    """A sync can't settle a link to a BIP30 duplicate txid, so it isn't reported as waiting for one."""
+    conn, ledger = db
+    mined(conn, chain, 100, BOUGHT, positioned=False, txid=txid)
+    mined_id = income(conn, chain, txid=txid)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
+
+
+@pytest.mark.parametrize("positioned", [True, False])
+def test_a_link_to_a_copy_that_isnt_whole_or_a_coinbase_still_blocks_372(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, positioned: bool
+) -> None:
+    """Only a coinbase is taken without its inputs' spent outputs: any other copy missing one blocks
+    until the sync completes it, as waiting for it (`no_transaction`, #527), placed or not."""
     conn, ledger = db
     partial = Tx(
         h(1),
@@ -1200,9 +1225,10 @@ def test_a_link_to_a_copy_that_isnt_whole_or_a_coinbase_still_blocks_372(
     )
     assert not partial.coinbase and not partial.whole
     cc.put_tx(conn, partial, 100, chain.tip)
-    cc.put_position(conn, h(1), h(10_100), 1, chain.tip)
+    if positioned:
+        cc.put_position(conn, h(1), h(10_100), 1, chain.tip)
     mined_id = income(conn, chain)
-    assert ledger.run().unchecked == (Unchecked(mined_id, "bad_link"),)
+    assert ledger.run().unchecked == (Unchecked(mined_id, "no_transaction"),)
 
 
 def test_a_link_to_a_traced_spends_output_is_left_out_and_blocks_adr0041(
@@ -1793,6 +1819,106 @@ def test_an_arrival_recorded_after_the_spend_of_its_coin_moves_before_it_adr0046
     ids = [e.id for e in run.inputs]
     assert ids.index(str(arrival)) < ids.index(w.id)
     assert [a.lot for a in run.result.allocations] == [str(arrival)]
+
+
+def test_a_link_to_a_whole_copy_whose_position_isnt_known_yet_blocks_524(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A whole copy cached before a sync fetched its position can't be ordered against the wallet's other
+    transactions, so its arrival blocks until the next sync places it (ADR 0046 §5, #524), as a spend or
+    a coinbase does, rather than running at its recorded time. It blocks as `no_transaction`, the remedy
+    being a sync, not a changed link (#527). Once placed, it reaches the engine with its coin (#528)."""
+    conn, ledger = db
+    chain.tx(
+        h(1),
+        140,
+        SPENT - timedelta(minutes=30),
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),),
+        (TxOut(1_000, WALLET_SCRIPT, KEYHASH), TxOut(3_900, STRANGER, KEYHASH)),
+        position=-1,
+    )
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    assert ledger.run().unchecked == (Unchecked(arrival, "no_transaction"),)
+    cc.put_position(conn, h(1), h(10_140), 1, chain.tip)
+    run = ledger.run()
+    assert run.unchecked == ()
+    [acq] = [e for e in run.inputs if isinstance(e, Acquisition) and e.id == str(arrival)]
+    assert acq.coins == (Coin(f"{h(1)}:0", 1_000, 1_000),)  # traced: its lot is on the coin
+    # recorded after its coin's block time, it is moved to just before its coin's transaction (ADR 0046
+    # §3, #528): it now runs before an exchange buy recorded between the two, which it ran after unmoved
+    exchange = ac.add_entity(conn, "Some exchange", "exchange")
+    x = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=exchange)
+    between = ev.add_event(conn, ev.Event("buy", x, SPENT - timedelta(minutes=10), 500, D("5.00")), at=AT)
+    ids = [e.id for e in ledger.run().inputs if isinstance(e, Acquisition)]
+    assert ids.index(str(arrival)) < ids.index(str(between))
+
+
+def test_a_link_whose_event_names_another_txid_is_a_bad_link_before_it_is_cached_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The event naming another transaction than its link's contradicts the link with nothing cached: no
+    sync settles it, so it is `bad_link` at once (#527), not waiting for a sync."""
+    conn, ledger = db
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 1_000, D("10.00"), txid=h(7)), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
+
+
+def test_a_link_to_a_txid_cached_in_two_blocks_is_a_bad_link_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Two cached copies of one txid (cache damage: only BIP30's duplicates are cached twice) can't say
+    which coin a link means, and a sync doesn't settle that, so the link is `bad_link`, not waiting
+    (#527)."""
+    conn, ledger = db
+    for height in (140, 141):
+        chain.tx(
+            h(1),
+            height,
+            SPENT - timedelta(minutes=30),
+            ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),),
+            (TxOut(1_000, WALLET_SCRIPT, KEYHASH),),
+            position=-1,
+        )
+    assert len(cc.cached_txs(conn, h(1))) == 2
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
+
+
+@pytest.mark.parametrize("whole", [True, False])
+@pytest.mark.parametrize("fault", ["a_strangers_output", "late", "another_txid", "over_value"])
+def test_a_link_an_unplaced_copy_already_contradicts_is_a_bad_link_527(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain, fault: str, whole: bool
+) -> None:
+    """A copy shows the link's output, its txid and its block time before a sync completes or places
+    it: a link it contradicts is wrong now, not waiting for that sync, so it blocks as `bad_link`
+    (#527)."""
+    conn, ledger = db
+    output = TxOut(1_000, STRANGER if fault == "a_strangers_output" else WALLET_SCRIPT, KEYHASH)
+    when = SPENT - timedelta(minutes=30)
+    if whole:
+        chain.tx(
+            h(1), 140, when, ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),), (output,), position=-1
+        )
+    else:  # its input's spent output not fetched yet
+        partial = Tx(
+            h(1),
+            h(10_140),
+            Chain.TIP_HEIGHT - 140 + 1,
+            int(when.timestamp()),
+            (TxIn(Outpoint(h(99), 0), 0),),
+            (output,),
+        )
+        assert not partial.whole
+        cc.put_tx(conn, partial, 140, chain.tip)
+    at = SPENT + ALLOWED if fault == "late" else SPENT
+    txid = h(7) if fault == "another_txid" else None
+    sats = 1_500 if fault == "over_value" else 1_000  # the output holds 1,000
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, at, sats, D("10.00"), txid=txid), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, sats), at=AT)
+    assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
 
 
 def test_a_date_change_is_judged_in_the_users_zone_adr0046(
