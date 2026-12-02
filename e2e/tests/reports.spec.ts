@@ -109,7 +109,7 @@ test("a year whose sale has no lots is blocked, and still shows its envelope and
       sats: 40_000,
       usd: "30.00",
     });
-    // bitcoin bought before the 2017 Bitcoin Cash fork, in another account (the sale stays without lots)
+    // bitcoin bought before 2017's forks, in another account (the sale stays without lots)
     const old = await post(page, "/api/tax-accounts", { name: "Old broker", kind: "custodial", entity_id: exchange });
     await post(page, "/api/events", { kind: "buy", account: old, at: "2016-05-01T10:00:00Z", sats: 1_000, usd: "5.00" });
     await load();
@@ -123,9 +123,10 @@ test("a year whose sale has no lots is blocked, and still shows its envelope and
     await expect(report.locator(".envelope-unsupported li").filter({ hasText: "state taxes" })).toHaveCount(1);
     // the data suggests forked coins may apply, and a blocked report says so too (T-507)
     await expect(report.locator(".report-suggested li")).toHaveText([
-      "Some of your bitcoin was acquired on or before 2017-08-01, when Bitcoin Cash split from bitcoin, so " +
-        "you may have received forked or airdropped coins (Bitcoin Cash, and later Bitcoin SV, Bitcoin Gold " +
-        "and others). They aren't supported: income from them and their sales aren't in these reports.",
+      "Some of your bitcoin was acquired on or before 2018-02-28. If you still held it during the forks of " +
+        "2017 and early 2018 (Bitcoin Cash on 2017-08-01, Bitcoin Gold on 2017-10-24, and others), you may have " +
+        "received forked or airdropped coins, Bitcoin SV among them through Bitcoin Cash. They aren't " +
+        "supported: any income from receiving them, and their sales, aren't in these reports.",
     ]);
     await expect(report.locator(".report-position-late")).toContainText(
       "ADR 0040: a late lot choice is judged against a full replay",
