@@ -455,10 +455,23 @@ export type AccountSetting = {
   automatic: boolean;
   issues_1099da: boolean;
 };
+/** A coin tracing record changed after the chain had settled what it changes (ADR 0041 §5, as ADR 0050
+ * amends it): a link removed or entered again after its output was spent, or a later tracking start set
+ * or changed after a coin it classifies arrived. A record's first entry is never one. */
+export type AfterTheFact = {
+  log: number;
+  at: string;
+  kind: "link" | "tracking_start";
+  subject: string; // the output (txid:vout), or the account's id
+  txid: string; // the spend, or the first coin it classifies
+  coin_at: string; // that transaction's block time
+};
+
 /** What every report carries, blocked or not (PLAN §8, T-503, T-507), with the stale warnings (T-508). */
 export type Envelope = {
   stale: StaleWarning[];
   automatic: number[];
+  after_the_fact: AfterTheFact[];
   app_version: string;
   ruleset: string;
   settings: { time_zone: string; confirmations: number; accounts: AccountSetting[] };
@@ -595,6 +608,12 @@ export type Movement = {
   moves: Part[];
   created: { lot: string; acquired: string; sats: number; basis: string; unknown_basis: boolean }[];
   draws: { lot: string; sats: number; outpoint: string }[]; // a received coin's pool draws (ADR 0041 §4)
+  // where a consolidation's or a wallet gift's fee basis went (ADR 0043): `basis` is what went to `onto`
+  // (the lower of a gift lot's two where it joins another lot); `onto` null where it isn't recovered (a
+  // gift's; an untraceable consolidation's with no lot left only behind a block, which builds no trail);
+  // `kept` where it stays with the fee's own lot (`onto` is the lot, or the fragment this transaction
+  // split off from it), as the engine records it, not read from the lots' names
+  fees: { lot: string; sats: number; basis: string; loss_basis: string | null; onto: string | null; kept: boolean }[];
   method: string | null;
   late: Late | null;
   stale: boolean;
