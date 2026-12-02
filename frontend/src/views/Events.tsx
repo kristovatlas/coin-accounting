@@ -34,6 +34,7 @@ const KINDS: { kind: EventKind; label: string }[] = [
 const MOVEMENTS: EventKind[] = ["deposit", "withdrawal", "self_transfer"];
 const NO_USD: EventKind[] = [...MOVEMENTS, "gift_out"]; // a gift given's proceeds are 0.00
 const USD = /^-?\d{1,15}(\.\d{1,2})?$/; // the API's USD text: exact cents
+const TXID = /^[0-9a-f]{64}$/;
 const FEE: EventKind[] = [...MOVEMENTS, "buy"]; // a BTC fee on a sale, spend or gift isn't supported yet
 // From 2027 a broker must have the choice (ADR 0008). The tax date is in the user's zone, which this
 // view doesn't read yet (#316), so the reminder starts at 2027 in the earliest zone, UTC+14, erring
@@ -73,6 +74,8 @@ export function Events({ session }: { session: string }) {
   const [usd, setUsd] = useState("");
   const [fee, setFee] = useState("");
   const [note, setNote] = useState("");
+  const [txid, setTxid] = useState("");
+  const [valuationSource, setValuationSource] = useState("");
   const [fmv, setFmv] = useState("");
   const [donorDate, setDonorDate] = useState("");
   const [alwaysLong, setAlwaysLong] = useState(false);
@@ -131,6 +134,14 @@ export function Events({ session }: { session: string }) {
     if (!NO_USD.includes(kind) && kind !== "gift_in" && usd.trim() === "") return setError("Enter the USD amount.");
     if (kind === "gift_in" && (!USD.test(fmv.trim()) || donorDate === ""))
       return setError("Enter the gift's USD value and when the donor acquired it.");
+    // the on-chain transaction the event was, if any: every event leaving a coin-traced wallet (a sale, spend,
+    // gift given, deposit or self-transfer) must name it, so its lots follow the coins (ADR 0041)
+    const tx = txid.trim().toLowerCase();
+    if (tx !== "" && !TXID.test(tx)) return setError("A transaction id is 64 hex characters.");
+    // sent only with a kind that has a USD amount; a hidden one left from another kind is ignored
+    const source = NO_USD.includes(kind) ? "" : valuationSource.trim();
+    // the API counts characters, not UTF-16 units
+    if ([...source].length > 200) return setError("Keep the valuation source to 200 characters or fewer.");
     const event: EventInput = {
       kind,
       account: Number(account),
@@ -140,6 +151,8 @@ export function Events({ session }: { session: string }) {
       to: MOVEMENTS.includes(kind) ? Number(to) : null,
       fee_sats: feeSats,
       note: note.trim() === "" ? null : note.trim(),
+      txid: tx === "" ? null : tx,
+      valuation_source: source === "" ? null : source,
       // a gift received's USD amount is the donor's basis; empty means unknown, which blocks reports
       ...(kind === "gift_in" ? { fmv: fmv.trim(), donor_acquired: donorDate, donor_always_long: alwaysLong } : {}),
       // a withdrawal of sats its account has no lots for names their basis and date (PLAN §7)
@@ -152,6 +165,8 @@ export function Events({ session }: { session: string }) {
       setUsd("");
       setFee("");
       setNote("");
+      setTxid("");
+      setValuationSource("");
       setFmv("");
       setDonorDate("");
       setAlwaysLong(false);
@@ -273,6 +288,26 @@ export function Events({ session }: { session: string }) {
         {FEE.includes(kind) && (
           <input autoComplete="off" id="event-fee" aria-label="Fee (BTC)" placeholder="Fee (BTC)" value={fee} onChange={(e) => setFee(e.target.value)} />
         )}
+        {!NO_USD.includes(kind) && (
+          <input
+            autoComplete="off"
+            id="event-valuation-source"
+            spellCheck={false}
+            aria-label={kind === "gift_in" ? "Source of the USD value at the gift (optional)" : "Where the USD value comes from (optional)"}
+            placeholder={kind === "gift_in" ? "Source of the value at the gift (optional)" : "USD value's source (optional)"}
+            value={valuationSource}
+            onChange={(e) => setValuationSource(e.target.value)}
+          />
+        )}
+        <input
+          autoComplete="off"
+          id="event-txid"
+          spellCheck={false}
+          aria-label="Transaction id, if on-chain (optional)"
+          placeholder="Transaction id (optional)"
+          value={txid}
+          onChange={(e) => setTxid(e.target.value)}
+        />
         <input autoComplete="off" id="event-note" aria-label="Note" placeholder="Note" value={note} onChange={(e) => setNote(e.target.value)} />
         <button id="event-add" type="button" disabled={busy || account === ""} onClick={() => void onAdd()}>
           Add
@@ -289,6 +324,7 @@ export function Events({ session }: { session: string }) {
             <th>BTC</th>
             <th>USD</th>
             <th>Lots chosen</th>
+            <th>Transaction</th>
             <th />
           </tr>
         </thead>
@@ -308,6 +344,7 @@ export function Events({ session }: { session: string }) {
                 {e.choices.map((c) => `${c.lot} ${btc(c.sats)}`).join(", ")}
                 {e.identified_at !== null ? ` (chosen ${e.identified_at})` : ""}
               </td>
+              <td className="txid">{e.txid ?? ""}</td>
               <td>
                 {CHOOSES.includes(e.kind) && !selectsItself(e.account) && e.missing_basis === null && (
                   <button type="button" className="choose" disabled={busy} onClick={() => openChoice(e)}>
