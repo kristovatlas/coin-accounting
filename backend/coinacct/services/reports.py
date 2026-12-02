@@ -235,6 +235,9 @@ class Report[T]:
     app_version: str = APP_VERSION
     ruleset: str = RULESET  # the built report's; a blocked one's every supported year's (`_report`)
     unsupported: tuple[str, ...] = UNSUPPORTED
+    # whether coin-traced wallets were checked against the mempool (#475, T-207: not offline): beside the
+    # hash, not in it; False unless set (fails closed)
+    mempool_checked: bool = False
 
 
 class _Ruled(Protocol):
@@ -518,4 +521,12 @@ class Reports:
             raise ImportRefused(HASH_REFUSED) from None
         # one rule set covers every supported year, so a blocked report carries that one (T-503)
         ruleset = RULESET if isinstance(built, Blocked) else built.ruleset
-        return Report(built, _stale(run), run.automatic, settings(run), digest, ruleset=ruleset)
+        return Report(
+            built,
+            _stale(run),
+            run.automatic,
+            settings(run),
+            digest,
+            ruleset=ruleset,
+            mempool_checked=run.mempool_checked,
+        )

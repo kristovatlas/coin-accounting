@@ -493,6 +493,7 @@ def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
         ("input_hash_format", str(out.input_hash_format)),
         ("time_zone", out.settings.time_zone),
         ("confirmations", str(out.settings.confirmations)),
+        ("mempool_checked", _yes(out.mempool_checked)),  # #475, T-207: no, offline
     ]
     for a in out.settings.accounts:
         fields.append(

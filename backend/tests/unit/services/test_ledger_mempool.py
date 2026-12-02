@@ -14,6 +14,7 @@ import pytest
 from coinacct.chain.mempool import UNKNOWN, MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint
 from coinacct.services.ledger import Ledger, Run, UncheckedCoin, UncheckedWallet
+from coinacct.services.reports import input_hash
 from coinacct.storage import accounts as ac
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
@@ -156,3 +157,14 @@ def test_the_view_is_read_before_the_snapshot_t207(data: Data) -> None:
 
     Ledger(opened, view).run()
     assert order == ["view", "snapshot"]
+
+
+def test_a_run_says_whether_unconfirmed_transactions_were_checked_475(data: Data) -> None:
+    """T-207: offline (no chain jobs, so no view) nothing unconfirmed can block, and the run says the
+    check was skipped; online it was made, even before a pass (`UNKNOWN` blocks every traced wallet). It
+    changes no figure, so it isn't in the input hash (T-503)."""
+    chain = Chain(data[0])
+    chain.bought()
+    offline, online, unknown = run_with(data, None), run_with(data, at_tip(chain)), run_with(data, UNKNOWN)
+    assert (offline.mempool_checked, online.mempool_checked, unknown.mempool_checked) == (False, True, True)
+    assert input_hash(offline) == input_hash(online)
