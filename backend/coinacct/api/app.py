@@ -33,12 +33,12 @@ Routes:
   set or cleared, is a 422 refusal, as is any other, with a fixed message that never repeats the input
   (T-403); a busy DB 503. A SQLite error is never a 500: busy is 503, anything else a fixed 422.
 - Ledger (bearer; PLAN §7, ADR 0021 §1, T-507, T-508), through `services.ledger.Ledger`:
-  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and
-  each move's, the lots held, the late choices with the standing method's figures, what blocks a
-  report (the ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which
-  stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
-  coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
-  busy DB 503.
+  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and each
+  move's, the lots held, the late choices with the standing method's figures, what blocks a report (the
+  ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which stored choices weren't
+  used (automatic mode's, stale ones, to warn about, and wallet spends', whose coins identify the lots, unless
+  the engine blocks the spend: then FIFO's, provisionally). A refusal is a 422 with a fixed message naming at
+  most the event's id, a busy DB 503.
 - Report exports (bearer; PLAN §8, M7, ADR 0045, T-702, T-108), through `services.exports`: `POST
   /api/exports/<report>` with `{"year": "YYYY"}` (or `{"as_of": "YYYY-MM-DD"}` for holdings) and
   `"format": "csv"` (any report) or `"json"` (the audit trail) writes the report under
@@ -51,7 +51,9 @@ Routes:
   `services.reports.Reports`, each from one ledger run: `GET /api/reports/8949?year=YYYY` (Form 8949's
   rows and box totals), `/api/reports/income?year=YYYY`, `/api/reports/summary?year=YYYY` (realized
   short- and long-term totals), `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
-  date, without a price) and `/api/reports/audit-trail?year=YYYY` (the year's events in the engine's
+  date, or `as_of=today` in the time zone tax dates are taken in, without a price, and each traced
+  coin's lots with their share of the basis: `coins`) and `/api/reports/audit-trail?year=YYYY` (the
+  year's events in the engine's
   order, each with its lot movements: allocations and fee carries, gifts, moved parts, a created lot,
   how its lots were chosen (FIFO by the account's standing order or by default), whether late, stale
   (with the dropped choice) or set aside by automatic mode, and its txid; and what the engine doesn't
@@ -98,9 +100,10 @@ Routes:
   like a CoinJoin, which count as mixing (`detected_mixes`); the owned scripts not scanned through `as_of`
   (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
   those naming no transaction; the user's holding overrides (`overrides`) and the links their removals
-  kept off (`suppressed`, T-511); and the fields it doesn't have yet (`not_yet`: basis and holding
-  period, #293). `POST /api/tags/doxx-override` stores the user's answer whether an identity-knowing
-  owner can link one of their coins (`present`), withdrawing a holding one with the other answer;
+  kept off (`suppressed`, T-511). Each coin's basis and holding period come from the holdings report's
+  `coins`, which the sell planner view joins by outpoint. `POST /api/tags/doxx-override` stores the
+  user's answer whether an identity-knowing owner can link one of their coins (`present`), withdrawing a
+  holding one with the other answer;
   `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
   is logged).
   `GET /api/block-times` lists the user's block time overrides that hold; `POST /api/block-times` sets
@@ -997,7 +1000,8 @@ def _untraced(item: Any) -> dict[str, Any]:
     """A coin-tracing block (ADR 0041, ADR 0046): the ledger's own checks', or the engine's."""
     if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
         found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
-        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
+        # the other stored event a chain-order block (ADR 0046 §1) or an over-filling `bad_link` (#534) names
+        if item.other is not None:
             found["other"] = item.other
         if item.other_txid is not None:  # or a date block the received transaction that pushed it
             found["other_txid"] = item.other_txid
@@ -1085,7 +1089,11 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
     return {
         "automatic": list(run.automatic),
         "stale": list(run.stale),
-        "traced": list(run.traced),  # wallet spends whose stored choice wasn't used: the coins decide
+        # wallet spends whose stored choice wasn't used: the coins decide, unless the engine blocked the
+        # transaction (then it is in `blocking` too, and figured by FIFO provisionally); one the ledger's
+        # `unconfirmed` check, or `other_method` on a self-transfer into an untraced wallet, blocks is in
+        # `blocking` too, its lots still the coins' unless the engine blocks it as well (`Run.traced`)
+        "traced": list(run.traced),
         "allocations": [_part(a) for a in r.allocations],
         "gifts": [_part(g) for g in r.gifts],
         "moves": [_part(m) for m in r.moves],
@@ -1186,6 +1194,21 @@ def _report_body(report: Any) -> dict[str, Any]:
                 }
                 for h in report.rows
             ],
+            # each lot's part on each coin a coin-traced wallet holds: what a sale of the coin would take
+            # (ADR 0041), for the sell planner
+            "coins": [
+                {
+                    "outpoint": c.outpoint,
+                    "lot": c.lot,
+                    "sats": c.sats,
+                    "basis": _usd(c.basis),
+                    "loss_basis": _maybe_usd(c.loss_basis),
+                    "acquired": c.acquired.isoformat(),
+                    "long_term": c.long_term,
+                    "loss_long_term": c.loss_long_term,
+                }
+                for c in report.coins
+            ],
         }
     if isinstance(report, report_service.AuditTrail):
         # the ledger passes no opening allocations yet (#293), so the engine makes no replaced lots or
@@ -1230,6 +1253,19 @@ def _movement(m: Any) -> dict[str, Any]:
         "created": [_lot(lot) for lot in m.created],  # a lot made for a withdrawal's unrecorded sats
         # a received coin's draws from its wallet's pool, onto that coin (ADR 0041 §4)
         "draws": [{"lot": d.lot, "sats": d.sats, "outpoint": d.outpoint} for d in m.draws],
+        # where a consolidation's or a wallet gift's fee basis went (ADR 0043): onto a lot (the fee's
+        # own where it stays with it), or null where it isn't recovered (a gift's, `FeeBasis`)
+        "fees": [
+            {
+                "lot": f.lot,
+                "sats": f.sats,
+                "basis": str(f.basis),
+                "loss_basis": None if f.loss_basis is None else str(f.loss_basis),
+                "onto": f.onto,
+                "kept": f.kept,
+            }
+            for f in m.fees
+        ],
         "method": m.method,
         "late": None if m.late is None else _late(m.late),
         "stale": m.stale,  # the user's choice went stale and FIFO was taken (ADR 0044)
@@ -1327,6 +1363,18 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
             for s in out.stale
         ],
         "automatic": list(out.automatic),
+        # coin tracing records entered after the chain had settled what they change (ADR 0041 §5)
+        "after_the_fact": [
+            {
+                "log": m.log,
+                "at": m.at,
+                "kind": m.kind,
+                "subject": m.subject,
+                "txid": m.txid,
+                "coin_at": m.coin_at.isoformat(),
+            }
+            for m in out.after_the_fact
+        ],
         # the envelope (PLAN §8, T-503, T-507): from the same ledger run as the figures
         "app_version": out.app_version,
         "ruleset": out.ruleset,
@@ -1385,6 +1433,9 @@ def _report_routes(app: FastAPI, reports: report_service.Reports, authenticated:
 
     @app.get("/api/reports/holdings", dependencies=authenticated)
     def holdings(as_of: Annotated[str, Query(max_length=16)]) -> dict[str, Any]:
+        # "today": the date in the time zone tax dates are taken in, which the report names (the planner)
+        if as_of == "today":
+            return _report_json(reports.holdings_today())
         return _report_json(reports.holdings(_as_of(as_of)))
 
 
@@ -1636,7 +1687,6 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
         "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
         "unmatched_events": list(plan.unmatched),
         "withdrawals_without_txid": list(plan.withdrawals_without_txid),
-        "not_yet": [{"field": name, "issue": 293} for name in doxx_service.NOT_YET],
     }
 
 
