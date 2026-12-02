@@ -51,7 +51,9 @@ Routes:
   `services.reports.Reports`, each from one ledger run: `GET /api/reports/8949?year=YYYY` (Form 8949's
   rows and box totals), `/api/reports/income?year=YYYY`, `/api/reports/summary?year=YYYY` (realized
   short- and long-term totals), `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
-  date, without a price) and `/api/reports/audit-trail?year=YYYY` (the year's events in the engine's
+  date, or `as_of=today` in the time zone tax dates are taken in, without a price, and each traced
+  coin's lots with their share of the basis: `coins`) and `/api/reports/audit-trail?year=YYYY` (the
+  year's events in the engine's
   order, each with its lot movements: allocations and fee carries, gifts, moved parts, a created lot,
   how its lots were chosen (FIFO by the account's standing order or by default), whether late, stale
   (with the dropped choice) or set aside by automatic mode, and its txid; and what the engine doesn't
@@ -98,9 +100,10 @@ Routes:
   like a CoinJoin, which count as mixing (`detected_mixes`); the owned scripts not scanned through `as_of`
   (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
   those naming no transaction; the user's holding overrides (`overrides`) and the links their removals
-  kept off (`suppressed`, T-511); and the fields it doesn't have yet (`not_yet`: basis and holding
-  period, #293). `POST /api/tags/doxx-override` stores the user's answer whether an identity-knowing
-  owner can link one of their coins (`present`), withdrawing a holding one with the other answer;
+  kept off (`suppressed`, T-511). Each coin's basis and holding period come from the holdings report's
+  `coins`, which the sell planner view joins by outpoint. `POST /api/tags/doxx-override` stores the
+  user's answer whether an identity-knowing owner can link one of their coins (`present`), withdrawing a
+  holding one with the other answer;
   `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
   is logged).
   `GET /api/block-times` lists the user's block time overrides that hold; `POST /api/block-times` sets
@@ -1191,6 +1194,21 @@ def _report_body(report: Any) -> dict[str, Any]:
                 }
                 for h in report.rows
             ],
+            # each lot's part on each coin a coin-traced wallet holds: what a sale of the coin would take
+            # (ADR 0041), for the sell planner
+            "coins": [
+                {
+                    "outpoint": c.outpoint,
+                    "lot": c.lot,
+                    "sats": c.sats,
+                    "basis": _usd(c.basis),
+                    "loss_basis": _maybe_usd(c.loss_basis),
+                    "acquired": c.acquired.isoformat(),
+                    "long_term": c.long_term,
+                    "loss_long_term": c.loss_long_term,
+                }
+                for c in report.coins
+            ],
         }
     if isinstance(report, report_service.AuditTrail):
         # the ledger passes no opening allocations yet (#293), so the engine makes no replaced lots or
@@ -1415,6 +1433,9 @@ def _report_routes(app: FastAPI, reports: report_service.Reports, authenticated:
 
     @app.get("/api/reports/holdings", dependencies=authenticated)
     def holdings(as_of: Annotated[str, Query(max_length=16)]) -> dict[str, Any]:
+        # "today": the date in the time zone tax dates are taken in, which the report names (the planner)
+        if as_of == "today":
+            return _report_json(reports.holdings_today())
         return _report_json(reports.holdings(_as_of(as_of)))
 
 
@@ -1666,7 +1687,6 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
         "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
         "unmatched_events": list(plan.unmatched),
         "withdrawals_without_txid": list(plan.withdrawals_without_txid),
-        "not_yet": [{"field": name, "issue": 293} for name in doxx_service.NOT_YET],
     }
 
 

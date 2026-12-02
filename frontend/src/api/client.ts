@@ -430,7 +430,6 @@ export type Plan = {
   incomplete: string[]; // script hex
   unmatched_events: number[];
   withdrawals_without_txid: number[];
-  not_yet: { field: string; issue: number }[];
   overrides: DoxxOverride[]; // the user's, holding (ADR 0010: manual overrides persist)
   suppressed: (Point & { link: DoxxLink })[]; // the coin, and a link the user's removals kept off it (T-511)
 };
@@ -570,6 +569,18 @@ export type HoldingsReport = {
     long_term: boolean;
     loss_long_term: boolean | null;
   }[];
+  /** Each lot's part on each coin a coin-traced wallet holds, with its share of the lot's bases (ADR 0041). */
+  coins: HeldCoin[];
+};
+export type HeldCoin = {
+  outpoint: string; // txid:vout
+  lot: string;
+  sats: number;
+  basis: string;
+  loss_basis: string | null;
+  acquired: string;
+  long_term: boolean;
+  loss_long_term: boolean | null;
 };
 export type Pick = { lot: string; sats: number };
 export type Movement = {
@@ -628,8 +639,11 @@ export const getIncomeReport = (session: string, year: string) =>
 export const getSummaryReport = (session: string, year: string) =>
   call<Report<YearSummary>>(session, "GET", `/api/reports/summary?year=${encodeURIComponent(year)}`);
 /** The lots held on the tax year's last day, December 31. */
-export const getHoldingsReport = (session: string, year: string) =>
-  call<Report<HoldingsReport>>(session, "GET", `/api/reports/holdings?as_of=${encodeURIComponent(`${year}-12-31`)}`);
+const getHoldingsOn = (session: string, asOf: string) =>
+  call<Report<HoldingsReport>>(session, "GET", `/api/reports/holdings?as_of=${encodeURIComponent(asOf)}`);
+export const getHoldingsReport = (session: string, year: string) => getHoldingsOn(session, `${year}-12-31`);
+/** The holdings on today's date in the time zone tax dates are taken in; the report names the date. */
+export const getHoldingsToday = (session: string) => getHoldingsOn(session, "today");
 export const getAuditTrail = (session: string, year: string) =>
   call<Report<AuditTrail>>(session, "GET", `/api/reports/audit-trail?year=${encodeURIComponent(year)}`);
 
