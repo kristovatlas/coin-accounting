@@ -25,9 +25,11 @@ import {
   getHoldingsToday,
   getSellPlan,
   type HeldCoin,
+  type HoldingsReport,
   isBlocked,
   type Plan,
   type PlannedCoin,
+  type Report,
   type Point,
   setDoxxOverride,
   withdrawDoxxOverride,
@@ -63,7 +65,7 @@ type Held =
   | { on: string; coins: Map<string, HeldCoin[]>; warned: boolean }
   | { blocked: true }
   | { error: string }
-  | { changed: true };
+  | { changed: "data" | "read" }; // the two reads differ, or the first one failed (#585)
 
 const term = (long: boolean) => (long ? "long-term" : "short-term");
 
@@ -412,6 +414,7 @@ export function SellPlanner({ session }: { session: string }) {
         (e: unknown) => ({ error: message(e) }),
       );
     const before = await holdings();
+    if (mine !== loads.current) return; // a newer load asks for its own plan (#585)
     let p: Plan;
     try {
       p = await getSellPlan(session);
@@ -431,17 +434,36 @@ export function SellPlanner({ session }: { session: string }) {
     if (mine !== loads.current) return;
     let next: Held;
     try {
-      // a blocked reply has no date; one with figures has the date they're for
-      const dated = (r: object) => ("as_of" in r ? String(r.as_of) : null);
-      // a hash is 64 hex digits: a reply without one never counts as agreeing
-      const hash = (h: unknown) => (typeof h === "string" && /^[0-9a-f]{64}$/.test(h) ? h : null);
+      // a hash is 64 hex digits, and a reply with figures carries the day they're for (a blocked one has
+      // none): a reply of another shape is an error, never agreement (#585)
+      const dated = (r: Report<HoldingsReport>): unknown => ("as_of" in r ? r.as_of : null);
+      // a calendar day as text, YYYY-MM-DD, that is one (never another kind of value coerced to text), from
+      // year 1 on as the server's dates are
+      const day = (v: unknown) =>
+        typeof v === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(v) &&
+        !v.startsWith("0000") &&
+        !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) &&
+        new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
+      const shape = (r: Report<HoldingsReport>): string | null => {
+        const valid = typeof r === "object" && r !== null; // a body of another kind: the fixed text too
+        if (!valid || typeof r.input_hash !== "string" || !/^[0-9a-f]{64}$/.test(r.input_hash))
+          return "the holdings report carries no valid input hash";
+        // a date present is checked, null too; only a blocked reply may have none at all
+        if ("as_of" in r ? !day(r.as_of) : !isBlocked(r)) return "the holdings report carries no valid date";
+        return null;
+      };
+      // the second reply's shape first: a failed first read never hides a malformed second one
+      const wrong = "error" in after ? null : shape(after.ok);
+      let wrongBefore: string | null = null;
       if ("error" in after) next = { error: after.error };
-      else if ("error" in before) next = { changed: true }; // the first read failed, the second didn't
-      else if (hash(before.ok.input_hash) === null || hash(after.ok.input_hash) === null)
-        next = { error: "the holdings report carries no input hash" };
+      else if (wrong !== null) next = { error: wrong };
+      // the first read failed, the second didn't: blocked has nothing to match to the plan; else refresh
+      else if ("error" in before) next = isBlocked(after.ok) ? { blocked: true } : { changed: "read" };
+      else if ((wrongBefore = shape(before.ok)) !== null) next = { error: wrongBefore };
       // the date isn't in the hash: reads either side of midnight don't agree either
       else if (before.ok.input_hash !== after.ok.input_hash || dated(before.ok) !== dated(after.ok))
-        next = { changed: true };
+        next = { changed: "data" };
       else if (isBlocked(after.ok)) next = { blocked: true };
       else {
         const r = after.ok;
@@ -535,8 +557,9 @@ export function SellPlanner({ session }: { session: string }) {
           )}
           {held !== null && "changed" in held && (
             <p id="planner-basis-changed" className="planner-notice">
-              Basis and holding period aren&apos;t shown: your data changed while the plan loaded (a sync, most
-              likely, or the date). Refresh to see them.
+              {held.changed === "read"
+                ? "Basis and holding period aren't shown: the holdings couldn't be read before the plan loaded, so they can't be matched to it. Refresh to see them."
+                : "Basis and holding period aren't shown: your data changed while the plan loaded (a sync, most likely, or the date). Refresh to see them."}
             </p>
           )}
           {held !== null && "error" in held && (
