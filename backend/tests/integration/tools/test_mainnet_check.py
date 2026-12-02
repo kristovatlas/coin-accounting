@@ -13,6 +13,10 @@ import pytest
 from coinacct.rpc import RpcCallError, RpcTransportError
 from harness.mainnet_check import BUSY_ADDRESS, TEST_DESCRIPTOR, CheckError, Scanner, main, report
 
+INDEXES = {
+    name: {"synced": True, "best_block_height": 2_000}
+    for name in ("txindex", "basic block filter index", "txospenderindex")
+}
 BLOCK = {"tx": [{"vout": []}, {"vout": [{"scriptPubKey": {"address": "1Pub", "type": "pubkeyhash"}}]}]}
 
 
@@ -22,19 +26,23 @@ class Node:
     def __init__(self, chain: str = "main", **replies: Any) -> None:
         self.calls: list[tuple[str, Any]] = []
         self.replies: dict[str, Any] = {
-            "getblockchaininfo": {"chain": chain, "blocks": 2_000},
-            "getnetworkinfo": {"subversion": "/Satoshi:31.1.0/"},
+            "getblockchaininfo": {"chain": chain, "blocks": 2_000, "pruned": False},
+            "getnetworkinfo": {"version": 310_100, "subversion": "/Satoshi:31.1.0/"},
+            "getblockcount": 2_000,
             "getdescriptorinfo": lambda p: {
                 "descriptor": p[0] + "#chk",
                 "isrange": "*" in p[0],
                 "hasprivatekeys": "prv" in p[0],
             },
-            "getindexinfo": {"basic block filter index": {"synced": True, "best_block_height": 2_000}},
+            "getindexinfo": INDEXES,
             "getblockhash": "hash",
             "getblock": BLOCK,
             "scanblocks": {"completed": True, "relevant_blocks": ["b1", "b2"]},
             "getdescriptoractivity": {"activity": [{"blockhash": "b1"}]},
         } | {k.replace("_", ""): v for k, v in replies.items()}
+
+    def canary_refused(self) -> bool:
+        return True  # the app's whitelist is active
 
     def call(self, method: str, params: Sequence[Any] = ()) -> Any:
         self.calls.append((method, params))
@@ -91,16 +99,69 @@ def test_a_private_key_is_refused_before_it_reaches_the_node() -> None:
     assert not [c for c in node.calls if c[0] == "getdescriptorinfo"]
 
 
-def test_a_filter_index_short_of_the_stop_height_is_refused() -> None:
-    behind = {"basic block filter index": {"synced": False, "best_block_height": 1_500}}
-    with pytest.raises(CheckError, match="hasn't reached block 1900"):
-        _report(Node(get_index_info=behind))
-    with pytest.raises(CheckError, match="hasn't reached"):
-        _report(Node(get_index_info={}))
-    # synced, as Core says while it catches up a new tip, but short of the stop height
-    short = {"basic block filter index": {"synced": True, "best_block_height": 1_899}}
-    with pytest.raises(CheckError, match="hasn't reached block 1900"):
-        _report(Node(get_index_info=short))
+def _indexes(**changed: Any) -> dict[str, Any]:
+    return {k: v for k, v in (INDEXES | changed).items() if v is not None}
+
+
+@pytest.mark.parametrize(
+    ("replies", "problem"),
+    [
+        ({"get_network_info": {"version": 300_000, "subversion": "/Satoshi:30.0.0/"}}, "31.1 or newer"),
+        ({"get_blockchain_info": {"chain": "main", "blocks": 2_000, "pruned": True}}, "pruned"),
+        ({"get_index_info": _indexes(txospenderindex=None)}, "not enabled"),
+        (
+            {
+                "get_index_info": _indexes(
+                    **{"basic block filter index": {"synced": True, "best_block_height": 1_899}}
+                )
+            },
+            "isn't synced to the tip",
+        ),
+    ],
+)
+def test_a_node_the_app_wouldnt_accept_is_refused_before_any_scan(
+    replies: dict[str, Any], problem: str
+) -> None:
+    """ADR 0029's requirements, through the app's own checks (chain/node_checks.py)."""
+    node = Node(**replies)
+    with pytest.raises(CheckError, match=f"doesn't meet the app's requirements: .*{problem}"):
+        _report(node)
+    assert not [c for c in node.calls if c[0] == "scanblocks"]
+
+
+def test_a_node_whose_whitelist_isnt_active_is_refused() -> None:
+    node = Node()
+    node.canary_refused = lambda: False  # type: ignore[method-assign]
+    with pytest.raises(CheckError, match="rpcwhitelist isn't active"):
+        _report(node)
+
+
+def test_an_abort_reply_that_isnt_true_or_false_leaves_it_unknown_t212() -> None:
+    aborts: list[bool | None] = []
+    scanner = Scanner(Node(scanblocks=KeyboardInterrupt()), Node(scanblocks=None), lambda: 0.0, aborts)
+    with pytest.raises(KeyboardInterrupt):
+        scanner.scan("addr(x)", 0, 1)
+    assert aborts == [None]
+
+
+@pytest.mark.parametrize("entry", [{"blockhash": "elsewhere"}, {"txid": "t"}, "b1"])
+def test_an_activity_entry_for_a_block_not_asked_about_is_refused(entry: object) -> None:
+    with pytest.raises(CheckError, match="getdescriptoractivity returned a malformed reply"):
+        _report(Node(get_descriptor_activity={"activity": [entry]}))
+
+
+def test_an_ignored_sighup_stays_ignored(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+    """As under nohup: a closed terminal doesn't stop the check."""
+    original = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    request.addfinalizer(lambda: signal.signal(signal.SIGHUP, original))
+
+    def hangup(_params: Any) -> Any:
+        signal.raise_signal(signal.SIGHUP)
+        return {"completed": True, "relevant_blocks": ["b1", "b2"]}
+
+    connect = Connect(Node(scanblocks=hangup), Node())
+    assert main(["--config", _config(tmp_path), "--pick-height", "1000", "--pick", "1"], connect=connect) == 0
+    assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
 
 
 def test_on_mainnet_the_human_picks_the_block() -> None:
@@ -184,7 +245,7 @@ def test_the_descriptor_is_scanned_once_per_range_at_the_widest_window() -> None
 
 
 def test_the_header_prints_only_the_nodes_version() -> None:
-    node = Node(get_network_info={"subversion": "/Satoshi:31.1.0(my-node-name)/"})
+    node = Node(get_network_info={"version": 310_100, "subversion": "/Satoshi:31.1.0(my-node-name)/"})
     assert _report(node)[0] == "## Mainnet check: main, Bitcoin Core 31.1.0, tip 2000"
 
 
@@ -325,7 +386,7 @@ def test_a_scan_is_refused_when_the_chain_or_index_moves_under_it(change: str) -
 
     def indexinfo(_params: Any) -> Any:
         height = 1_800 if change == "index" and scans else 2_000
-        return {"basic block filter index": {"synced": True, "best_block_height": height}}
+        return _indexes(**{"basic block filter index": {"synced": True, "best_block_height": height}})
 
     node = Node(scanblocks=scan, get_block_hash=blockhash, get_index_info=indexinfo)
     with pytest.raises(CheckError, match="changed during a scan"):

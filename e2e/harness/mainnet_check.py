@@ -30,7 +30,6 @@ wrong shape is a one-line error.
 from __future__ import annotations
 
 import argparse
-import re
 import signal
 import sys
 import time
@@ -39,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from coinacct.chain.node_checks import NodeFacts, check_node
 from coinacct.config import parse
 from coinacct.domain.keys import has_private_material
 from coinacct.rpc import RpcCallError, RpcClient, RpcError, RpcTransportError
@@ -114,7 +114,9 @@ class Scanner:
         # Core answers false when no scan was running any more
         self.aborted.append(None)
         try:
-            self.aborted[-1] = self.abort_rpc.call("scanblocks", ["abort"]) is True
+            reply = self.abort_rpc.call("scanblocks", ["abort"])
+            # only Core's true or false says what happened; anything else leaves it unknown
+            self.aborted[-1] = reply if isinstance(reply, bool) else None
         except RpcError:
             pass
 
@@ -130,7 +132,12 @@ def activity(
         )
         if not isinstance(reply, dict) or not isinstance(reply.get("activity"), list):
             raise CheckError("getdescriptoractivity returned a malformed reply")
-        real.update(a["blockhash"] for a in reply["activity"] if isinstance(a, dict) and "blockhash" in a)
+        asked = set(blocks[i : i + ACTIVITY_BLOCKS])
+        for entry in reply["activity"]:
+            # an entry that isn't for a block asked about would skew the false positives
+            if not isinstance(entry, dict) or entry.get("blockhash") not in asked:
+                raise CheckError("getdescriptoractivity returned a malformed reply")
+            real.add(entry["blockhash"])
     return clock() - began, len(real)
 
 
@@ -209,6 +216,16 @@ def _still_covered(rpc: Any, stop: int, stop_hash: str) -> None:
         )
 
 
+def _accepted_node(rpc: Any) -> NodeFacts:
+    """The app's own node checks (ADR 0029: Core 31.1 or newer, unpruned, the three indexes synced,
+    the whitelist active), so the measurements come from a node the app accepts."""
+    checked = check_node(rpc, None, sync_attempts=1)  # refuse at once: the human waits for a sync
+    if checked.facts is None or not checked.ok:
+        problems = "; ".join(str(f) for f in checked.findings)
+        raise CheckError(f"the node doesn't meet the app's requirements: {problems}")
+    return checked.facts
+
+
 def report(  # noqa: PLR0913 - the client, the options and the clock
     rpc: Any,
     *,
@@ -228,11 +245,10 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     scanner = Scanner(
         rpc, abort_rpc if abort_rpc is not None else rpc, clock, aborts if aborts is not None else []
     )
-    info = rpc.call("getblockchaininfo")
-    chain, tip = info["chain"], int(info["blocks"])
-    # the version only: a node's -uacomment can add its own text to the subversion string
-    match = re.match(r"/Satoshi:([0-9.]+)", str(rpc.call("getnetworkinfo").get("subversion", "")))
-    version = f"Bitcoin Core {match.group(1)}" if match else "Bitcoin Core (version unknown)"
+    facts = _accepted_node(rpc)
+    chain, tip = facts.chain, facts.block_count
+    # the version number only: a node's -uacomment can add its own text to the subversion string
+    version = f"Bitcoin Core {facts.version // 10_000}.{facts.version // 100 % 100}.{facts.version % 100}"
     stop = tip - TIP_MARGIN
     if stop < 0:
         raise CheckError(f"the chain has {tip} blocks; it needs more than {TIP_MARGIN}")
@@ -372,7 +388,12 @@ def _aborted(aborts: list[bool | None]) -> str:
 def main(argv: Sequence[str] | None = None, connect: Callable[..., Any] = RpcClient) -> int:
     # closing the terminal, or kill, takes the same path as Ctrl-C, so a running scan is aborted;
     # the previous handlers come back on return
-    previous = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    # a signal already ignored (as nohup ignores SIGHUP) stays ignored
+    previous = {
+        sig: signal.signal(sig, _interrupt)
+        for sig in (signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(sig) is not signal.SIG_IGN
+    }
     try:
         return _main(argv, connect)
     finally:
