@@ -123,7 +123,7 @@ test("a year whose sale has no lots is blocked, and still shows its envelope and
     await expect(report.locator(".envelope-unsupported li").filter({ hasText: "state taxes" })).toHaveCount(1);
     // the data suggests forked coins may apply, and a blocked report says so too (T-507)
     await expect(report.locator(".report-suggested li")).toHaveText([
-      "Some of your bitcoin was acquired on or before 2018-02-28. If you still held it during the forks of " +
+      "Some of your bitcoin was acquired on or before 2018-03-01. If you still held it during the forks of " +
         "2017 and early 2018 (Bitcoin Cash on 2017-08-01, Bitcoin Gold on 2017-10-24, and others), you may have " +
         "received forked or airdropped coins, Bitcoin SV among them through Bitcoin Cash. They aren't " +
         "supported: any income from receiving them, and their sales, aren't in these reports.",

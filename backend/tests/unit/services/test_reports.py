@@ -837,7 +837,7 @@ def _received(on: date) -> list[engine.Event]:
     return [engine.Received("9", "1", on, NOON, "cd" * 32 + ":0", 1_000)]
 
 
-_GIFT = {"kind": "gift_in", "fmv": D("9.00"), "donor_acquired": date(2014, 1, 1)}
+_GIFT = {"kind": "gift_in", "fmv": D("12.00"), "donor_acquired": date(2014, 1, 1)}  # basis 10.00
 
 
 @pytest.mark.parametrize(
@@ -846,28 +846,35 @@ _GIFT = {"kind": "gift_in", "fmv": D("9.00"), "donor_acquired": date(2014, 1, 1)
         (_inputs(), ()),  # bought in 2025; the withdrawal's unrecorded sats from 2023
         (_event(0, on=date(2017, 8, 1)), (service.FORK_SUGGESTED,)),  # held at the Bitcoin Cash fork
         (_event(0, on=date(2017, 9, 1)), (service.FORK_SUGGESTED,)),  # after it, before Bitcoin Gold's
-        (_event(0, on=date(2018, 2, 28)), (service.FORK_SUGGESTED,)),  # the last fork day counts
-        (_event(0, on=date(2018, 3, 1)), ()),  # the day after
+        (_event(0, on=date(2018, 3, 1)), (service.FORK_SUGGESTED,)),  # the snapshot's day east of UTC
+        (_event(0, on=date(2018, 3, 2)), ()),  # the day after
         (_event(0, on=date(2016, 1, 1), kind="inherit"), (service.FORK_SUGGESTED,)),  # no gift: inherited
         (_event(2, missing_acquired=date(2016, 5, 1)), (service.FORK_SUGGESTED,)),
-        (_event(2, missing_acquired=date(2018, 3, 1)), ()),
+        (_event(2, missing_acquired=date(2018, 3, 2)), ()),
         (_received(date(2017, 1, 1)), (service.FORK_SUGGESTED,)),  # a coin from outside into a wallet
-        (_received(date(2018, 3, 1)), ()),
+        (_received(date(2018, 3, 2)), ()),
         (
             _event(0, **_GIFT),
             (service.GIFT_SUGGESTED,),
         ),  # received in 2025; the donor's 2014 date isn't the user's
         (_event(0, on=date(2015, 1, 1), **_GIFT), (service.FORK_SUGGESTED, service.GIFT_SUGGESTED)),
         (_opening(engine.OpeningLot(1, D("1"), date(2017, 7, 1))), (service.FORK_SUGGESTED,)),
-        (_opening(engine.OpeningLot(1, D("1"), date(2018, 3, 1))), ()),
+        (_opening(engine.OpeningLot(1, D("1"), date(2018, 3, 2))), ()),
         # a gift's opening lot: the donor bought it in 2016, the user got it in 2021
         (
             _opening(engine.OpeningLot(1, D("1"), date(2016, 1, 1), received=date(2021, 1, 1))),
             (service.GIFT_SUGGESTED,),
         ),
+        # worth less than the donor's basis at the gift: §1015(d)(6) gives no increase
+        (_event(0, **{**_GIFT, "fmv": D("10.00")}), ()),
+        (_event(0, **{**_GIFT, "basis": None}), (service.GIFT_SUGGESTED,)),  # unknown basis: may apply
         (
-            _opening(engine.OpeningLot(1, D("1"), date(2020, 1, 1), loss_basis=D("0.50"))),
-            (service.GIFT_SUGGESTED,),
+            _opening(
+                engine.OpeningLot(
+                    1, D("1"), date(2020, 1, 1), loss_basis=D("0.50"), received=date(2021, 1, 1)
+                )
+            ),
+            (),
         ),
     ],
 )

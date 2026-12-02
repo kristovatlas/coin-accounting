@@ -191,41 +191,47 @@ UNSUPPORTED: Final[tuple[str, ...]] = (
 
 # The forks and airdrops of bitcoin came in a wave: Bitcoin Cash split on 2017-08-01 (block 478558), Bitcoin
 # Gold on 2017-10-24 (block 491407), Bitcoin Diamond in November 2017, and others into early 2018, the last
-# widely credited being Bitcoin Private's snapshot on 2018-02-28 (a position: later ones are left out).
-# Bitcoin SV split from Bitcoin Cash in 2018, so its holders were Bitcoin Cash's.
-LAST_FORK_DAY: Final = date(2018, 2, 28)
+# widely credited being Bitcoin Private's snapshot (block 511346, 2018-02-28 17:57 UTC; a position: later
+# ones are left out). Bitcoin SV split from Bitcoin Cash in 2018, so its holders were Bitcoin Cash's. A tax
+# date is in the user's zone, where that moment can be 2018-03-01, so the window takes in that day too.
+LAST_FORK_DAY: Final = date(2018, 3, 1)
 FORK_SUGGESTED: Final = (
-    "Some of your bitcoin was acquired on or before 2018-02-28. If you still held it during the forks of "
+    "Some of your bitcoin was acquired on or before 2018-03-01. If you still held it during the forks of "
     "2017 and early 2018 (Bitcoin Cash on 2017-08-01, Bitcoin Gold on 2017-10-24, and others), you may have "
     "received forked or airdropped coins, Bitcoin SV among them through Bitcoin Cash. They aren't "
     "supported: any income from receiving them, and their sales, aren't in these reports."
 )
 GIFT_SUGGESTED: Final = (
-    "You received bitcoin as a gift. If the donor paid gift tax on it, the basis increase under §1015(d) "
-    "isn't supported: these reports use the donor's basis as you entered it, with no gift-tax increase."
+    "You received bitcoin as a gift that may have been worth more than the donor's basis. If the donor paid "
+    "gift tax on it, part of that tax may increase your basis under §1015(d), which isn't supported: these "
+    "reports add no gift-tax increase to any basis."
 )
 
 
 def suggested(run: Run) -> tuple[str, ...]:
-    """The unsupported situations the stored data suggests may apply (PLAN §7: "the UI warns if they seem
-    to apply"; T-507), as fixed text. Forked coins: when anything reached the user on or before
-    `LAST_FORK_DAY` (a purchase or other acquisition, a gift by the day it was received, a coin received
-    from outside, a 2025 opening lot by the day it reached the user, or a withdrawal's sats with no lots,
-    by the date the user gave them); whether it was still held then isn't checked, so the text says
-    "if". A gift-tax basis adjustment: when a gift was received (a `gift_in`, or an opening lot received
-    as a gift). The opening-lot signals take effect once opening allocations reach the run (#293). Lost
-    or stolen coins and state taxes leave nothing in the data to go by: a coin-traced wallet's coins
-    leaving with no event block the reports already (`unclassified_output`), and the unsupported list
-    names both on every report."""
+    """The unsupported situations the stored data suggests may apply (PLAN §7: "the UI warns if they seem to
+    apply"; T-507), as fixed text. Forked coins: when anything reached the user on or before
+    `LAST_FORK_DAY` (a purchase or other acquisition, a gift by the day it was received, a coin
+    received from outside, a 2025 opening lot by the day it reached the user, or a withdrawal's sats
+    with no lots, by the date the user gave them); whether it was still held then isn't checked, so
+    the text says "if". A gift-tax basis adjustment: when a gift was received that may have been worth
+    more than the donor's basis, the only case §1015(d)(6) gives an increase (a `gift_in` whose basis
+    or value is unknown, or whose value is above its basis; an opening lot received as a gift with no
+    loss basis, which it has only when the value was below the donor's basis). The opening-lot signals
+    take effect once opening allocations reach the run (#293). Lost or stolen coins and state taxes
+    leave nothing in the data to go by: a coin-traced wallet's coins leaving with no event block the
+    reports already (`unclassified_output`), and the unsupported list names both on every report."""
     acquired = [e.on for e in run.inputs if isinstance(e, engine.Acquisition | engine.Received)]
     lots = [lot for e in run.inputs if isinstance(e, engine.OpeningAllocation) for lot in e.lots]
     acquired += [lot.received or lot.acquired for lot in lots]  # a gift's: when the user got it
     acquired += [
         e.missing_acquired for e in run.inputs if isinstance(e, engine.Transfer) and e.missing_acquired
     ]
-    gift = any(isinstance(e, engine.Acquisition) and e.kind == "gift_in" for e in run.inputs) or any(
-        lot.received is not None or lot.loss_basis is not None for lot in lots
-    )
+    gift = any(
+        e.basis is None or e.fmv is None or e.fmv > e.basis
+        for e in run.inputs
+        if isinstance(e, engine.Acquisition) and e.kind == "gift_in"
+    ) or any(lot.received is not None and lot.loss_basis is None for lot in lots)
     return (FORK_SUGGESTED,) * any(d <= LAST_FORK_DAY for d in acquired) + (GIFT_SUGGESTED,) * gift
 
 
