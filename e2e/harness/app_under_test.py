@@ -181,6 +181,7 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
             }
         if reorged is not None:
             info["reorg"] = {
+                "tip_height": reorg.TIP_BEFORE,
                 "funding_txid": reorged.funding_txid,
                 "cospend_txid": reorged.cospend_txid,
                 "cospend_block": reorged.cospend_block,

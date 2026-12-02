@@ -164,6 +164,7 @@ function checkedUnconfirmed(value: unknown): HarnessUnconfirmed {
  * funding pays `wallet_address` (output 0) and `unknown_address` (1); `cospend_txid` spends both, in
  * block `cospend_block` until the spec asks for the reorg (`Started.requestReorg`). */
 export type HarnessReorg = {
+  tip_height: number; // before the reorg
   funding_txid: string;
   cospend_txid: string;
   cospend_block: string;
@@ -181,7 +182,9 @@ function checkedReorg(value: unknown): HarnessReorg {
     new Set(hashes).size === 3 &&
     r !== null &&
     [r.wallet_address, r.unknown_address].every((a) => typeof a === "string" && ADDRESS.test(a)) &&
-    r.wallet_address !== r.unknown_address;
+    r.wallet_address !== r.unknown_address &&
+    typeof r.tip_height === "number" &&
+    Number.isInteger(r.tip_height);
   if (!ok) throw new Error(`unexpected harness reorg chain: ${JSON.stringify(value)}`);
   return r as HarnessReorg;
 }
@@ -196,6 +199,7 @@ function checkedReorged(value: unknown, before: HarnessReorg): Reorged {
     typeof r === "object" &&
     typeof r.tip_height === "number" &&
     Number.isInteger(r.tip_height) &&
+    r.tip_height > before.tip_height && // a reorg to a longer chain
     typeof r.cospend_block === "string" &&
     TXID.test(r.cospend_block) &&
     r.cospend_block !== before.cospend_block;
@@ -280,6 +284,9 @@ export async function startApp(
       PYTHONDONTWRITEBYTECODE: "1",
     },
   });
+  // A failed write to the harness (it has exited) is reported where it is made (`requestReorg`); unheard,
+  // the stream's error event would crash the worker.
+  proc.stdin.on("error", () => undefined);
   try {
     // The harness's lines, read in order: the first announces the app; a reorg's answer comes later.
     const lines = createInterface({ input: proc.stdout });
@@ -385,6 +392,7 @@ export async function stop(app: Started, checkNetwork = true): Promise<void> {
   try {
     if (app.proc.exitCode === null && app.proc.signalCode === null) {
       const exited = new Promise((done) => app.proc.once("exit", done));
+      app.proc.stdin.end(); // a harness waiting for a request reads EOF and stops waiting
       app.proc.kill("SIGTERM");
       await exited;
     }

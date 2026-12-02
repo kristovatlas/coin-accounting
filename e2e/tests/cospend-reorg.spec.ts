@@ -55,6 +55,7 @@ test("the graph withholds the co-spend suggestion for a transaction a reorg remo
 
     // The reorg: the co-spend's block is replaced, and a longer chain confirms it again.
     const reorged = await app.requestReorg();
+    expect(chain.tip_height).toBe(109);
     expect(reorged.tip_height).toBe(110);
 
     // Once the app has seen it (its tip poller runs every 30 seconds), the co-spend, confirmed again,
