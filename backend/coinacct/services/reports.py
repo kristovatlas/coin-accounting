@@ -82,6 +82,9 @@ from coinacct.tax.engine import (
     Disposal,
     Event,
     LateIdentification,
+    LateOpening,
+    OpeningAllocation,
+    OpeningDiffers,
     Pick,
     Received,
     Transfer,
@@ -120,7 +123,10 @@ __all__ = [
     "Holdings",
     "IncomeSummary",
     "LateIdentification",
+    "LateOpening",
     "Movement",
+    "OpeningAllocation",
+    "OpeningDiffers",
     "Received",
     "Reorged",
     "ReorgedTx",
@@ -281,12 +287,14 @@ def _canonical(value: object) -> object:
     Every `Decimal` in the engine's input is a USD amount (sats are ints; no BTC amount is a Decimal),
     and storage gives each one in exact cents at
     one exponent: an event's `usd`, `fmv` and `missing_basis` are written as `str(signed_usd(...))`,
-    which quantizes to the cent and maps -0.00 to 0.00 (`storage.events._row`), and a stored row is read
+    which quantizes to the cent and maps -0.00 to 0.00 (`storage.events._row`; an opening allocation's
+    lots' `basis` and `loss_basis` as `str(usd(...))`, `_lot_row`), and a stored row is read
     back only if writing it again gives the same text (`storage.events._event`, T-408), so "10" or
     "-0.00" is refused as damage; `Decimal("10.00")` keeps exponent -2. The ledger passes them to the
-    engine unchanged (`ledger.engine_events`), so `str` serializes equal amounts alike. A `Decimal` not
-    in that form, two fractional digits and no negative zero, is refused rather than hashed apart from
-    an equal one (no format change for this: every amount it took before it takes the same way).
+    engine unchanged (`ledger.engine_events`; an opening lot's through `usd` again, `ledger._arrival`),
+    so `str` serializes equal amounts alike. A `Decimal` not in that form, two fractional digits and no
+    negative zero, is refused rather than hashed apart from an equal one (no format change for this:
+    every amount it took before it takes the same way).
     Bytes (a traced output's script) are lowercase hex."""
     if value is None or isinstance(value, bool | int | str):
         return value

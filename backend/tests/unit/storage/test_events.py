@@ -924,7 +924,7 @@ def test_damaged_rows_are_refused_when_read_t408(
         ev.identification(conn, sale)  # the one-event read too, which identify's checks rely on
 
 
-@pytest.mark.parametrize("kind", ["opening_allocation_2025", "fee"])
+@pytest.mark.parametrize("kind", ["fee"])  # the opening allocation is m0021's (test_opening_allocations.py)
 def test_plan_kinds_for_later_steps_are_listed_but_refused(
     conn: sqlite3.Connection, accounts: tuple[int, int], kind: str
 ) -> None:

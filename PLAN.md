@@ -404,7 +404,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
 7. **M6 lot engine:**
    - events, per-account basis
    - identification timing
-   - the 2025 opening allocation
+   - the 2025 opening allocation. Progress: stored as an event with the method the user states and its lots (m0021, `storage/events.py`), one per account and change-logged with its lots; entered and listed through `POST /api/events` and `GET /api/events`; passed to the engine on 2025-01-01, before every other 2025 event, recorded at the moment the user attests they made it (`services/ledger.py`); its lots (`<id>@<n>`) can be chosen like any lot. The audit trail (JSON and CSV) shows the lots it replaced and made, and its late and differing warnings; more sats than the account held, or more basis than the lots it replaced, blocks every report. A coin-traced wallet's allocation blocks until ADR 0041 §5's treatment is built. The UI form is still to come
    - fees (ADR 0043)
    - gifts and inheritance
    - blocking conditions
