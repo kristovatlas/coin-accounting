@@ -25,7 +25,7 @@ These tools run only on development machines and in CI (architecture §9), and n
 
 ## Considered Options
 
-1. **Build the signature checks before v1:** a pinned keyring for Node's release keys, the `guix.sigs` builder keys with a threshold, and npm registry signature and provenance verification. Rejected for now: it means managing keyrings before v1, for tools that don't ship.
+1. **Build the signature checks before v1:** a pinned keyring for Node's release keys, the `guix.sigs` builder keys with a threshold, and npm registry signature and provenance verification. Rejected for now: it means managing keyrings before v1, for tools that run only at development time (though Node and pnpm build the shipped bundle).
 2. **Ship v1 with the hash pins, and make the documents say so.** The signature checks are deferred past v1.
 3. **Drop the signature checks altogether.** Rejected: they are still wanted after v1, so #15 stays open.
 
@@ -39,8 +39,8 @@ Chosen option: **2** (the owner, 2026-12-01: "hash pin without sig check is fine
 
 ### Consequences
 
-- Good: the documents match what runs, and v1 isn't held up by keyring management for tools that never ship.
-- Bad: a compromised release server or checksum file at the time a version is pinned isn't caught: a signature check would have caught it. The exposure recurs at every re-pin (a Node LTS update, a new `bitcoind` version) until #15 is done. A tampered `bitcoind`, Node or pnpm is native code that runs as the developer wherever its targets run. On a development machine it can change the checkout, including code that ships, and use the owner's credentials: this is R-6's compromised development tool (ADR 0017). In CI, `contents: read` and the absence of secrets limit it. Node and pnpm also build the frontend bundle the app serves, so a tampered one could reach the user's data through it. What limits the exposure at a re-pin is the human's review of the lock diff (ENGINEERING §2.4) and `scripts/toolchain.lock`'s stated rule that a version is at least 7 days old when pinned. No check enforces that age, and neither control checks a checksum file's authenticity.
+- Good: the documents match what runs, and v1 isn't held up by keyring management for tools that run only at development time.
+- Bad: a compromised release server or checksum file at the time a version is pinned isn't caught, where a signature or provenance check would have caught it. The exposure recurs at every re-pin (a Node LTS update, a new `bitcoind` version) until #15 is done. A tampered `bitcoind`, Node or pnpm is native code that runs as the developer wherever its targets run. On a development machine it can change the checkout, including code that ships, and use the owner's credentials: this is R-6's compromised development tool (ADR 0017). In CI, `contents: read` and the absence of secrets limit it. Node and pnpm also build the frontend bundle the app serves, so a tampered one could reach the user's data through it. What limits the exposure at a re-pin is the human's review of the lock diff (ENGINEERING §2.4) and `scripts/toolchain.lock`'s stated rule that a version is at least 7 days old when pinned. No check enforces that age, and neither control checks a checksum file's authenticity.
 
 ## References
 
