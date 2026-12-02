@@ -1795,6 +1795,28 @@ def test_an_arrival_recorded_after_the_spend_of_its_coin_moves_before_it_adr0046
     assert [a.lot for a in run.result.allocations] == [str(arrival)]
 
 
+def test_a_link_to_a_whole_copy_whose_position_isnt_known_yet_blocks_524(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A whole copy cached before a sync fetched its position can't be ordered against the wallet's other
+    transactions, so its arrival blocks until the next sync places it (ADR 0046 §5, #524), as a spend or
+    a coinbase does, rather than running at its recorded time."""
+    conn, ledger = db
+    chain.tx(
+        h(1),
+        140,
+        SPENT - timedelta(minutes=30),
+        ((Outpoint(h(99), 0), TxOut(5_000, STRANGER, KEYHASH)),),
+        (TxOut(1_000, WALLET_SCRIPT, KEYHASH), TxOut(3_900, STRANGER, KEYHASH)),
+        position=-1,
+    )
+    arrival = ev.add_event(conn, ev.Event("buy", chain.wallet, SPENT, 1_000, D("10.00")), at=AT)
+    tr.add_link(conn, arrival, tr.Link(h(1), 0, 1_000), at=AT)
+    assert ledger.run().unchecked == (Unchecked(arrival, "bad_link"),)
+    cc.put_position(conn, h(1), h(10_140), 1, chain.tip)
+    assert ledger.run().unchecked == ()
+
+
 def test_a_date_change_is_judged_in_the_users_zone_adr0046(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:
