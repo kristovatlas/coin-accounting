@@ -59,7 +59,11 @@ const WHY: Record<string, string> = {
 
 /** Each coin's lots on the date the server took as today, by outpoint, and whether the report warns
  * about the choices they rest on; or why there are none to show. */
-type Held = { on: string; coins: Map<string, HeldCoin[]>; warned: boolean } | { blocked: true } | { error: string };
+type Held =
+  | { on: string; coins: Map<string, HeldCoin[]>; warned: boolean }
+  | { blocked: true }
+  | { error: string }
+  | { changed: true };
 
 const term = (long: boolean) => (long ? "long-term" : "short-term");
 
@@ -68,8 +72,9 @@ function Basis({ coin, held }: { coin: Point; held: Held | null }) {
   if (held === null) return <span className="planner-basis-loading">Loading…</span>;
   if (!("coins" in held)) return <span className="planner-basis-hidden">Not shown (see the notice above)</span>;
   const parts = held.coins.get(point(coin)) ?? [];
-  // the plan doesn't say which wallet holds a coin, or whether its own snapshot is the report's: only
-  // coin-traced wallets' coins carry lots, but a traced coin too may be missing from these holdings
+  // the plan doesn't say which wallet holds a coin: only coin-traced wallets' coins carry lots. The
+  // holdings read before and after the plan carry one input hash (#551), but the hash doesn't cover all
+  // the chain data the plan reads (#460), so a traced coin too may be missing from these holdings
   if (parts.length === 0)
     return (
       <span className="planner-basis-none">No lots found on this coin (only coin-traced wallets&apos; coins have them)</span>
@@ -395,36 +400,64 @@ export function SellPlanner({ session }: { session: string }) {
     setBusy(true);
     setError(null);
     setHeld(null);
-    // the bases come from the holdings report on the server's today, apart from the plan: its refusal or
-    // a blocked run shows no figures, and leaves the plan shown
-    void getHoldingsToday(session)
-      .then((r) => {
-        if (mine !== loads.current) return;
-        if (isBlocked(r)) {
-          setHeld({ blocked: true });
-          return;
-        }
-        const coins = new Map<string, HeldCoin[]>();
-        for (const c of r.coins) coins.set(c.outpoint, [...(coins.get(c.outpoint) ?? []), c]);
-        // what every report warns about before its figures (T-508, ADR 0040): said here too
-        const warned = r.stale.length > 0 || r.automatic.length > 0 || r.late.length > 0 || r.replay_stopped !== null;
-        setHeld({ on: r.as_of, coins, warned });
-      })
-      .catch((e: unknown) => {
-        if (mine === loads.current) setHeld({ error: message(e) });
-      });
+    // The bases come from the holdings report on the server's today, a run apart from the plan (#551):
+    // the holdings are read before and after the plan, and shown only where both carry one input hash
+    // and one date, so nothing the hash covers differs between the two reads (T-503; it doesn't cover all chain data,
+    // #460, and a change undone in between isn't seen). Each request starts once the one before has
+    // answered. The previous plan stays, without figures, until the new one arrives; its bases follow
+    // once the second read agrees. A refusal or a blocked run shows no figures, and leaves the plan shown.
+    const holdings = () =>
+      getHoldingsToday(session).then(
+        (r) => ({ ok: r }),
+        (e: unknown) => ({ error: message(e) }),
+      );
+    const before = await holdings();
+    let p: Plan;
     try {
-      const p = await getSellPlan(session);
-      if (mine === loads.current) setPlan(p);
+      p = await getSellPlan(session);
     } catch (e) {
       // The API's fixed refusal text; the older plan is dropped, so it is never shown as current.
       if (mine === loads.current) {
         setPlan(null);
         setError(message(e));
+        setBusy(false);
       }
-    } finally {
-      if (mine === loads.current) setBusy(false);
+      return;
     }
+    if (mine !== loads.current) return;
+    // shown now, with its bases still loading (held is null): never an older load's figures against it
+    setPlan(p);
+    const after = await holdings(); // always read: a first read's failure may have passed, so refresh
+    if (mine !== loads.current) return;
+    let next: Held;
+    try {
+      // a blocked reply has no date; one with figures has the date they're for
+      const dated = (r: object) => ("as_of" in r ? String(r.as_of) : null);
+      // a hash is 64 hex digits: a reply without one never counts as agreeing
+      const hash = (h: unknown) => (typeof h === "string" && /^[0-9a-f]{64}$/.test(h) ? h : null);
+      if ("error" in after) next = { error: after.error };
+      else if ("error" in before) next = { changed: true }; // the first read failed, the second didn't
+      else if (hash(before.ok.input_hash) === null || hash(after.ok.input_hash) === null)
+        next = { error: "the holdings report carries no input hash" };
+      // the date isn't in the hash: reads either side of midnight don't agree either
+      else if (before.ok.input_hash !== after.ok.input_hash || dated(before.ok) !== dated(after.ok))
+        next = { changed: true };
+      else if (isBlocked(after.ok)) next = { blocked: true };
+      else {
+        const r = after.ok;
+        const coins = new Map<string, HeldCoin[]>();
+        for (const c of r.coins) coins.set(c.outpoint, [...(coins.get(c.outpoint) ?? []), c]);
+        // what every report warns about before its figures (T-508, ADR 0040): said here too
+        const warned =
+          r.stale.length > 0 || r.automatic.length > 0 || r.late.length > 0 || r.replay_stopped !== null;
+        next = { on: r.as_of, coins, warned };
+      }
+    } catch (e) {
+      // a reply not of the expected shape shows no figures, and never leaves the view busy
+      next = { error: message(e) };
+    }
+    setHeld(next);
+    setBusy(false);
   }, [session]);
 
   useEffect(() => {
@@ -498,6 +531,12 @@ export function SellPlanner({ session }: { session: string }) {
           {held !== null && "blocked" in held && (
             <p id="planner-basis-blocked" className="planner-notice">
               Basis and holding period aren&apos;t shown: the reports are blocked. The Reports view says why.
+            </p>
+          )}
+          {held !== null && "changed" in held && (
+            <p id="planner-basis-changed" className="planner-notice">
+              Basis and holding period aren&apos;t shown: your data changed while the plan loaded (a sync, most
+              likely, or the date). Refresh to see them.
             </p>
           )}
           {held !== null && "error" in held && (
