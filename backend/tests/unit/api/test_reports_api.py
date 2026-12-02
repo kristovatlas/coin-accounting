@@ -830,6 +830,32 @@ def test_the_audit_trail_shows_a_received_coins_pool_draws_adr0041(world: World)
     assert out["pool"] == []
 
 
+def test_holdings_show_a_received_coins_pool_draws_as_held_466(world: World) -> None:
+    """A coin from outside, before the wallet's tracking start, draws 700 sats of the pool's lot; a spend
+    of 400 of it then leaves the lot 600 (300 in the pool, 300 on the change). A draw changes no holding:
+    before the coin's block and after it, before the spend, the lot holds all of it (ADR 0041 §4)."""
+    tracing.set_tracking_start(world.db, world.wallet, datetime(2025, 6, 1, tzinfo=UTC), at=NOW)
+    pooled = world.add("buy", world.wallet, "2025-01-02T12:00:00Z", 1_000, usd="10.00")
+    source = TxIn(Outpoint(f"{998:064x}", 0), 0xFFFFFFFD, TxOut(5_000, STRANGER, KEYHASH))
+    tx = world._tx("2025-02-01T12:00:00+00:00", [source], [TxOut(700, WALLET_SCRIPT, KEYHASH)])
+    row = chain_cache.Activity("receive", WALLET_SCRIPT, tx.txid, 0, 700, tx.blockhash or "", 101)
+    chain_cache.put_activity(world.db, [row], TIP)
+    coin = TxIn(Outpoint(tx.txid, 0), 0xFFFFFFFD, TxOut(700, WALLET_SCRIPT, KEYHASH))
+    sent = world.spend_tx("2025-03-01T12:00:00+00:00", [coin], 400)
+    world.add("spend", world.wallet, "2025-03-01T12:00:00Z", 400, usd="20.00", txid=sent)
+
+    def held(out: dict[str, Any]) -> list[tuple[str, int, int, str]]:
+        return [(h["lot"], h["account"], h["sats"], h["basis"]) for h in out["rows"]]
+
+    for as_of in ("2025-01-15", "2025-02-15"):  # before the coin's block, then before the spend
+        before = world.get(f"/api/reports/holdings?as_of={as_of}").json()
+        assert "blocked" not in before, before
+        assert held(before) == [(str(pooled), world.wallet, 1_000, "10.00")], as_of
+    after = world.get("/api/reports/holdings?as_of=2025-03-15").json()
+    assert "blocked" not in after, after
+    assert held(after) == [(str(pooled), world.wallet, 600, "6.00")]
+
+
 def consolidate(world: World) -> tuple[int, Tx]:
     """A buy withdrawn as one coin, then a transaction no event records moving it back to the wallet
     (a consolidation), as the chain sync records the spend: the buy, and the transaction."""
