@@ -791,6 +791,10 @@ class _Engine:
         # each wallet transaction output a wallet holds: its transaction, value and script. Identical ones
         # (ADR 0041 §2.3) must not get different allocated lots by their position (§3)
         self._twin: dict[str, tuple[str, int, bytes]] = {}
+        # identical outputs one lot's linked and drawn sats reached unevenly (ADR 0052), by the coins they
+        # and their descendants left: which of them took the linked sats depends on position alone, so a
+        # coin from them blocks an allocation (until a transaction spends the whole group at once)
+        self._uneven: dict[str, frozenset[tuple[str, ...]]] = {}
         self._chain_runs = 0
         self._values: dict[str, int] = {}  # each linked output's value, as its links gave it
         self._spent: set[str] = set()  # the outpoints wallet transactions spent
@@ -1118,18 +1122,23 @@ class _Engine:
         all-linked one too: where one lot's linked sats reached one twin and its drawn sats the other
         (ADR 0052), they keep different lots, and the block stands until the links change. Only groups
         the allocation changed count: twins it left alone differ at most by their lots' names (a lot a
-        transfer split across them, `lot@transfer#vout`). The figures stand provisionally."""
+        transfer split across them, `lot@transfer#vout`). A coin from twins whose linked and drawn sats
+        differed blocks too, though the other twin was spent since: which one is left depends on position
+        alone. The figures stand provisionally."""
         groups: dict[tuple[str, int, bytes], list[str]] = {}
         for outpoint in sorted(self._coins[e.account]):
             if outpoint in self._twin:
                 groups.setdefault(self._twin[outpoint], []).append(outpoint)
         coins = self._coins[e.account]
-        named = [
+        found = [
             op
             for group in groups.values()
             if replaced.intersection(group) and len({tuple(sorted(coins[o].items())) for o in group}) > 1
             for op in group
         ]
+        # a coin from twins a lot's linked and drawn sats reached unevenly, though one was spent since
+        found += [op for o in sorted(coins) for group in sorted(self._uneven.get(o, ())) for op in group]
+        named = list(dict.fromkeys(found))
         if named:  # every such group, named in a fixed order
             detail = f"outputs {', '.join(named)} would get different lots from it"
             self._blocking.append(Untraced(e.id, "opening_identical_outputs", detail, tuple(named)))
@@ -1643,6 +1652,10 @@ class _Engine:
         self._spent.update(i.outpoint for i in c.inputs)
         held = self._coins[c.account]
         drawn_in = self._spend_unlinked(c)
+        spent = {i.outpoint for i in c.inputs}
+        inherited = {
+            g for i in c.inputs for g in self._uneven.pop(i.outpoint, frozenset()) if not spent.issuperset(g)
+        }
         for i in c.inputs:
             held.pop(i.outpoint, None)
         by_vout = dict(traced.outputs)
@@ -1657,6 +1670,7 @@ class _Engine:
             self._values[f"{c.txid}:{o.vout}"] = o.value
         self._arrived.update({f"{c.txid}:{v}": (self._chain_runs, rank) for rank, v in enumerate(canonical)})
         self._twin.update({f"{c.txid}:{v}": (c.txid, out_ids[v].value, out_ids[v].script) for v in canonical})
+        self._split_twins(c.txid, canonical, out_ids, drawn_out, inherited)
         for v in sorted(by_vout):  # the change stays on the wallet's new coins, under the same lots
             if out_ids[v].account == c.account and v not in paid:
                 held[f"{c.txid}:{v}"] = _summed(by_vout[v])
@@ -1678,6 +1692,28 @@ class _Engine:
                         }
         else:  # a consolidation: the fee's basis stays in the wallet, on the change (ADR 0043)
             self._consolidated(c, traced.carries)
+
+    def _split_twins(
+        self,
+        txid: str,
+        canonical: list[int],
+        out_ids: dict[int, tracing.Output],
+        drawn_out: dict[int, dict[str, int]],
+        inherited: set[tuple[str, ...]],
+    ) -> None:
+        """Record the identical outputs of `txid` whose drawn sats differ (ADR 0052 put a lot's linked sats
+        on the first of them), and pass on the groups its inputs came from to every output."""
+        twins: dict[tuple[int, bytes], list[int]] = {}
+        for v in canonical:
+            twins.setdefault((out_ids[v].value, out_ids[v].script), []).append(v)
+        for vouts in twins.values():
+            if len({tuple(sorted(drawn_out.get(v, {}).items())) for v in vouts}) > 1:
+                group = tuple(f"{txid}:{v}" for v in vouts)
+                for v in vouts:
+                    self._uneven[f"{txid}:{v}"] = self._uneven.get(f"{txid}:{v}", frozenset()) | {group}
+        if inherited:
+            for v in canonical:
+                self._uneven[f"{txid}:{v}"] = self._uneven.get(f"{txid}:{v}", frozenset()) | inherited
 
     def _spend_unlinked(self, c: WalletTx) -> dict[str, int]:
         """The sats per lot on the coins `c` spends that trace back to a pool draw or a placeholder; their

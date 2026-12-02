@@ -207,7 +207,7 @@ function placeholder(lot: string): string | null {
   // a 2025 opening allocation of fewer sats than its account held: the rest is left with no basis (ADR 0008 §6)
   const o = /^(\d+)@@placeholder(@.*)?$/.exec(lot); // also once moved to another account
   return o
-    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. ${REDO(o[1])}`
+    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than it replaced (in a coin-traced wallet, the sats its coins drew from the pool, its linked coins keeping their lots; otherwise, all the account held at the start of 2025), so the rest has no basis. ${REDO(o[1])}`
     : null;
 }
 

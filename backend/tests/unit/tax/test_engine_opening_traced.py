@@ -418,3 +418,73 @@ def test_twins_a_transfer_split_one_lot_across_don_t_block_an_allocation_that_le
     result = run(events, wallets=WALLETS)
     assert result.blocking == ()
     assert coins(result) == {("tx:0", "A1@m#0", 300), ("tx:1", "A1@m#1", 300), ("s:0", "open@1", 100)}
+
+
+def _split_twins_then(*later: Event) -> list[Event]:
+    """A3: 350 linked on m:0, 350 drawn onto r:0, consolidated into two identical outputs of 350: linked
+    first (ADR 0052) puts the linked 350 on tx:0 and the drawn 350 on tx:1, by position alone."""
+    outs = tuple(Output(v, 350, CHANGE, account="w", kind="self_custody") for v in (0, 1))
+    return [
+        Acquisition("A3", "w", date(2024, 1, 1), "buy", 700, D("7.00"), coins=(Coin("m:0", 350, 350),)),
+        received("rm", "m:0", 350, 1, 2),
+        received("r", "r:0", 350, 3, 1),
+        WalletTx(
+            "t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("m:0", 350, "w"), Spent("r:0", 350, "w")), outs
+        ),
+        *later,
+    ]
+
+
+def test_a_split_twin_s_survivor_still_blocks_after_the_other_is_spent() -> None:
+    """tx:0 (the linked twin) moves on alone to u:0 before 2025. Had the outputs' order put the linked sats
+    on tx:1, the allocation would replace u:0's sats and keep tx:1's: the survivors' treatment depends on
+    position, so it blocks, naming the original twins."""
+    move = WalletTx(
+        "u",
+        "w",
+        date(2024, 5, 1),
+        at(5, 1),
+        "u",
+        (Spent("tx:0", 350, "w"),),
+        (Output(0, 350, CHANGE, account="w", kind="self_custody"),),
+    )
+    events = _split_twins_then(move, opening(OpeningLot(350, D("3.50"), date(2023, 1, 1)), account="w"))
+    result = run(events, wallets=WALLETS)
+    (block,) = [b for b in result.blocking if isinstance(b, Untraced)]
+    assert (block.reason, block.outputs) == ("opening_identical_outputs", ("tx:0", "tx:1"))
+
+
+def test_spending_both_split_twins_at_once_ends_their_dependence_on_position() -> None:
+    """tx:0 and tx:1 move together to u:0: whichever held the linked sats, u:0 holds them both."""
+    both = (Spent("tx:0", 350, "w"), Spent("tx:1", 350, "w"))
+    move = WalletTx(
+        "u",
+        "w",
+        date(2024, 5, 1),
+        at(5, 1),
+        "u",
+        both,
+        (Output(0, 700, CHANGE, account="w", kind="self_custody"),),
+    )
+    events = _split_twins_then(move, opening(OpeningLot(350, D("3.50"), date(2023, 1, 1)), account="w"))
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert coins(result) == {("u:0", "A3", 350), ("u:0", "open@1", 350)}
+
+
+def test_coins_from_split_twins_that_each_moved_on_alone_still_block() -> None:
+    """tx:0 moves on to u:0 and tx:1 to x:0, apart: the wallet holds neither twin, but which of u:0 and x:0
+    holds the linked sats still depends on the twins' order, so the allocation blocks."""
+
+    def move(name: str, spent: str) -> WalletTx:
+        out = (Output(0, 350, CHANGE, account="w", kind="self_custody"),)
+        return WalletTx(name, "w", date(2024, 5, 1), at(5, 1), name, (Spent(spent, 350, "w"),), out)
+
+    events = _split_twins_then(
+        move("u", "tx:0"),
+        move("x", "tx:1"),
+        opening(OpeningLot(350, D("3.50"), date(2023, 1, 1)), account="w"),
+    )
+    result = run(events, wallets=WALLETS)
+    (block,) = [b for b in result.blocking if isinstance(b, Untraced)]
+    assert (block.reason, block.outputs) == ("opening_identical_outputs", ("tx:0", "tx:1"))

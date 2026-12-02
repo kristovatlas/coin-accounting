@@ -371,8 +371,11 @@ export function Events({ session }: { session: string }) {
             </p>
             {account !== "" && !custodial(Number(account)) && (
               <p id="opening-traced" className="report-warning">
-                This is a coin-traced wallet: its coins already carry their own basis, and an opening allocation for it
-                isn&apos;t supported yet (ADR 0041 §5). It would block the reports.
+                This is a coin-traced wallet. The allocation replaces only basis your links didn&apos;t place: the
+                wallet&apos;s unplaced pool and the sats its coins drew from it. Coins that trace back to your links keep
+                their lots (ADR 0041 §5, ADR 0052). Allocating more BTC than it can replace blocks the reports; a
+                shortfall is left with an unknown basis, which blocks them too. So does an allocation that would give
+                identical outputs of one transaction different lots.
               </p>
             )}
             <input
