@@ -84,7 +84,7 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
     return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time. Correct one of their timestamps, or unlink or correct the other event.`;
   if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
   if (reason === "no_transaction")
-    return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again. If it stays blocked, check the transaction ID entered for event ${event}: to correct it, remove the event and add it again.`;
+    return `Event ${event}'s transaction isn't in the chain cache yet, isn't complete there yet, or its place in its block isn't known yet. Sync the chain again. If it stays blocked, check the transaction ID entered for event ${event}, or, if it has links, the transaction they name: to correct an ID, remove the event and add it again; to correct a link, remove the event's links under Coin tracing and add the right one.`;
   if (reason === "override_stale") return OVERRIDE_STALE(`Event ${event}'s transaction`);
   if (reason === "arrival_order" && other !== undefined)
     return `Event ${event} is recorded after its coin's block time, so it must run just before the coin, but that would change its order with event ${other}, of one of its accounts. Correct one of their timestamps (or a block-time override), or unlink or correct event ${other}.`;
