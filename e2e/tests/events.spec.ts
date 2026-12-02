@@ -46,6 +46,18 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     // An empty name is refused before anything is sent.
     await page.locator("#exchange-add").click();
     await expect(page.locator("#events-error")).toHaveText("Enter the exchange's name.");
+    // So is a second account with a name in use; one with its own name, at the same exchange, issuing 1099-DA, is added.
+    await page.locator("#exchange-name").fill("Broker");
+    await page.locator("#exchange-add").click();
+    await expect(page.locator("#events-error")).toHaveText(
+      'An account named "Broker" exists already. Give this one another account name.',
+    );
+    await page.locator("#exchange-account-name").fill("Broker savings");
+    await page.locator("#exchange-1099da").check();
+    await page.locator("#exchange-add").click();
+    await expect(page.locator("#event-account option")).toHaveText(["Account…", "Cold wallet", "Broker", "Broker savings"]);
+    await expect(page.locator("#exchange-account-name")).toHaveValue("");
+    await expect(page.locator("#exchange-1099da")).not.toBeChecked();
     // The API refuses a hand-picked self-custody wallet (its lots follow its coins), with the page's own
     // session (same origin, under the CSP).
     const created = await page.evaluate(async () => {
@@ -66,16 +78,24 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
       });
       const listed = (await accounts.json()) as {
         entities: { id: number; name: string; kind: string }[];
-        tax_accounts: { name: string; kind: string; entity_id: number | null; automatic: boolean }[];
+        tax_accounts: { name: string; kind: string; entity_id: number | null; automatic: boolean; issues_1099da: boolean }[];
       };
       const broker = listed.tax_accounts.find((t) => t.name === "Broker");
-      const exchange = listed.entities.find((e) => e.id === broker?.entity_id);
-      return [wallet.status, broker?.kind, broker?.automatic, exchange?.kind, exchange?.name];
+      const savings = listed.tax_accounts.find((t) => t.name === "Broker savings");
+      const exchanges = listed.entities.filter((e) => e.kind === "exchange");
+      return [
+        wallet.status,
+        [broker?.kind, broker?.automatic, broker?.issues_1099da],
+        [savings?.kind, savings?.automatic, savings?.issues_1099da],
+        exchanges.map((e) => e.name),
+        broker?.entity_id === exchanges[0]?.id && savings?.entity_id === exchanges[0]?.id,
+      ];
     });
-    // the form made a custodial account, chosen by hand, at an exchange of that name; the wallet is refused
-    expect(created).toEqual([422, "custodial", false, "exchange", "Broker"]);
+    // the form made custodial accounts at one exchange of that name: Broker chosen by hand, Broker savings
+    // automatic and issuing 1099-DA; the hand-picked wallet is refused
+    expect(created).toEqual([422, ["custodial", false, false], ["custodial", true, true], ["Broker"], true]);
     await page.locator("#events-refresh").click();
-    await expect(page.locator("#event-account option")).toHaveText(["Account…", "Cold wallet", "Broker"]);
+    await expect(page.locator("#event-account option")).toHaveText(["Account…", "Cold wallet", "Broker", "Broker savings"]);
 
     const rows = page.locator("#events-list tbody tr");
 

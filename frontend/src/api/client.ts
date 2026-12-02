@@ -74,6 +74,7 @@ export type TaxAccount = {
   entity_id: number | null;
   standing_method: "fifo" | "specific" | null;
   automatic: boolean;
+  issues_1099da: boolean;
 };
 export type WalletClient = { id: number; name: string; kind: string };
 export type Accounts = { online: boolean; entities: Entity[]; tax_accounts: TaxAccount[]; clients: WalletClient[] };
