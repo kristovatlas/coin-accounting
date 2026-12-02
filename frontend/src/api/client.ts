@@ -451,7 +451,6 @@ export type Plan = {
   incomplete: string[]; // script hex
   unmatched_events: number[];
   withdrawals_without_txid: number[];
-  not_yet: { field: string; issue: number }[];
   overrides: DoxxOverride[]; // the user's, holding (ADR 0010: manual overrides persist)
   suppressed: (Point & { link: DoxxLink })[]; // the coin, and a link the user's removals kept off it (T-511)
 };
@@ -477,10 +476,23 @@ export type AccountSetting = {
   automatic: boolean;
   issues_1099da: boolean;
 };
+/** A coin tracing record changed after the chain had settled what it changes (ADR 0041 §5, as ADR 0050
+ * amends it): a link removed or entered again after its output was spent, or a later tracking start set
+ * or changed after a coin it classifies arrived. A record's first entry is never one. */
+export type AfterTheFact = {
+  log: number;
+  at: string;
+  kind: "link" | "tracking_start";
+  subject: string; // the output (txid:vout), or the account's id
+  txid: string; // the spend, or the first coin it classifies
+  coin_at: string; // that transaction's block time
+};
+
 /** What every report carries, blocked or not (PLAN §8, T-503, T-507), with the stale warnings (T-508). */
 export type Envelope = {
   stale: StaleWarning[];
   automatic: number[];
+  after_the_fact: AfterTheFact[];
   app_version: string;
   ruleset: string;
   settings: { time_zone: string; confirmations: number; accounts: AccountSetting[] };
@@ -588,6 +600,18 @@ export type HoldingsReport = {
     long_term: boolean;
     loss_long_term: boolean | null;
   }[];
+  /** Each lot's part on each coin a coin-traced wallet holds, with its share of the lot's bases (ADR 0041). */
+  coins: HeldCoin[];
+};
+export type HeldCoin = {
+  outpoint: string; // txid:vout
+  lot: string;
+  sats: number;
+  basis: string;
+  loss_basis: string | null;
+  acquired: string;
+  long_term: boolean;
+  loss_long_term: boolean | null;
 };
 export type Pick = { lot: string; sats: number };
 export type Movement = {
@@ -628,6 +652,12 @@ export type Movement = {
   }[];
   lots?: OpeningLot[];
   recorded_at?: string;
+  // where a consolidation's or a wallet gift's fee basis went (ADR 0043): `basis` is what went to `onto`
+  // (the lower of a gift lot's two where it joins another lot); `onto` null where it isn't recovered (a
+  // gift's; an untraceable consolidation's with no lot left only behind a block, which builds no trail);
+  // `kept` where it stays with the fee's own lot (`onto` is the lot, or the fragment this transaction
+  // split off from it), as the engine records it, not read from the lots' names
+  fees: { lot: string; sats: number; basis: string; loss_basis: string | null; onto: string | null; kept: boolean }[];
   method: string | null;
   late: Late | null;
   stale: boolean;
@@ -683,8 +713,11 @@ export const getIncomeReport = (session: string, year: string) =>
 export const getSummaryReport = (session: string, year: string) =>
   call<Report<YearSummary>>(session, "GET", `/api/reports/summary?year=${encodeURIComponent(year)}`);
 /** The lots held on the tax year's last day, December 31. */
-export const getHoldingsReport = (session: string, year: string) =>
-  call<Report<HoldingsReport>>(session, "GET", `/api/reports/holdings?as_of=${encodeURIComponent(`${year}-12-31`)}`);
+const getHoldingsOn = (session: string, asOf: string) =>
+  call<Report<HoldingsReport>>(session, "GET", `/api/reports/holdings?as_of=${encodeURIComponent(asOf)}`);
+export const getHoldingsReport = (session: string, year: string) => getHoldingsOn(session, `${year}-12-31`);
+/** The holdings on today's date in the time zone tax dates are taken in; the report names the date. */
+export const getHoldingsToday = (session: string) => getHoldingsOn(session, "today");
 export const getAuditTrail = (session: string, year: string) =>
   call<Report<AuditTrail>>(session, "GET", `/api/reports/audit-trail?year=${encodeURIComponent(year)}`);
 

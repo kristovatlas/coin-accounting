@@ -24,6 +24,8 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   ledger passes no other method).
 - **Holdings** as of a date are the lots the engine's run up to that date left (`ledger.run_upto`),
   blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
+  `holdings_today` takes the date from the injected clock in the run's time zone (the sell planner's
+  "today", PLAN §7).
 - **Income** rows name no source yet.
 - **The audit trail** (`audit_trail`) is the tax year's events with the lot movements the engine
   recorded for each, and the events whose choice went stale marked as taking FIFO, with the choice
@@ -54,10 +56,12 @@ from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Final, Literal, Protocol
+from zoneinfo import ZoneInfo
 
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
+    AfterTheFact,
     Ledger,
     Run,
     Unchecked,
@@ -217,14 +221,15 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 10  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+_HASH_FORMAT: Final = 11  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
 # 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
 # and the reorged txids no event names; 6: the unnamed wallet transactions' blocks (`spends`); 7: the
 # wallets whose unconfirmed transactions the last mempool pass couldn't check; 8: each chain place's block
 # time override (ADR 0046 §6), the overrides that no longer hold (`override_stale`), and every holding
 # override's stored record (`Run.overrides`: id, txid, block, time and when it was made); 9: coin
-# tracing's change-log rows (`Run.tracing_log`: tracking starts, links and the whole-wallet FIFO setting)
-# 10: a wallet's `scan_incomplete` block (ADR 0048, #465)
+# tracing's change-log rows (`Run.tracing_log`: tracking starts, links and the whole-wallet FIFO setting);
+# 10: a wallet's `scan_incomplete` block (ADR 0048, #465); 11: the after-the-fact marks
+# (`Run.after_the_fact`, ADR 0050), which also rest on chain data a blocked run's other inputs may not carry
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +246,8 @@ class Report[T]:
     app_version: str = APP_VERSION
     ruleset: str = RULESET  # the built report's; a blocked one's every supported year's (`_report`)
     unsupported: tuple[str, ...] = UNSUPPORTED
+    # coin tracing records entered after the chain had settled what they change (ADR 0041 §5): marked
+    after_the_fact: tuple[AfterTheFact, ...] = ()
 
 
 class _Ruled(Protocol):
@@ -373,6 +380,9 @@ def _payload(run: Run) -> str:
         "tracing_log": [
             [r.id, r.at, r.kind, r.subject, r.before, r.after, r.origin] for r in run.tracing_log
         ],
+        "after_the_fact": [
+            [m.log, m.at, m.kind, m.subject, m.txid, _canonical(m.coin_at)] for m in run.after_the_fact
+        ],
         # sorted on keys that never compare None with a number (a `TypeError` would escape `_Unhashable`)
         "unchecked": _canonical(
             sorted(
@@ -454,8 +464,9 @@ def _checked_year(tax_year: object) -> int:
 class Reports:
     """The reports over the ledger's run of everything stored, for the API's report routes."""
 
-    def __init__(self, ledger: Ledger) -> None:
+    def __init__(self, ledger: Ledger, now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self._ledger = ledger
+        self._now = now  # an aware datetime: the clock "today" is read from
 
     def form_8949(self, tax_year: int) -> Report[Form8949]:
         year = _checked_year(tax_year)
@@ -507,6 +518,18 @@ class Reports:
             )
         )
 
+    def holdings_today(self) -> Report[Holdings]:
+        """The holdings on today's date in the time zone the run takes tax dates in (PLAN §7), from the
+        same snapshot: what a sale now would fall on, for the sell planner. The report names the date."""
+
+        def build(run: Run, blocking: list[object]) -> Holdings | Blocked:
+            today = self._now().astimezone(ZoneInfo(run.time_zone)).date()
+            return builders.holdings(
+                run.inputs, named(run.result), named(run_upto(run, today)), today, blocking=blocking
+            )
+
+        return self._report(build)
+
     def _report[T: _Ruled](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()
         blocking: list[object] = [
@@ -526,4 +549,12 @@ class Reports:
             raise ImportRefused(HASH_REFUSED) from None
         # one rule set covers every supported year, so a blocked report carries that one (T-503)
         ruleset = RULESET if isinstance(built, Blocked) else built.ruleset
-        return Report(built, _stale(run), run.automatic, settings(run), digest, ruleset=ruleset)
+        return Report(
+            built,
+            _stale(run),
+            run.automatic,
+            settings(run),
+            digest,
+            ruleset=ruleset,
+            after_the_fact=run.after_the_fact,
+        )

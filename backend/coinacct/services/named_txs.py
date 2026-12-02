@@ -10,7 +10,7 @@ of every chain sync (`services.chain_sync.sync`), caches the rest of what the le
   account's script (`storage.chain_cache.activity_for`: the coins it received, which the ledger passes
   to the engine as `Received`, ADR 0041 §4), read in one snapshot. A txid is skipped once the cache
   holds a copy the ledger can use (`Tx.whole`, as `services.ledger` reads it), or a coinbase, which
-  never is whole (the ledger takes one as received as it is, and blocks a link to it, `bad_link`),
+  never is whole (the ledger takes one as it is, received or linked: `services.ledger._linked`),
   and every copy's position in its block is
   known: asking again could add nothing.
 - **Positions (ADR 0046 §5):** the ledger orders chain events by height, then position in the block.
@@ -45,11 +45,13 @@ of every chain sync (`services.chain_sync.sync`), caches the rest of what the le
 - **Errors:** a txid the node doesn't have, or has only in a block outside its active chain, is
   skipped (`not_found`), and so is one whose reply couldn't be read or is over a budget, or that the
   user DB refuses to cache (a cached copy that can't change, a height it won't take): `refused`.
-  The ledger then blocks the event as `no_transaction`, or the link as `bad_link`. A node that fails,
-  is syncing or garbles its tip, a cancel, a busy user DB, or one that refuses a read (a `DbError`,
-  or a raw SQLite error, logged by its SQLite code name) stops the step. Every one is logged by its
-  class name only, never the node's or SQLite's text, which can name the user's transactions (T-201,
-  T-403). The step never fails the sync: confirmed progress is kept, and the next sync goes on.
+  The ledger then blocks the event, or the arrival its link names, as `no_transaction`, unless what is
+  known already shows the link wrong (`bad_link`, #527; or `identical_outputs`), across events too
+  (#534). A node that fails, is syncing or garbles its tip, a cancel, a busy user DB, or one that refuses
+  a read (a `DbError`, or a raw SQLite error, logged by its SQLite code name) stops the step. Every one is
+  logged by its class name only, never the node's or SQLite's text, which can name the user's
+  transactions (T-201, T-403). The step never fails the sync: confirmed progress is kept, and the next
+  sync goes on.
 """
 
 from __future__ import annotations

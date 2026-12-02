@@ -45,8 +45,8 @@ the engine (`doxx.engine`) and lists the user's unspent outputs (`history.own_ut
 
 A group's doxx set is the entities with a link to the coin, certain or inferred; each link keeps the
 engine's provenance. The reply gives an empty set for a coin with no known link; the view must call it
-that, never "private" (T-505). Basis and holding period need per-coin lots (M6's coin tracing, #293),
-so the plan doesn't have them yet.
+that, never "private" (T-505). The plan carries no basis: the view joins the holdings report's per-coin
+lots (`coins`) by outpoint for each coin's basis and holding period.
 
 The engine refusing the graph means the cache contradicts itself: a fixed refusal, which the API shows
 as a 422 with no chain data in it (T-403). So does the activity contradicting a cached transaction
@@ -69,7 +69,6 @@ from coinacct.storage.chain_cache import Activity, reference_tip, scan_target
 from coinacct.storage.chain_state import Tip, last_tip
 from coinacct.storage.db import Connection
 
-NOT_YET = ("basis", "holding_period")  # per-coin lots come with M6's coin tracing (#293)
 DAMAGED = "the cached chain data is damaged (T-408); remove the user DB's cache and sync again"
 
 

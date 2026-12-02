@@ -77,6 +77,10 @@ const alternatives = (p: Part[]) => p.map(figures).join("; ");
 
 // A traced spend that can't run in chain order names the other event and the remedy (ADR 0046 §1).
 function untraced(event: number, reason: string, other?: number, otherTxid?: string): string {
+  // links that over-fill an output with earlier events' links, the first of them `other` (#534): the
+  // wrong link may be any of them
+  if (reason === "bad_link" && other !== undefined)
+    return `Event ${event} can't be traced: its links, with those of earlier events (the first of them event ${other}), claim more of an output than the output holds. One of these events' links is wrong: under Coin tracing, check every event linked to that output against the transaction, and correct the wrong link by removing it and adding the right one.`;
   if (reason === "chain_order" && other !== undefined)
     return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time (or your override of it), or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
@@ -85,7 +89,7 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
     return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time. Correct one of their timestamps, or unlink or correct the other event.`;
   if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
   if (reason === "no_transaction")
-    return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again. If it stays blocked, check the transaction ID entered for event ${event}: to correct it, remove the event and add it again.`;
+    return `Event ${event}'s transaction isn't in the chain cache yet, isn't complete there yet, or its place in its block isn't known yet. Sync the chain again. If it stays blocked, check the transaction ID entered for event ${event}, or, if it has links, the transaction they name: to correct an ID, remove the event and add it again; to correct a link, remove the event's links under Coin tracing and add the right one.`;
   if (reason === "override_stale") return OVERRIDE_STALE(`Event ${event}'s transaction`);
   if (reason === "arrival_order" && other !== undefined)
     return `Event ${event} is recorded after its coin's block time, so it must run just before the coin, but that would change its order with event ${other}, of one of its accounts. Correct one of their timestamps (or a block-time override), or unlink or correct event ${other}.`;
@@ -275,6 +279,21 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
           Automatic mode set aside your stored choice of lots for event{r.automatic.length > 1 ? "s" : ""}{" "}
           {r.automatic.join(", ")}: the account's standing method chose them (ADR 0021).
         </p>
+      )}
+      {r.after_the_fact.length > 0 && (
+        <div className="report-warning report-after-the-fact">
+          <h4>Coin tracing records changed after the fact</h4>
+          <ul>
+            {r.after_the_fact.map((m) => (
+              <li key={m.log}>
+                {m.kind === "link"
+                  ? `A link to output ${m.subject} was changed on ${m.at}, after transaction ${m.txid} spent it (${m.coin_at}).`
+                  : `Account ${m.subject}'s tracking start was changed on ${m.at}, after a coin it classifies (as a pool draw or an unrecorded receipt) arrived in transaction ${m.txid} (${m.coin_at}).`}
+              </li>
+            ))}
+          </ul>
+          <p>The figures use the records as they are now (ADR 0041 §5, ADR 0050). A record's first entry is never listed here.</p>
+        </div>
       )}
       {r.late !== undefined && r.late.length > 0 && (
         <div className="report-warning report-late">
@@ -549,6 +568,13 @@ function MovementEntry({ m }: { m: Movement }) {
     lines.push(["Lots replaced", m.replaced.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}${c.loss_basis !== null ? `, loss basis ${c.loss_basis} from ${c.loss_from ?? ""}` : ""}${c.always_long ? ", inherited" : ""}`).join("; ")]);
   if (m.lots !== undefined && m.lots.length > 0)
     lines.push(["Lots allocated", m.lots.map((l) => `${l.lot}: ${btc(l.sats)} BTC acquired ${l.acquired}, basis ${l.basis}${l.received !== null ? `, a gift received ${l.received}` : ""}${l.loss_basis !== null ? `, loss basis ${l.loss_basis}` : ""}${l.always_long ? ", inherited" : ""}`).join("; ")]);
+  if (m.fees.length > 0)
+    lines.push([
+      "Fee basis",
+      m.fees
+        .map((f) => `${f.lot}, ${btc(f.sats)} BTC, basis ${f.basis}${f.loss_basis !== null ? ` (loss basis ${f.loss_basis})` : ""}: ${f.onto === null ? "not recovered" : f.kept ? (f.onto === f.lot ? "stays with the lot" : `stays with the lot, split off as ${f.onto}`) : `joined ${f.onto}`}`)
+        .join("; "),
+    ]);
   if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
   return (
     <li className="audit-entry" data-event={m.event ?? m.outpoint ?? m.transaction}>

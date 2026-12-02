@@ -143,8 +143,10 @@ function CoSpendPanel(props: {
   version: number;
   busy: boolean; // the mixing flag is being saved
   onTagged: (script: string, owner: GraphOwner, address: string | null) => void;
+  // the answer the graph's own read of this transaction just got, handed over once (#411)
+  takeOpened: (txid: string, blockhash: string | null) => CoSpend | null | undefined;
 }) {
-  const { node, session, accounts, version, busy, onTagged } = props;
+  const { node, session, accounts, version, busy, onTagged, takeOpened } = props;
   const [cospend, setCospend] = useState<CoSpend | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [chosen, setChosen] = useState<Record<string, string>>({});
@@ -157,6 +159,17 @@ function CoSpendPanel(props: {
   useEffect(() => {
     const mine = ++loads.current;
     setError(null);
+    // Owner picks were made against the last answer: none carries over to the next, so with more than
+    // one choice the user always picks again (after a write, a flag save or a reload; #413, #411).
+    setChosen({});
+    // The transaction was just read to open it: its answer is shown as it is, not read again. Only the
+    // first load can take it; a saved flag or a write reads again (`version`, `reloads`). (Under React's
+    // development StrictMode the effect runs twice, and the second run reads again: production doesn't.)
+    const opened = version === 0 && reloads === 0 ? takeOpened(node.txid, node.blockhash) : undefined;
+    if (opened !== undefined) {
+      setCospend(opened ?? { withheld: null, candidates: [], suggestions: [] });
+      return;
+    }
     setCospend(null); // nothing from the last answer stays acceptable while the next one loads
     getGraphTx(session, node.txid, node.blockhash).then(
       (tx) => {
@@ -169,7 +182,7 @@ function CoSpendPanel(props: {
         }
       },
     );
-  }, [session, node.txid, node.blockhash, version, reloads]);
+  }, [session, node.txid, node.blockhash, version, reloads, takeOpened]);
 
   const accountName = (id: number) => accounts?.tax_accounts.find((a) => a.id === id)?.name ?? `account ${id}`;
   const entityName = (id: number) =>
@@ -428,8 +441,9 @@ function TxPanel(props: {
   accounts: Accounts | null;
   onMixing: (txid: string, mixing: boolean) => void;
   onTagged: (script: string, owner: GraphOwner, address: string | null) => void;
+  takeOpened: (txid: string, blockhash: string | null) => CoSpend | null | undefined;
 }) {
-  const { node, session, accounts, onMixing, onTagged } = props;
+  const { node, session, accounts, onMixing, onTagged, takeOpened } = props;
   const [version, setVersion] = useState(0); // a saved mixing flag changes what is suggested
   const [saving, setSaving] = useState(false);
   const [mixing, setMixingChoice] = useState(node.mixing ?? false); // the user's, never the suggestion's
@@ -500,6 +514,7 @@ function TxPanel(props: {
         version={version}
         busy={saving}
         onTagged={onTagged}
+        takeOpened={takeOpened}
       />
     </>
   );
@@ -688,6 +703,15 @@ export function Graph({ session }: { session: string }) {
   const cyRef = useRef<cytoscape.Core | null>(null);
   const [graph, setGraph] = useState<GraphModel>(emptyGraph);
   const [selected, setSelected] = useState<string | null>(null);
+  // The co-spend answer of the transaction just opened, for its panel to take once instead of reading it
+  // again (#411). A selection the user makes drops it, so only the opening's own selection can take it.
+  // Held per transaction, so overlapping openings can't drop each other's answers.
+  const opened = useRef(new Map<string, CoSpend | null>());
+  const [opens, setOpens] = useState(0); // each opening remounts its panel, which takes the answer once
+  const select = (id: string | null) => {
+    opened.current.clear();
+    setSelected(id);
+  };
   const [txidText, setTxidText] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<Accounts | null>(null);
@@ -717,9 +741,9 @@ export function Graph({ session }: { session: string }) {
       autoungrabify: true,
       wheelSensitivity: 0.3,
     });
-    cy.on("tap", "node", (event) => setSelected(event.target.id() as string));
+    cy.on("tap", "node", (event) => select(event.target.id() as string));
     cy.on("tap", (event) => {
-      if (event.target === cy) setSelected(null);
+      if (event.target === cy) select(null);
     });
     cyRef.current = cy;
     return () => {
@@ -772,11 +796,20 @@ export function Graph({ session }: { session: string }) {
     if (selected) cy.$id(selected).select();
   }, [graph, selected]);
 
+  const takeOpened = useCallback((txid: string, blockhash: string | null) => {
+    const key = `${txid}:${blockhash ?? ""}`;
+    const held = opened.current.get(key);
+    opened.current.delete(key); // only this transaction's: another opening's answer stays held
+    return held;
+  }, []);
+
   const open = useCallback(
     async (txid: string, blockhash: string | null) => {
       setError(null);
       try {
         const tx = await getGraphTx(session, txid, blockhash);
+        opened.current.set(`${tx.txid}:${tx.blockhash ?? ""}`, tx.cospend);
+        setOpens((n) => n + 1);
         setGraph((g) => addTx(g, tx));
         setSelected(txId(tx.txid));
       } catch (e) {
@@ -823,7 +856,7 @@ export function Graph({ session }: { session: string }) {
         Open
       </button>
       {graph.nodes.size > 0 && (
-        <button id="graph-clear" type="button" onClick={() => (setGraph(emptyGraph()), setSelected(null))}>
+        <button id="graph-clear" type="button" onClick={() => (setGraph(emptyGraph()), select(null))}>
           Clear
         </button>
       )}
@@ -834,12 +867,13 @@ export function Graph({ session }: { session: string }) {
           {node === undefined && <p>Select a transaction or an output.</p>}
           {node?.kind === "tx" && (
             <TxPanel
-              key={node.id}
+              key={`${node.id}:${opens}`}
               node={node}
               session={session}
               accounts={accounts}
               onMixing={(txid, mixing) => setGraph((g) => setMixingFlag(g, txid, mixing))}
               onTagged={(script, owner, address) => setGraph((g) => setOwner(g, script, owner, address))}
+              takeOpened={takeOpened}
             />
           )}
           {node?.kind === "output" && (
@@ -863,7 +897,7 @@ export function Graph({ session }: { session: string }) {
               type="button"
               className={n.id === selected ? "graph-node selected" : "graph-node"}
               data-node={n.id}
-              onClick={() => setSelected(n.id)}
+              onClick={() => select(n.id)}
             >
               {n.kind === "tx" ? `Transaction ${n.txid}` : `Output ${n.txid}:${n.n}`}
             </button>

@@ -470,6 +470,33 @@ class Moved:
 
 
 @dataclass(frozen=True)
+class FeeBasis:
+    """Where the basis of a coin-traced wallet's fee sats went, for the audit trail (ADR 0043): a
+    consolidation's, from `lot` onto `onto`: a traced one's, the lot on the change that keeps it (the same
+    lot where the fee's own fragment stays on it); an untraceable one's (by FIFO), the same lot or the
+    wallet's oldest lot left; nowhere (`onto` None, not recovered) for a gift's, and for an untraceable
+    consolidation's (by FIFO) where no lot is left in the wallet to take it. `basis` is the basis that
+    went to `onto`: from another lot, added to it, the lower of a gift lot's two (ADR 0043), the lot's
+    other basis not recorded; from the fee's own lot, its gain basis, kept where `onto` is `lot` (nothing
+    is added: the lot's sats shrink) and added to its split-off fragment otherwise; with no `onto`, the
+    lot's own gain basis, lost. By FIFO a lot may hold basis an earlier fee lot of the same transaction
+    passed to it, so the records' bases can't be summed. `loss_basis` is the loss basis that went with it:
+    None where `onto` has none; where `onto` is None, the lot's own (None where it had none). `kept`: the
+    basis stayed with the fee's own lot (`onto` is `lot`, or the fragment of it this transaction split
+    off), both bases as they were, rather than joining another lot; the view and the CSV tell the two
+    apart by it, not by the lots' names. Transfers and sales record theirs on the part or row that carries
+    it (`Moved.carried_fee`, `Allocation.carried_fee`)."""
+
+    event: str  # the consolidation's wallet transaction, or the gift
+    lot: str
+    sats: int
+    basis: Decimal
+    loss_basis: Decimal | None
+    onto: str | None
+    kept: bool = False
+
+
+@dataclass(frozen=True)
 class LateIdentification:
     """A choice made after its disposal whose lots differ from the standing method's (ADR 0021 §2).
     `standing` is what the standing method would have used, with its figures, shown with the warning
@@ -572,6 +599,7 @@ class Result:
     opening_late: tuple[LateOpening, ...] = ()  # opening allocations recorded late (warnings)
     opening_differs: tuple[OpeningDiffers, ...] = ()  # allocated basis by date not the replaced (warnings)
     events: tuple[Event, ...] = ()  # the events the run took, in order: what a report was built from
+    fees: tuple[FeeBasis, ...] = ()  # where consolidations' and wallet gifts' fee basis went (ADR 0043)
 
 
 @dataclass(frozen=True)
@@ -719,6 +747,7 @@ class _Engine:
         self._seen: set[str] = set()
         self._allocations: list[Allocation] = []
         self._gifts: list[GiftGiven] = []
+        self._fees: list[FeeBasis] = []
         self._late: list[LateIdentification] = []
         self._blocking: list[MissingLots | UnknownBasis | Untraced | OpeningMismatch | OpeningBasisAdded] = []
         self._moves: list[Moved] = []
@@ -834,6 +863,7 @@ class _Engine:
             tuple(opening_late),
             self._opening_differs(),
             events,
+            tuple(self._fees),
         )
 
     def _crossed(self, event: WalletTx | Received, recorded: Mapping[str, tuple[datetime, str]]) -> None:
@@ -1422,7 +1452,7 @@ class _Engine:
         elif isinstance(leaving, Disposal):
             self._fifo_disposal(leaving, fee)
         elif fee:
-            self._fifo_consolidation(c.account, fee)
+            self._fifo_consolidation(c.id, c.account, fee)
         for extra in c.also:
             if isinstance(extra, Transfer):
                 self._transfer(extra, untraced=True)
@@ -1453,21 +1483,29 @@ class _Engine:
             left -= n
         self._traced_disposal(d, leave, fees)
 
-    def _fifo_consolidation(self, account: str, fee: int) -> None:
+    def _fifo_consolidation(self, tx: str, account: str, fee: int) -> None:
         """An untraceable consolidation's fee by FIFO: its basis stays with the same lot where any of it
         remains, else joins the wallet's oldest remaining lot (ADR 0043's whole-wallet FIFO rule)."""
         picks, _ = self._standing(account, fee)
         for pick in picks:
             o = self._lots[pick.lot]
             if o.sats > pick.sats:
+                stays = (share(o.basis, pick.sats, o.sats), _share_or_none(o.loss_basis, pick.sats, o.sats))
                 o.sats -= pick.sats
+                self._fees.append(FeeBasis(tx, pick.lot, pick.sats, *stays, pick.lot, kept=True))
                 continue
             basis, loss = self._take(pick.lot, pick.sats)
             rest = next((r for r in self._open.get(account, []) if r.sats), None)
+            moved = _lower(basis, loss)
             if rest is not None:
-                rest.basis = add(rest.basis, _lower(basis, loss))
+                rest.basis = add(rest.basis, moved)
                 if rest.loss_basis is not None:
-                    rest.loss_basis = add(rest.loss_basis, _lower(basis, loss))
+                    rest.loss_basis = add(rest.loss_basis, moved)
+            if rest is None:  # no lot left to take it: lost, as a gift's is, with the lot's own bases
+                self._fees.append(FeeBasis(tx, pick.lot, pick.sats, basis, loss, None))
+                continue
+            joined = None if rest.loss_basis is None else moved
+            self._fees.append(FeeBasis(tx, pick.lot, pick.sats, moved, joined, rest.lot.id))
 
     def _apply_traced(self, c: WalletTx, leaving: Disposal | Transfer | None, traced: tracing.Traced) -> None:
         self._spent.update(i.outpoint for i in c.inputs)
@@ -1517,7 +1555,10 @@ class _Engine:
         taken: list[tuple[tracing.FeeCarry, Decimal, Decimal | None]] = []
         for k in carries:  # the fee first
             if k.lot == k.onto and not splits[k.onto, k.vout]:  # its own fragment: the lot keeps the basis
-                self._lots[k.lot].sats -= k.sats
+                o = self._lots[k.lot]
+                stays = (share(o.basis, k.sats, o.sats), _share_or_none(o.loss_basis, k.sats, o.sats))
+                o.sats -= k.sats
+                self._fees.append(FeeBasis(c.id, k.lot, k.sats, *stays, k.lot, kept=True))
                 continue
             basis, loss = self._take(k.lot, k.sats)
             taken.append((k, basis, loss))
@@ -1530,13 +1571,16 @@ class _Engine:
                 coin[new] = self._lots[new].sats
                 lots[onto, vout] = new
         for k, basis, loss in taken:  # then the fee's basis onto them
-            entry = self._lots[lots.get((k.onto, k.vout), k.onto)]
+            onto = lots.get((k.onto, k.vout), k.onto)
+            entry = self._lots[onto]
             same = k.lot == k.onto  # a part of the fee's own lot: both bases move together
-            entry.basis = add(entry.basis, basis if same else _lower(basis, loss))
+            gain = basis if same else _lower(basis, loss)
+            entry.basis = add(entry.basis, gain)
+            joined = None
             if entry.loss_basis is not None:
-                entry.loss_basis = add(
-                    entry.loss_basis, loss if same and loss is not None else _lower(basis, loss)
-                )
+                joined = loss if same and loss is not None else _lower(basis, loss)
+                entry.loss_basis = add(entry.loss_basis, joined)
+            self._fees.append(FeeBasis(c.id, k.lot, k.sats, gain, joined, onto, kept=same))
 
     def _split_off(self, account: str, lot_id: str, sats: int, new: str) -> None:
         """`sats` of a lot become a lot of their own in the same account, with its FIFO date (placed after
@@ -1556,8 +1600,9 @@ class _Engine:
             picks = self._in_fifo_order(d.account, [Pick(lot, n) for lot, n in leave.items()])
             allocations, _ = self._split(d, proceeds, picks, apply=True)
             self._gifts.extend(self._gift(a) for a in allocations)
-            for lot, n in fee.items():
-                self._take(lot, n)
+            for lot, n in fee.items():  # not recovered: recorded for the audit trail
+                basis, loss = self._take(lot, n)
+                self._fees.append(FeeBasis(d.id, lot, n, basis, loss, None))
             return
         # The rows are the outputs' lots, with the proceeds what was received; then the fee's sats leave,
         # their bases set aside. Each fee lot's basis then joins the row for the same lot (both of a
@@ -2038,6 +2083,11 @@ def _fifo_arrivals(t: Transfer, picks: Sequence[Pick]) -> list[tuple[Pick, int]]
         arriving -= arrive
         out.append((p, arrive))
     return out
+
+
+def _share_or_none(basis: Decimal | None, sats: int, of: int) -> Decimal | None:
+    """`sats`' share of a basis a lot may not have (a loss basis: None when it has none)."""
+    return None if basis is None else share(basis, sats, of)
 
 
 def _lower(basis: Decimal, loss: Decimal | None) -> Decimal:
