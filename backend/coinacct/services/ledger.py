@@ -63,7 +63,7 @@ run (THREAT_MODEL T-501, T-507, T-508).
     a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
     the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
     links are left out and it blocks (`bad_link`; `no_transaction` while a sync can still settle it,
-    `_link_block`, #527): its lots stay in the wallet's pool, so spending
+    `_link_check`, #527): its lots stay in the wallet's pool, so spending
     the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
     transaction with the same value and script (`identical_outputs`, §3), whichever events link them:
     the canonical order can't tell them apart, and the lots they'd get may differ. A single
@@ -268,7 +268,7 @@ class Unchecked:
     """Blocking: what the ledger's own checks of the chain data found (ADR 0041 §1, §3, §5; T-207),
     naming the stored event. `bad_link`: its links were left out (`traced_wallets`), since the chain
     contradicts them or no sync can settle them; while the next sync still can (their transaction isn't
-    cached, whole or placed yet), it is `no_transaction` instead, as for a spend (#527, `_link_block`).
+    cached, whole or placed yet), it is `no_transaction` instead, as for a spend (#527, `_link_check`).
     `identical_outputs`: its links were left out, since an output they name shares value and script
     with another linked output of its transaction, and more than one event, or one that isn't an
     acquisition, links them (§3).
@@ -444,7 +444,9 @@ def _usable(chain: Chain, txid: str) -> Tx | None:
     return copies[0]
 
 
-def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int) -> Check:
+def _link_check(
+    chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int
+) -> Check | Literal["over_value"]:
     """Why an arrival's links were left out (#527): `bad_link` when the cache contradicts them already, or
     no sync can settle them; `no_transaction` while the next sync still can, as for a spend.
     - `bad_link`: one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in
@@ -457,15 +459,25 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
       node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
       wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
       is traced: if its wallet stays out of tracing, the link may stand, so it waits.
-    This judges one event's links. `traced_wallets` then judges a waiting link against every other
-    link to the same copy, so what is known already contradicts it across events too (#534): a link that,
-    with the links before it in the engine's order, claims more of an output than it holds is `bad_link`,
-    naming the first earlier event whose links count (the wrong link may be another), while the earlier
-    links still wait, as the engine takes them once the copy is placed; and links to identical outputs
-    are `identical_outputs` unless one acquisition links them all (`_identical`). The over-fill check
-    (`_overfilled`) runs only on a transaction no withdrawal or self-transfer links, and leaves out the
-    links on identical outputs. A link to a coin already spent is the engine's, once the copy is placed,
-    since only then is it known which came first."""
+    This judges one event's links. `traced_wallets` then judges a waiting link against every other link to the
+    same copy, so what is known already contradicts it across events too (#534): a link that, with the links
+    before it in the engine's order, claims more of an output than it holds is `bad_link`, naming the first
+    earlier event whose links count (the wrong link may be another), while the earlier links still wait, as
+    the engine takes them once the copy is placed; and links to identical outputs are `identical_outputs`
+    unless one acquisition links them all (`_identical`). The over-fill check (`_overfilled`) runs only on a
+    transaction no withdrawal or self-transfer links, and leaves out the links on identical outputs and those
+    over an output's value, which hold none of it in the engine; such a link (`over_value` here, `bad_link` in
+    `_arrivals`) is judged with the waiting ones, so that one of identical outputs is `identical_outputs`, as
+    once placed (#539). Not when a wallet may spend in its transaction (a stored leaving event of a
+    self-custody wallet names it, or the sync saw it spend a wallet's coin; `_arrivals`): its outputs' links
+    are `bad_link` once it is placed if that spend is traced, so the link stays `bad_link`, its twin waiting.
+    That errs to the old verdict: if the spend isn't traced then, both are `identical_outputs`; and a spend
+    the sync hasn't seen yet (a wallet's scan short of the block) can turn them `bad_link` once it is. Only
+    the reason shown changes; every one blocks. A link to a coin already spent is the engine's, once the copy
+    is placed, since only then is it known which came first. These verdicts are the cached copy's: a reorg
+    that moves the transaction before it is placed may change them, and it puts the txid in the review queue,
+    which blocks reports while it is there (`Run.reorged` for a stored event's txid, `Run.reorged_txids` for
+    another's; clearing it is #359; #540)."""
     txid = held[0].link.txid if held else None
     if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
         return "bad_link"
@@ -475,7 +487,7 @@ def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: i
     if len(copies) != 1 or _coins(e, wallet, held, copies[0], chain.owners) is None:
         return "bad_link"
     if any(h.link.sats > copies[0].outputs[h.link.vout].sats for h in held):  # vouts checked by `_coins`
-        return "bad_link"  # over its output's value, which the engine would block (ADR 0041 §1)
+        return "over_value"  # `bad_link`: over its output's value, which the engine blocks (ADR 0041 §1)
     if not (copies[0].whole or copies[0].coinbase):
         return "no_transaction"  # the next sync completes it
     return "bad_link" if txid in chain.places else "no_transaction"  # else the next sync places it
@@ -548,12 +560,28 @@ def traced_wallets(
     spent_txs = {tx.txid for tx in spends.values()} | {
         u.tx.txid for k, u in unnamed.items() if k in order.received
     }
+    over_value: set[int] = set()
     arrivals, waiting = _arrivals(
-        links, by_id, chain, left_out=left_out, spent_txs=spent_txs, unchecked=unchecked
+        links,
+        by_id,
+        chain,
+        left_out=left_out,
+        spent_txs=spent_txs,
+        # a transaction a wallet may spend in, though not placed yet: a stored leaving event's, or one the
+        # sync saw spend a wallet's coin; once placed, links to its outputs are `bad_link` if that spend
+        # is traced then, which isn't known yet, so an over-value link there keeps its `bad_link`
+        spending={
+            e.txid
+            for e in by_id.values()
+            if e.account in chain.self_custody and e.kind not in ACQUISITIONS and e.txid is not None
+        }
+        | {r.txid for r in chain.spendings},
+        unchecked=unchecked,
+        over_value=over_value,
     )
     known = {**{i: (tx, held) for i, (tx, held, _) in arrivals.items()}, **waiting}
     same = _identical(known, by_id)
-    unchecked.extend(_waiting(waiting, known, same, by_id))
+    unchecked.extend(_waiting(waiting, known, same, by_id, over_value))
     coins: dict[int, tuple[Coin, ...]] = {}
     for event_id, (tx, _, checked) in arrivals.items():
         if event_id in same:
@@ -1481,11 +1509,14 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
     *,
     left_out: set[int],
     spent_txs: set[str],
+    spending: Set[str],
     unchecked: list[Blocked],
+    over_value: set[int],
 ) -> tuple[dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]], dict[int, tuple[Tx, Sequence[Linked]]]]:
     """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a
     sync may still settle (`waiting`, with their one cached copy), which the caller judges across events
-    (#534). Every other left-out link blocks here (`_link_block`)."""
+    (#534), with those of them over an output's value in `over_value` (#539), unless their transaction
+    may be a wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`)."""
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
     waiting: dict[int, tuple[Tx, Sequence[Linked]]] = {}
     for event_id, held in sorted(links.items()):
@@ -1502,12 +1533,19 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
         if tx is None or checked is None:
             # a link the next sync can still settle says so, as a spend does, so a correct link isn't
             # taken for a wrong one (#527)
-            reason = _link_block(chain, held, e, wallet)
+            reason = _link_check(chain, held, e, wallet)
             copies = chain.txs.get(held[0].link.txid, ()) if held else ()
             if reason == "no_transaction" and len(copies) == 1:  # its one copy's outputs are known
                 waiting[event_id] = (copies[0], held)
+            elif reason == "over_value" and tx is None and copies[0].txid not in spending:
+                # over its output's value before the sync: `bad_link` for sure, but one of identical
+                # outputs is `identical_outputs` once placed (`_identical` runs before the engine's
+                # check), so it is judged with the waiting links (#539). Not on a wallet's spend's
+                # outputs: once placed, those are `bad_link` whatever they are (§2.6)
+                waiting[event_id] = (copies[0], held)
+                over_value.add(event_id)
             else:
-                unchecked.append(Unchecked(event_id, reason))
+                unchecked.append(Unchecked(event_id, "bad_link" if reason == "over_value" else reason))
             continue
         arrivals[event_id] = (tx, held, checked)
     return arrivals, waiting
@@ -1518,6 +1556,7 @@ def _waiting(
     known: Mapping[int, tuple[Tx, Sequence[Linked]]],
     same: set[int],
     by_id: Mapping[int, events.Event],
+    over_value: set[int],
 ) -> list[Unchecked]:
     """The links waiting for a sync, judged against every other link to the same copy (#534): what is
     known already contradicts them across events, or they still wait (`no_transaction`).
@@ -1526,11 +1565,14 @@ def _waiting(
     an output (`_overfilled`), naming the first earlier event whose links count toward it. A usable copy
     and a waiting one never share a txid, so only waiting links meet here: the usable ones' over-fill
     is the engine's."""
-    # an arrival in `same` never reaches the engine, so it holds none of any output for the links after it
-    over = _overfilled({i: w for i, w in waiting.items() if i not in same}, by_id)
+    # an arrival in `same` never reaches the engine, and one over an output's value is blocked by it, so
+    # neither holds any of an output for the links after it
+    over = _overfilled({i: w for i, w in waiting.items() if i not in same and i not in over_value}, by_id)
     return [
         Unchecked(i, "identical_outputs")
         if i in same
+        else Unchecked(i, "bad_link")
+        if i in over_value
         else Unchecked(i, "bad_link", over[i])
         if i in over
         else Unchecked(i, "no_transaction")
@@ -1554,8 +1596,11 @@ def _overfilled(
     account whose buys were never entered; part or none, short of lots, when the rest blocks as missing
     lots), so what it holds isn't known before the run, and it can make the engine drop an acquisition,
     on any output they share, freeing room on the others: a transaction one links is left to the sync.
-    The caller left out the arrivals on identical outputs, which never reach the engine, and checked
-    each vout is its transaction's."""
+    The caller left out the arrivals on identical outputs, which never reach the engine, and those over
+    an output's value, which hold none of it there (#539: so such a withdrawal's links, judged with the
+    waiting ones, don't make the others unknown), and checked each vout is its transaction's. A reorg
+    that moves the transaction before it is placed can change the verdict; its txid then blocks
+    reports while it is in the review queue (#540)."""
     unsure = {tx.txid for i, (tx, _) in arrivals.items() if by_id[i].kind not in ACQUISITIONS}
     held: dict[tuple[str, int], int] = {}
     first: dict[tuple[str, int], int] = {}
@@ -1571,7 +1616,7 @@ def _overfilled(
             if held.get(k, 0) + h.link.sats > tx.outputs[k[1]].sats
         ]
         if over:
-            out[event_id] = first.get(over[0])  # none: a link alone over its value (`_link_block`'s)
+            out[event_id] = first.get(over[0])  # none: the event's own links over-fill it
             continue
         for k, h in zip(keys, links, strict=True):
             held[k] = held.get(k, 0) + h.link.sats
