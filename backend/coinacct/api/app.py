@@ -1320,7 +1320,7 @@ def _event(e: Any) -> dict[str, Any]:
 def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
     """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044, T-507), or why it is
     blocked: either way with the envelope (the app version, rule set, settings, input hash and its
-    format, and unsupported list)."""
+    format, unsupported list, and whether coin-traced wallets were checked against the mempool)."""
     shown: dict[str, Any] = {
         "stale": [
             {"event": s.event, "method": s.method, "standing_order": s.standing_order, "warning": s.warning}
@@ -1347,7 +1347,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         "input_hash": out.input_hash,
         "input_hash_format": out.input_hash_format,
         "unsupported": list(out.unsupported),
-        # whether unconfirmed transactions were checked: not offline (#475, T-207)
+        # whether coin-traced wallets were checked against the mempool: not offline (#475, T-207)
         "mempool_checked": out.mempool_checked,
     }
     report = out.report

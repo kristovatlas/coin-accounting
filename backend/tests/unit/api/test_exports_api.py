@@ -16,6 +16,7 @@ import pytest
 from coinacct.api import runtime
 from coinacct.api.app import create_app
 from coinacct.api.session import Sessions
+from coinacct.chain.mempool import UNKNOWN, MempoolView
 from coinacct.domain.chain import Outpoint, TxIn, TxOut
 from coinacct.domain.secret import Secret
 from coinacct.services.events import Events
@@ -51,7 +52,8 @@ AT = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)  # the export's clock
 class Exporting(World):
     """The reports' world, served with the export routes, a fixed clock and a shutdown switch."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, mempool: MempoolView | None = None) -> None:
+        """`mempool`: the chain jobs' view the ledger reads; None, as offline, unless given (#475)."""
         super().__init__(tmp_path)
         self.data = open_data_dir(str(tmp_path / "data"))
         self.stopping = False
@@ -62,7 +64,7 @@ class Exporting(World):
             status=lambda: NodeStatus(online=False, chain="regtest", reasons=()),
             on_quit=lambda: None,
             events=Events(self.db, reader, now=lambda: NOW),
-            reports=Reports(Ledger(reader)),
+            reports=Reports(Ledger(reader, lambda: mempool)),
             exports=Exports(self.data, lambda: self.stopping, clock=lambda: AT),
         )
         session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
@@ -537,3 +539,29 @@ def test_a_withdrawals_created_lot_names_its_account_in_the_csv_adr0009(w: Expor
     )
     moved = rows[(str(withdrawal), "moved")]
     assert (moved["into"], moved["part_account"]) == (f"{lot}@{withdrawal}", str(w.wallet))
+
+
+def test_online_the_envelope_says_coin_traced_wallets_were_checked_475(tmp_path: Path) -> None:
+    """T-207: with the chain jobs' view there, the JSON and the CSV say the check was made (a pass that
+    covers the traced wallet); before any pass the wallet blocks, and the blocked report still says so.
+    Offline (the other tests) they say it wasn't."""
+    covered = MempoolView((), frozenset({WALLET_SCRIPT}), TIP.blockhash)
+    w = Exporting(tmp_path, covered)
+    try:
+        w.sale()
+        assert w.get("/api/reports/8949?year=2025").json()["mempool_checked"] is True
+        reply = w.post("/api/exports/8949", {"year": "2025"})
+        assert reply.status == 201, reply.body
+        text = (w.data.root / "exports" / reply.json()["name"]).read_bytes().decode("utf-8")
+        envelope = _parts(text)[-1]
+        assert [v for k, v in envelope[1:] if k == "mempool_checked"] == ["yes"]
+    finally:
+        w.db.close()
+    (tmp_path / "unknown").mkdir()
+    w = Exporting(tmp_path / "unknown", UNKNOWN)
+    try:
+        w.sale()
+        out = w.get("/api/reports/8949?year=2025").json()
+        assert (out["blocked"][0]["reason"], out["mempool_checked"]) == ("mempool_unchecked", True)
+    finally:
+        w.db.close()

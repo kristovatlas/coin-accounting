@@ -291,8 +291,8 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
         <dt>Unconfirmed transactions</dt>
         <dd className="envelope-mempool">
           {r.mempool_checked
-            ? "Checked against your node's mempool."
-            : "Not checked: the app ran offline, so an unconfirmed transaction in a wallet couldn't block this report."}
+            ? "Coin-traced wallets are checked against your node's mempool: one with an unconfirmed transaction, or that no current pass covered, blocks this report. Other accounts aren't checked."
+            : "Not checked: the app ran offline, so an unconfirmed transaction in a coin-traced wallet couldn't block this report."}
         </dd>
         <dt>Accounts</dt>
         <dd className="envelope-accounts">

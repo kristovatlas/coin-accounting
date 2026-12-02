@@ -466,7 +466,7 @@ export type Envelope = {
   input_hash: string;
   input_hash_format: number;
   unsupported: string[];
-  /** Whether unconfirmed transactions were checked against the node's mempool: false offline (#475, T-207). */
+  /** Whether coin-traced wallets were checked against the node's mempool: false offline (#475, T-207). */
   mempool_checked: boolean;
   /** The stated tax positions (PLAN §8), ADR 0040's among them: on a blocked report too (PLAN M7). */
   positions: string[];

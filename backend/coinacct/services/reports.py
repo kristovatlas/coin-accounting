@@ -235,8 +235,9 @@ class Report[T]:
     app_version: str = APP_VERSION
     ruleset: str = RULESET  # the built report's; a blocked one's every supported year's (`_report`)
     unsupported: tuple[str, ...] = UNSUPPORTED
-    # whether unconfirmed transactions were checked (#475, T-207: not offline): beside the hash, not in it
-    mempool_checked: bool = True
+    # whether coin-traced wallets were checked against the mempool (#475, T-207: not offline): beside the
+    # hash, not in it; False unless set (fails closed)
+    mempool_checked: bool = False
 
 
 class _Ruled(Protocol):
