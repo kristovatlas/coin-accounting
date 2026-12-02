@@ -104,7 +104,8 @@ Routes:
   `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
   is logged).
   `GET /api/block-times` lists the user's block time overrides that hold, each with its transaction's
-  cached block time and whether it still applies there (#479: else it blocks); `POST /api/block-times` sets
+  cached block time and whether it still applies there (#479: a moved or out-of-range one blocks a
+  report that uses its transaction); `POST /api/block-times` sets
   one for a cached confirmed transaction (ADR 0046 §6: within two hours of its block time, in whole
   seconds), replacing a holding one; `POST /api/block-times/withdraw` withdraws one (T-408: each is logged).
   A refusal is a 422 with a fixed message, a busy DB 503.

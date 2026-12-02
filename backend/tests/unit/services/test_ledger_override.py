@@ -54,16 +54,7 @@ EARLY = datetime(2025, 3, 1, 23, 55, tzinfo=UTC)  # the second's, dated before i
 
 
 def _first_spend(chain: Chain) -> int:
-    first = chain.tx(
-        h(2),
-        150,
-        LATE,
-        ((Outpoint(h(1), 0), TxOut(1_000, WALLET_SCRIPT, KEYHASH)),),
-        (TxOut(600, STRANGER, KEYHASH), TxOut(390, WALLET_SCRIPT, KEYHASH)),
-    )
-    return ev.add_event(
-        chain.conn, ev.Event("spend", chain.wallet, LATE, 600, D("30.00"), txid=first.txid), at=AT
-    )
+    return _first_spend_at(chain, LATE)
 
 
 def test_an_override_is_the_remedy_for_a_spend_pushed_past_midnight_adr0046(
@@ -164,9 +155,14 @@ def test_an_override_that_pushes_the_next_spend_past_midnight_blocks_it_naming_t
     chain.bought()
     first = _first_spend_at(chain, datetime(2025, 3, 1, 23, 50, tzinfo=UTC))
     second = _second_spend(chain, datetime(2025, 3, 1, 23, 55, tzinfo=UTC))
-    assert ledger.run().unchecked == ()  # without the override, both run on 1 March
-    bt.set_block_time(conn, h(2), datetime(2025, 3, 2, 0, 20, tzinfo=UTC), made_at=AT)
-    assert ledger.run().unchecked == (Unchecked(second, "chain_date", first),)
+    assert ledger.run().blocking == ()  # without the override, both run on 1 March, nothing blocks
+    override = bt.set_block_time(conn, h(2), datetime(2025, 3, 2, 0, 20, tzinfo=UTC), made_at=AT)
+    run = ledger.run()
+    assert run.blocking == (Unchecked(second, "chain_date", first),)
+    assert wallet_txs(run) == []  # the wallet is left out
+    # the remedy the block names: change the first spend's override (here, withdraw it), and it clears
+    bt.withdraw_block_time(conn, override, at=AT)
+    assert ledger.run().blocking == ()
 
 
 def test_an_override_that_pushes_the_next_spend_past_an_off_chain_event_blocks_it_479(
@@ -175,7 +171,8 @@ def test_an_override_that_pushes_the_next_spend_past_an_off_chain_event_blocks_i
     """ADR 0046 §1: the second spend's window runs from its own block time to the moment the first
     spend's later override pushes it to; an off-chain event of its wallet inside it (a buy with no
     transaction, at 13:00) would run on the wrong side of it, so it blocks (`chain_order`, naming it).
-    The same day: no `chain_date`."""
+    The same day: no `chain_date`. The buy is no crossing for the first spend, though between its block
+    time and its override: its own window starts at the override (ADR 0046 §6)."""
     conn, ledger = db
     chain.bought()
     _first_spend_at(chain, datetime(2025, 3, 1, 12, tzinfo=UTC))
@@ -183,6 +180,8 @@ def test_an_override_that_pushes_the_next_spend_past_an_off_chain_event_blocks_i
     buy = ev.add_event(
         conn, ev.Event("buy", chain.wallet, datetime(2025, 3, 1, 13, tzinfo=UTC), 500, D("5.00")), at=AT
     )
-    assert ledger.run().unchecked == ()  # the buy is after both: nothing crosses it
+    assert ledger.run().blocking == ()  # the buy is after both: nothing crosses it, nothing blocks
     bt.set_block_time(conn, h(2), datetime(2025, 3, 1, 13, 30, tzinfo=UTC), made_at=AT)
-    assert ledger.run().unchecked == (Unchecked(second, "chain_order", buy),)
+    run = ledger.run()
+    assert run.blocking == (Unchecked(second, "chain_order", buy),)
+    assert wallet_txs(run) == []  # the wallet is left out
