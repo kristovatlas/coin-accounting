@@ -288,6 +288,12 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
         <dd className="envelope-time-zone">{r.settings.time_zone}</dd>
         <dt>Confirmations required</dt>
         <dd className="envelope-confirmations">{r.settings.confirmations}</dd>
+        <dt>Unconfirmed transactions</dt>
+        <dd className="envelope-mempool">
+          {r.mempool_checked
+            ? "Checked against your node's mempool."
+            : "Not checked: the app ran offline, so an unconfirmed transaction in a wallet couldn't block this report."}
+        </dd>
         <dt>Accounts</dt>
         <dd className="envelope-accounts">
           {r.settings.accounts

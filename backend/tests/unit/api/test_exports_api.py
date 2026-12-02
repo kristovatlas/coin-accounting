@@ -137,6 +137,8 @@ def test_the_8949_export_is_written_under_the_apps_name_with_its_envelope_t503(w
         shown["app_version"],
     )
     assert fields["input_hash_format"] == str(shown["input_hash_format"])
+    # #475: this app runs offline (no chain jobs), so unconfirmed transactions weren't checked
+    assert (fields["mempool_checked"], shown["mempool_checked"]) == ("no", False)
     assert [v for k, v in envelope[1:] if k == "position"] == shown["positions"]
     assert [v for k, v in envelope[1:] if k == "unsupported"] == shown["unsupported"]
 

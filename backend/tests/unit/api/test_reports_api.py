@@ -40,7 +40,15 @@ ROUTES = (
     "/api/reports/holdings?as_of=2025-12-31",
     "/api/reports/audit-trail?year=2025",
 )
-ENVELOPE = ("app_version", "ruleset", "settings", "input_hash", "input_hash_format", "unsupported")
+ENVELOPE = (
+    "app_version",
+    "ruleset",
+    "settings",
+    "input_hash",
+    "input_hash_format",
+    "unsupported",
+    "mempool_checked",
+)
 # synthetic scripts: the wallet's own, someone else's, and an exchange's deposit address
 WALLET_SCRIPT, STRANGER, EXCHANGE_SCRIPT = ("0014" + byte * 20 for byte in ("11", "33", "44"))
 KEYHASH = "witness_v0_keyhash"
@@ -685,6 +693,7 @@ def test_every_report_carries_the_envelope_t507(world: World) -> None:
         assert (out["ruleset"], out["input_hash_format"]) == (RULESET, 10), route
         assert out["settings"] == _settings(world, "America/New_York"), route
         assert out["unsupported"] == list(UNSUPPORTED), route
+        assert out["mempool_checked"] is False, route  # #475: offline here, with no mempool view
         hashes.add(_hash(out))
     assert len(hashes) == 1
     assert world.get(ROUTES[0]).json()["input_hash"] in hashes  # stable across requests

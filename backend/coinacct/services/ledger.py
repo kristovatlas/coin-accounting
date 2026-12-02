@@ -1680,6 +1680,10 @@ class Run:
     # coin tracing's change log, as stored: tracking starts, links and the whole-wallet FIFO setting, with
     # their edits, removals and times (ADR 0041 §5; T-503: in the hash)
     tracing_log: tuple[tracing.Logged, ...] = ()
+    # whether unconfirmed transactions were checked against a mempool pass (#475, T-207): False offline,
+    # with no chain jobs and so no view, when none blocks. It changes no figure, only what was checked:
+    # shown beside the input hash, not in it
+    mempool_checked: bool = True
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1797,6 +1801,7 @@ class Ledger:
                 unnamed,
                 traced.overrides,
                 logged,
+                mempool is not None,
             )
 
 

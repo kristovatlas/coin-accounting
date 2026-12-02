@@ -1347,6 +1347,8 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         "input_hash": out.input_hash,
         "input_hash_format": out.input_hash_format,
         "unsupported": list(out.unsupported),
+        # whether unconfirmed transactions were checked: not offline (#475, T-207)
+        "mempool_checked": out.mempool_checked,
     }
     report = out.report
     if isinstance(report, report_service.Blocked):
