@@ -72,6 +72,7 @@ def test_a_length_the_one_byte_encoding_cant_hold_is_refused_494(n: int) -> None
         ["workdir", "--with-deposit", "--with-cospend"],  # one chain at most (#411)
         ["workdir", "--with-cospend", "--with-payment"],
         ["workdir", "--with-payment", "extra"],
+        ["workdir", "--with-payment", "--with-cluster"],
     ],
 )
 def test_the_app_under_test_refuses_other_arguments_before_starting_anything_494(
@@ -90,7 +91,8 @@ def test_the_app_under_test_refuses_other_arguments_before_starting_anything_494
     )
     assert result.returncode == 1
     assert result.stderr.strip() == (
-        "usage: python -m harness.app_under_test <workdir> [--with-deposit | --with-cospend | --with-payment]"
+        "usage: python -m harness.app_under_test <workdir> "
+        "[--with-deposit | --with-cospend | --with-payment | --with-cluster]"
     )
     assert list(tmp_path.iterdir()) == []  # no workdir, no node
 
