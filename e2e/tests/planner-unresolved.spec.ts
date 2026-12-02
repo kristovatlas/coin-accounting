@@ -2,10 +2,9 @@
 // M4; THREAT_MODEL T-511; #611). On the harness's payment chain (e2e/harness/payment.py), before any
 // transaction is opened in the graph, the plan lists the wallet's three transactions as not held whole in
 // the cache, so links through them may be missing; opening two of them in the graph removes those two from
-// the list. The user then records the receipt as a withdrawal from a custodial account held by a person,
-// an entity that doesn't know the user's identity: the plan lists the receipt as one it couldn't apply,
-// with that reason, and links nothing to the coin. The production build under the real CSP. Synthetic
-// regtest data only.
+// the list. An override stored for a coin that isn't the wallet's is listed as one the plan couldn't
+// apply, with that reason, and links nothing. The production build under the real CSP. Synthetic regtest
+// data only.
 import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
@@ -32,7 +31,7 @@ async function post(page: Page, path: string, body: object): Promise<number> {
   return id;
 }
 
-test("the sell planner lists transactions not held whole, and a receipt it can't apply, with the reason", async ({
+test("the sell planner lists transactions not held whole, and an override it can't apply, with the reason", async ({
   page,
 }) => {
   test.setTimeout(240_000);
@@ -86,35 +85,24 @@ test("the sell planner lists transactions not held whole, and a receipt it can't
     await expect.poll(listed).toEqual([chain.funding_txid]);
     await expect(page.locator("#planner-partial")).toHaveCount(0); // Core sent each input's spent coin
 
-    // The user records the receipt as a withdrawal from a custodial account held by a person, an entity
-    // that doesn't know the user's identity (only exchanges and employers do by default). The API is used
-    // for the account, as the UI has no form for custodial accounts yet (#319).
-    const friend = await post(page, "/api/entities", { name: "A friend", kind: "person" });
-    const accounts = await page.evaluate(async () => {
-      const response = await fetch("/api/accounts", {
-        headers: { Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}` },
+    // An override the user stored for a coin that isn't the wallet's: the funding's output that paid the
+    // exchange's address, which the receipt then spent. The API stores it (it names any coin, and the plan
+    // decides what it applies to), so the plan lists it as one it couldn't apply, with the reason.
+    const exchange = await post(page, "/api/entities", { name: "An exchange", kind: "exchange" });
+    const theirs = { txid: chain.funding_txid, vout: 1 }; // harness.payment: the funding's output 1
+    const status = await page.evaluate(async (body) => {
+      const response = await fetch("/api/tags/doxx-override", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${window.sessionStorage.getItem("session") ?? ""}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
       });
-      return ((await response.json()) as { tax_accounts: { id: number; name: string }[] }).tax_accounts;
-    });
-    const wallet = accounts.find((a) => a.name === "Hot wallet")?.id;
-    if (wallet === undefined) throw new Error("no Hot wallet account");
-    const custodial = await post(page, "/api/tax-accounts", {
-      name: "Friend's account",
-      kind: "custodial",
-      entity_id: friend,
-      automatic: true,
-    });
-    await post(page, "/api/events", {
-      kind: "withdrawal",
-      account: custodial,
-      to: wallet,
-      at: "2025-01-02T10:00:00Z",
-      sats: 99_000, // the receipt's one output: harness.payment's FUNDING - FEE_SATS
-      txid: chain.receipt_txid,
-    });
+      return response.status;
+    }, { ...theirs, entity_id: exchange, present: true });
+    expect(status).toBe(200);
 
-    // The receipt matches the wallet's coin, but can't link it: listed with the reason, and no link.
-    const received = `${chain.receipt_txid}:0`;
     const unresolved = page.locator("#planner-unresolved");
     await expect(async () => {
       await page.locator("#planner-refresh").click();
@@ -124,14 +112,10 @@ test("the sell planner lists transactions not held whole, and a receipt it can't
     const item = unresolved.locator("li");
     await expect(item).toHaveCount(1);
     await expect(item).toHaveText(
-      `A receipt of ${received} from A friend: this entity doesn't know your identity, so it can't link coins`,
+      `Your override for ${theirs.txid}:${theirs.vout} and An exchange: the coin isn't one of yours`,
     );
-    await expect(page.locator("#planner-unmatched")).toHaveCount(0); // the withdrawal paid the wallet's coin
-    const row = page.locator("#sell-planner .planner-utxos tbody tr", {
-      has: page.locator("td.planner-outpoint", { hasText: new RegExp(`^${received}$`) }),
-    });
-    await expect(row).toHaveCount(1);
-    await expect(row.locator(".planner-link")).toHaveCount(0);
+    // It links nothing: none of the wallet's coins is listed as the exchange's.
+    await expect(page.locator("#sell-planner .planner-utxos .planner-link")).toHaveCount(0);
     await expect(page.locator("#sell-planner")).not.toContainText(/private|clean/i); // T-505
     expect(await violations()).toEqual([]);
   } finally {
