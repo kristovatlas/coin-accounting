@@ -19,13 +19,13 @@ import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from coinacct.domain.chain import is_hash
 from coinacct.storage.accounts import AccountsError
 from coinacct.storage.chain_cache import cached_txs
 from coinacct.storage.change_log import append
-from coinacct.storage.db import transaction
+from coinacct.storage.db import DbError, transaction
 from coinacct.storage.tracing import TracingError
 
 RANGE: Final = timedelta(hours=2)  # either side of the block time (ADR 0046 §6, ADR 0041 §1's drift)
@@ -98,31 +98,54 @@ def applies(o: BlockTime, blockhash: str | None, block_time: datetime) -> bool:
     return o.blockhash == blockhash and in_range(o.at, block_time)
 
 
+# why an override doesn't apply to its transaction's cached copy (#479): it is in another block now (a
+# reorg moved it; the ledger blocks a report that uses it, `override_stale`), out of range of the block's
+# time (the same), not cached (nothing to place: sync first), or its cached copy is damaged
+NotApplying = Literal["moved", "out_of_range", "not_cached", "cache_damaged"]
+
+
 @dataclass(frozen=True, slots=True)
 class Held:
     """An override that holds, with what the chain cache says of it now (#479): the cached block's time
     of its transaction (the copy it was set against, else the one confirmed copy there is; None when
-    none is cached), and whether it applies there."""
+    there is none to show), and why it doesn't apply there (None: it applies)."""
 
     override: BlockTime
     block_time: datetime | None
-    applies: bool
+    not_applying: NotApplying | None
+
+    @property
+    def applies(self) -> bool:
+        return self.not_applying is None
 
 
 def held(conn: sqlite3.Connection) -> list[Held]:
-    """Every override that holds, by id, each with its transaction's cached block time and whether it
-    applies (`applies`); read in the caller's snapshot."""
+    """Every override that holds, by id, each with its transaction's cached block time and why it doesn't
+    apply there, if it doesn't; read in the caller's snapshot. A damaged cached copy is reported on its
+    override only, never refusing the whole list, so every override can still be withdrawn (T-408); a
+    damaged override row is still refused, as `holding` does."""
     out: list[Held] = []
     for o in holding(conn):
-        copies = [tx for tx in cached_txs(conn, o.txid) if tx.blockhash is not None and tx.block_time]
-        mine = [tx for tx in copies if tx.blockhash == o.blockhash]
-        shown = mine or (copies if len(copies) == 1 else [])
-        if not shown:
-            out.append(Held(o, None, False))
+        try:
+            confirmed = [tx for tx in cached_txs(conn, o.txid) if tx.blockhash is not None]
+        except DbError:
+            out.append(Held(o, None, "cache_damaged"))
             continue
-        [tx] = shown[:1]
-        block_time = datetime.fromtimestamp(int(tx.block_time or 0), UTC)
-        out.append(Held(o, block_time, applies(o, tx.blockhash, block_time)))
+        if any(
+            tx.block_time is None for tx in confirmed
+        ):  # a confirmed copy always has one (the ledger's rule)
+            out.append(Held(o, None, "cache_damaged"))
+            continue
+        copies = confirmed
+        mine = [tx for tx in copies if tx.blockhash == o.blockhash]
+        if not copies:
+            out.append(Held(o, None, "not_cached"))
+        elif not mine:
+            other = datetime.fromtimestamp(int(copies[0].block_time or 0), UTC) if len(copies) == 1 else None
+            out.append(Held(o, other, "moved"))
+        else:
+            block_time = datetime.fromtimestamp(int(mine[0].block_time or 0), UTC)
+            out.append(Held(o, block_time, None if in_range(o.at, block_time) else "out_of_range"))
     return out
 
 

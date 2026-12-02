@@ -921,9 +921,11 @@ def _tracing_routes(app: FastAPI, service: tracing_service.Tracing, authenticate
                     "blockhash": h.override.blockhash,
                     "at": h.override.at.isoformat(),
                     "made_at": h.override.made_at,
-                    # the cached block's own time now, and whether the override applies there (#479)
+                    # the cached block's own time now, and whether the override applies there, or why
+                    # not (#479)
                     "block_time": None if h.block_time is None else h.block_time.isoformat(),
                     "applies": h.applies,
+                    "not_applying": h.not_applying,
                 }
                 for h in service.block_times()
             ]

@@ -39,6 +39,17 @@ const DIGITS = /^[0-9]{1,9}$/;
 /** The open links panel: one event's links. */
 type Panel = { event: number; links: EventLink[] };
 
+// why an override doesn't apply now (#479): said as it is, and a report is said blocked only where the
+// ledger blocks one (a traced wallet's transaction it places from the cache: `override_stale`)
+const STALE: Record<NonNullable<BlockTime["not_applying"]>, string> = {
+  moved:
+    "Not applied: the transaction is now in another block than the one it was set against. A report that uses it is blocked until you withdraw it or set a new one.",
+  out_of_range:
+    "Not applied: the time is more than two hours from its block's. A report that uses it is blocked until you withdraw it or set a new one.",
+  not_cached: "Not applied: the transaction isn't in the chain cache. Sync first, then check it again.",
+  cache_damaged: "Not applied: the transaction's cached copy is damaged. See the log; you can still withdraw it.",
+};
+
 export function Tracing({ session }: { session: string }) {
   const [accounts, setAccounts] = useState<Accounts | null>(null);
   const [starts, setStarts] = useState<TrackingStart[]>([]);
@@ -302,7 +313,7 @@ export function Tracing({ session }: { session: string }) {
           <thead>
             <tr>
               <th>Transaction</th>
-              <th>Time used (UTC)</th>
+              <th>Time set (UTC)</th>
               <th>Block time now (UTC)</th>
               <th>Set</th>
               <th />
@@ -314,15 +325,11 @@ export function Tracing({ session }: { session: string }) {
                 <td className="txid">{o.txid}</td>
                 <td>
                   {o.at}
-                  {!o.applies && (
-                    <span className="override-stale">
-                      {" "}
-                      No longer applies: the transaction is no longer in the block it was set against, or the time is more than
-                      two hours from its block&apos;s. Your reports are blocked until you withdraw it or set a new one.
-                    </span>
+                  {o.not_applying !== null && (
+                    <span className="override-stale"> {STALE[o.not_applying as keyof typeof STALE]}</span>
                   )}
                 </td>
-                <td className="override-block-time">{o.block_time ?? "not in the chain cache"}</td>
+                <td className="override-block-time">{o.block_time ?? "—"}</td>
                 <td>{o.made_at}</td>
                 <td>
                   <button type="button" className="withdraw-override" disabled={busy} onClick={() => void run(() => withdrawBlockTime(session, o.id))}>

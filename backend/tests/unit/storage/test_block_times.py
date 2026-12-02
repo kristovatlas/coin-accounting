@@ -260,14 +260,19 @@ def test_a_held_override_says_its_block_time_and_that_it_applies_479(conn: sqlit
     cache(conn)
     new = bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
     [held] = bt.held(conn)
-    assert (held.override.id, held.block_time, held.applies) == (new, BLOCK_TIME, True)
+    assert (held.override.id, held.block_time, held.applies, held.not_applying) == (
+        new,
+        BLOCK_TIME,
+        True,
+        None,
+    )
 
 
 @pytest.mark.parametrize(
     ("height", "when"),
     [
         (121, BLOCK_TIME),  # another block, at the same time: set against the other block
-        (121, BLOCK_TIME + timedelta(hours=4)),  # another block, out of range too
+        (121, BLOCK_TIME + timedelta(hours=4)),  # another block, far off too: still "moved"
     ],
 )
 def test_an_override_a_reorg_moved_says_the_new_block_time_and_that_it_no_longer_applies_479(
@@ -279,7 +284,7 @@ def test_an_override_a_reorg_moved_says_the_new_block_time_and_that_it_no_longer
     bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
     _moved(conn, chain, height, when)
     [held] = bt.held(conn)
-    assert (held.block_time, held.applies) == (when, False)
+    assert (held.block_time, held.applies, held.not_applying) == (when, False, "moved")
 
 
 def test_an_override_whose_transaction_isnt_cached_has_no_block_time_and_doesnt_apply_479(
@@ -289,7 +294,72 @@ def test_an_override_whose_transaction_isnt_cached_has_no_block_time_and_doesnt_
     bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
     conn.execute("DELETE FROM tx_cache WHERE txid = ?", (TXID,))
     [held] = bt.held(conn)
-    assert (held.block_time, held.applies) == (None, False)
+    assert (held.block_time, held.applies, held.not_applying) == (None, False, "not_cached")
+
+
+def test_an_override_out_of_range_of_its_blocks_time_says_so_479(conn: sqlite3.Connection) -> None:
+    """The same block, its cached time moved (a row the write would refuse got past): out of range."""
+    cache(conn)
+    conn.execute(
+        "INSERT INTO block_time_override (txid, blockhash, at, made_at) VALUES (?, ?, ?, ?)",
+        (TXID, h(10_120), (BLOCK_TIME + timedelta(hours=2, seconds=1)).isoformat(), AT),
+    )
+    [held] = bt.held(conn)
+    assert (held.block_time, held.not_applying) == (BLOCK_TIME, "out_of_range")
+
+
+def test_an_override_whose_transaction_is_cached_in_two_other_blocks_shows_no_block_time_479(
+    conn: sqlite3.Connection,
+) -> None:
+    """Moved, and which block it is in now is ambiguous (BIP30's duplicate copies): no time is shown."""
+    chain = cache(conn)
+    bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    _moved(conn, chain, 121, BLOCK_TIME)
+    chain.tx(
+        TXID,
+        122,
+        BLOCK_TIME,
+        ((Outpoint(h(98), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(4_900, STRANGER, "witness_v0_keyhash"),),
+    )
+    [held] = bt.held(conn)
+    assert (held.block_time, held.not_applying) == (None, "moved")
+
+
+def test_the_copy_it_was_set_against_is_the_one_judged_among_two_479(conn: sqlite3.Connection) -> None:
+    chain = cache(conn)
+    bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    chain.tx(
+        TXID,
+        122,
+        BLOCK_TIME + timedelta(hours=5),
+        ((Outpoint(h(98), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(4_900, STRANGER, "witness_v0_keyhash"),),
+    )
+    [held] = bt.held(conn)
+    assert (held.block_time, held.not_applying) == (BLOCK_TIME, None)
+
+
+def test_a_damaged_cached_copy_is_said_on_its_override_and_never_refuses_the_list_t408(
+    conn: sqlite3.Connection,
+) -> None:
+    """Every override can still be listed, and so withdrawn, though one transaction's cached copy can't
+    be read; the others are judged as ever."""
+    chain = cache(conn)
+    other = h(6)
+    chain.tx(
+        other,
+        130,
+        BLOCK_TIME,
+        ((Outpoint(h(97), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(4_900, STRANGER, "witness_v0_keyhash"),),
+    )
+    bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    bt.set_block_time(conn, other, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    conn.execute("UPDATE tx_cache SET data = '{}' WHERE txid = ?", (TXID,))
+    first, second = bt.held(conn)
+    assert (first.override.txid, first.block_time, first.not_applying) == (TXID, None, "cache_damaged")
+    assert (second.override.txid, second.not_applying) == (other, None)
 
 
 def test_applies_is_the_block_and_the_range_adr0046() -> None:
@@ -297,3 +367,12 @@ def test_applies_is_the_block_and_the_range_adr0046() -> None:
     assert bt.applies(o, h(10_120), BLOCK_TIME)  # two hours: in range
     assert not bt.applies(o, h(10_121), BLOCK_TIME)  # another block
     assert not bt.applies(o, h(10_120), BLOCK_TIME - timedelta(seconds=1))  # a second over
+
+
+def test_a_confirmed_cached_copy_with_no_block_time_is_said_damaged_479(conn: sqlite3.Connection) -> None:
+    """The ledger refuses such a copy as damage (`_CACHE_DAMAGED`); the listing says so, not "not cached"."""
+    cache(conn)
+    bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    conn.execute("UPDATE tx_cache SET data = json_set(data, '$.time', NULL) WHERE txid = ?", (TXID,))
+    [held] = bt.held(conn)
+    assert (held.block_time, held.not_applying) == (None, "cache_damaged")

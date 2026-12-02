@@ -388,7 +388,7 @@ def test_a_block_time_override_is_set_listed_and_withdrawn_as_the_users_t408(wor
         NOW,
     )
     # #479: the cached block's own time, and whether the override applies there
-    assert (held["block_time"], held["applies"]) == (BLOCK_TIME.isoformat(), True)
+    assert (held["block_time"], held["applies"], held["not_applying"]) == (BLOCK_TIME.isoformat(), True, None)
     assert world.post("/api/block-times/withdraw", {"id": new}).json() == {"id": new}
     assert world.get("/api/block-times").json() == {"block_times": []}
     assert [s for _, s, _ in world.logged("override")] == [txid, txid]
@@ -452,7 +452,10 @@ def test_an_override_a_reorg_moved_is_listed_as_not_applying_479(world: World) -
         tip,
     )
     [held] = world.get("/api/block-times").json()["block_times"]
-    assert (held["block_time"], held["applies"]) == (moved.isoformat(), False)
+    assert (held["block_time"], held["applies"], held["not_applying"]) == (moved.isoformat(), False, "moved")
+    world.db.execute("DELETE FROM tx_cache WHERE txid = ?", (txid,))  # then not cached at all
+    [held] = world.get("/api/block-times").json()["block_times"]
+    assert (held["block_time"], held["applies"], held["not_applying"]) == (None, False, "not_cached")
 
 
 @pytest.mark.parametrize("body", [{}, {"id": "1"}, {"id": 1.0}, {"id": True}, {"id": 1, "extra": 1}])
