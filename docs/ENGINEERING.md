@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Version | 0.2.37 |
+| Version | 0.2.38 |
 | Last updated | 2026-12-01 |
 | Related | [`PLAN.md`](../PLAN.md) · [`THREAT_MODEL.md`](THREAT_MODEL.md) · [`DEPENDENCIES.md`](DEPENDENCIES.md) · `docs/adr/` · `docs/architecture.md` |
 
@@ -94,11 +94,11 @@ Configured in `pyproject.toml` `[tool.uv]`.
   | Artifact | Verification |
   |---|---|
   | `sfw` | Committed SHA-256 (trust-on-first-use, as above) |
-  | pnpm | the per-platform native binary (`@pnpm/exe.<platform>` npm registry tarball) checked against the registry's sha512 integrity, committed in the lock. The `pnpm` launcher package isn't used: it fetches or downloads the binary itself (registry signature and provenance: M0.2) |
+  | pnpm | the per-platform native binary (`@pnpm/exe.<platform>` npm registry tarball) checked against the registry's sha512 integrity, committed in the lock. The `pnpm` launcher package isn't used: it fetches or downloads the binary itself. The registry signature and provenance attestation aren't verified (ADR 0051, #15) |
   | uv | Release artifacts checked against the publisher's checksums, and our committed SHA-256 |
-  | Node.js | `SHASUMS256.txt` verified against the Node release keys |
+  | Node.js | Checked against our committed SHA-256, which matched nodejs.org's `SHASUMS256.txt` at pin time. The `.asc` signature against the Node release keys isn't checked (ADR 0051, #15) |
   | Python | Pinned interpreter build checked against a committed SHA-256 |
-  | `bitcoind` (regtest) | `SHA256SUMS` plus a threshold of builder signatures (pinned `guix.sigs` builder keys), minimum and latest supported versions |
+  | `bitcoind` (regtest) | Checked against our committed SHA-256, which matched bitcoincore.org's `SHA256SUMS` at pin time; minimum and latest supported versions. Builder signatures (`guix.sigs`) aren't checked (ADR 0051, #15) |
   | actionlint, zizmor | Committed per-platform SHA-256 of the GitHub release asset: trust-on-first-use against GitHub, like `sfw`. At pin time it was cross-checked against actionlint's `checksums.txt` and GitHub's SLSA provenance listing; the provenance signatures aren't verified yet (ADR 0026) |
   | osv-scanner | Committed per-platform SHA-256 of the GitHub release binary: trust-on-first-use against GitHub. It matches the publisher's `osv-scanner_SHA256SUMS`, which is in the same release, and its SLSA provenance isn't verified yet (ADR 0027) |
   | Playwright browsers | Pinned `@playwright/test` version, and the one browser the E2E tests use, Chrome for Testing's headless shell at the build that version expects, pinned in `scripts/toolchain.lock` with a committed per-platform SHA-256 (trust-on-first-use against Playwright's CDN; at pin time each archive matched Google's `chrome-for-testing-public` copy; ADR 0033). The `e2e-tools` target installs it like the other pins (fails closed on a missing or wrong hash); the E2E tests (M0.3 H4, part 2) launch it through `executablePath`, after verifying it, so Playwright's own downloader never runs. On Linux it needs the host's NSS, ATK, X11, GBM and ALSA libraries: host prerequisites, like the host `python3`, which this repository doesn't install (GitHub's Ubuntu runners have them) |
@@ -443,3 +443,4 @@ A change is done only when:
 | 2026-10-09 | 0.2.35 | §4.1: what "storage format changes" covers for user-DB migrations, per ADR 0038 (#232), which the owner accepts before this lands: a migration within PLAN §2's data model needs no ADR of its own; the cases that still do are listed there |
 | 2026-11-30 | 0.2.36 | §2.3: the `make mutation` target, so §3.4's mutation runs can happen (#499): `mutmut` 3.7.0 joins the dev group, with `libcst` pinned at 1.8.6 and its native dependencies allowed by ADR 0049 (DEPENDENCIES.md), and the agent guard allows the target with `MUTANTS` patterns of module-name characters and `*` only. §3.4 itself is unchanged. |
 | 2026-12-01 | 0.2.37 | §3.4: each pytest run in a mutation run gets its own temporary directory. mutmut's concurrent runs shared pytest's numbered directory, where one could delete another's mid-test, and the failures counted as kills: the first two full runs missed 33 and 15 survivors (#499). |
+| 2026-12-01 | 0.2.38 | §2.3 (ADR 0051, #15): Node, `bitcoind` and pnpm are hash-pinned, trusted on first use against the publisher's checksum file. Their signature checks are deferred past v1 (owner, 2026-12-01), and the table no longer claims them |
