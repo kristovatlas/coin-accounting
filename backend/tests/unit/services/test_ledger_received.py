@@ -711,6 +711,25 @@ def test_an_override_sets_a_received_coins_tax_date_not_its_tracking_test_adr004
     assert (r.on, r.at, r.place) == (override.date(), override, ChainPlace(120, 1, ARRIVED, override))
 
 
+def test_an_override_set_against_another_block_blocks_the_received_coin_479(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0046 §6, #479: the coin's override was set against another block than the one its transaction
+    is cached in (a reorg moved it), so it no longer applies: the coin blocks (`override_stale`, named by
+    its wallet and txid, not as a spend), rather than take the block's own time silently."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain)
+    receive(chain)
+    conn.execute(
+        "INSERT INTO block_time_override (txid, blockhash, at, made_at) VALUES (?, ?, ?, ?)",
+        (h(50), h(4242), (ARRIVED + timedelta(hours=1)).isoformat(), AT),
+    )
+    run = ledger.run()
+    assert run.unchecked == (UncheckedCoin(chain.wallet, h(50), "override_stale"),)
+    assert received(run) == []
+
+
 def test_the_run_carries_coin_tracings_change_log_from_its_snapshot_t503(
     db: tuple[sqlite3.Connection, Ledger], chain: Chain
 ) -> None:

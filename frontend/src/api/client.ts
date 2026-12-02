@@ -671,7 +671,17 @@ export const addLink = (session: string, eventId: number, txid: string, vout: nu
 export const removeLink = (session: string, eventId: number, txid: string, vout: number) =>
   call<{ id: number }>(session, "POST", "/api/events/links/remove", { id: eventId, txid, vout });
 
-export type BlockTime = { id: number; txid: string; blockhash: string; at: string; made_at: string };
+export type BlockTime = {
+  id: number;
+  txid: string;
+  blockhash: string;
+  at: string;
+  made_at: string;
+  block_time: string | null; // the cached block's own time now; null when there is none to show
+  applies: boolean;
+  // why it doesn't apply (#479, ADR 0046 §6); null when it does
+  not_applying: "moved" | "out_of_range" | "not_cached" | "cache_damaged" | null;
+};
 export const getBlockTimes = (session: string) =>
   call<{ block_times: BlockTime[] }>(session, "GET", "/api/block-times");
 export const setBlockTime = (session: string, txid: string, at: string) =>

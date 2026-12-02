@@ -73,10 +73,11 @@ class Tracing:
         with _refused(), tracing.writing(self._writer):
             tracing.remove_link(self._writer, event_id, txid, vout, at=self._now())
 
-    def block_times(self) -> list[BlockTime]:
-        """Every block time override that holds, by id."""
+    def block_times(self) -> list[block_times.Held]:
+        """Every block time override that holds, by id, with its transaction's cached block time and
+        whether it applies there (#479)."""
         with _refused(), self._snapshot() as reader:
-            return block_times.holding(reader)
+            return block_times.held(reader)
 
     def set_block_time(self, txid: str, at: datetime) -> int:
         """Give cached transaction `txid` the time `at` in place of its block's (ADR 0046 §6): the new

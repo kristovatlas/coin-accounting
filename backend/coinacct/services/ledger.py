@@ -1310,7 +1310,7 @@ def _place(tx: Tx, chain: Chain) -> ChainPlace:
         raise ImportRefused(_CACHE_DAMAGED.format("holds a transaction with no block time"))
     block_time = datetime.fromtimestamp(tx.block_time, UTC)
     o = chain.overrides.get(tx.txid)
-    holds = o is not None and o.blockhash == tx.blockhash and block_times.in_range(o.at, block_time)
+    holds = o is not None and block_times.applies(o, tx.blockhash, block_time)
     return ChainPlace(height, position, block_time, o.at if o is not None and holds else None)
 
 
