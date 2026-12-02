@@ -1235,6 +1235,19 @@ def _movement(m: Any) -> dict[str, Any]:
         "created": [_lot(lot) for lot in m.created],  # a lot made for a withdrawal's unrecorded sats
         # a received coin's draws from its wallet's pool, onto that coin (ADR 0041 §4)
         "draws": [{"lot": d.lot, "sats": d.sats, "outpoint": d.outpoint} for d in m.draws],
+        # where a consolidation's or a wallet gift's fee basis went (ADR 0043): onto a lot (the fee's
+        # own where it stays with it), or null where it isn't recovered (a gift's, `FeeBasis`)
+        "fees": [
+            {
+                "lot": f.lot,
+                "sats": f.sats,
+                "basis": str(f.basis),
+                "loss_basis": None if f.loss_basis is None else str(f.loss_basis),
+                "onto": f.onto,
+                "kept": f.kept,
+            }
+            for f in m.fees
+        ],
         "method": m.method,
         "late": None if m.late is None else _late(m.late),
         "stale": m.stale,  # the user's choice went stale and FIFO was taken (ADR 0044)
