@@ -534,6 +534,13 @@ _BLOCK = datetime(2025, 1, 1, 0, 30, tzinfo=UTC)
         (date(2024, 12, 31), ChainPlace(100, 3, _BLOCK, _BLOCK + timedelta(minutes=30))),
         # dated 2025: it counts anyway, and naming it is a caller's bug
         (date(2025, 1, 1), ChainPlace(100, 3, _BLOCK, _BLOCK - timedelta(minutes=10))),
+        # an override in 2025 in every zone: 2024 ends last at 2025-01-01 12:00 UTC (UTC-12), #587
+        (
+            date(2024, 12, 31),
+            ChainPlace(
+                100, 3, datetime(2025, 1, 1, 13, 30, tzinfo=UTC), datetime(2025, 1, 1, 12, tzinfo=UTC)
+            ),
+        ),
         # a block in 2024 in every zone: 2025 begins first at 2024-12-31 10:00 UTC (UTC+14)
         (
             date(2024, 12, 31),
@@ -580,6 +587,24 @@ def test_blocks_2025_takes_a_block_at_the_first_moment_of_2025_anywhere_481() ->
     """The bound is inclusive: a block at 2024-12-31 10:00 UTC is 2025-01-01 00:00 at UTC+14."""
     block = datetime(2024, 12, 31, 10, tzinfo=UTC)
     early = block - timedelta(hours=1)
+    on = date(2024, 12, 31)
+    leaving = Disposal("s", "w", on, early, "spend", BTC // 2, D("50000.00"), raw_at=block)
+    outs = (Output(0, BTC // 2, PAY, event="s"), change(1, BTC // 2 - FEE))
+    place = ChainPlace(100, 3, block, early)
+    wallet_tx = WalletTx("txt1", "w", on, early, "t1", (Spent("c0:0", BTC, "w"),), outs, leaving, (), place)
+    allocation = opening(OpeningLot(1_000, D("12.00"), date(2023, 1, 1)), account="x", recorded_at=block)
+    wallets = {"w": Wallet(datetime(2024, 12, 1, tzinfo=UTC))}
+    late = run(
+        [HELD[0], *COIN, HELD[1], wallet_tx, allocation], wallets=wallets, blocks_2025=frozenset({"txt1"})
+    )
+    assert late.opening_late == (LateOpening("open", block, early, "s"),)
+
+
+def test_blocks_2025_takes_an_override_at_the_last_moment_of_2024_anywhere_587() -> None:
+    """The upper bound is exclusive: an override a second before 2025-01-01 12:00 UTC is still 2024-12-31
+    at UTC-12, so a transaction dated 2024 by it, in a block an hour later, counts."""
+    early = datetime(2025, 1, 1, 11, 59, 59, tzinfo=UTC)
+    block = early + timedelta(hours=1)
     on = date(2024, 12, 31)
     leaving = Disposal("s", "w", on, early, "spend", BTC // 2, D("50000.00"), raw_at=block)
     outs = (Output(0, BTC // 2, PAY, event="s"), change(1, BTC // 2 - FEE))
