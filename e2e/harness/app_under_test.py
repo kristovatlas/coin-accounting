@@ -52,8 +52,8 @@ def _serve_reorg(node: RegtestNode, chain: reorg.ReorgChain) -> None:
         return
     try:
         done = reorg.reorg(node, chain)
-    except (RuntimeError, OSError) as err:  # HarnessError is a RuntimeError
-        announce({"error": f"the reorg failed: {err}"})
+    except Exception as err:  # every failure must answer, or the spec waits for nothing
+        announce({"error": f"the reorg failed: {type(err).__name__}: {err}"})
         return
     announce({"reorged": {"tip_height": done.tip_height, "cospend_block": done.cospend_block}})
 
@@ -106,6 +106,7 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
                 "--allow-unencrypted-storage",
                 "--no-browser",
             ],
+            stdin=subprocess.DEVNULL,  # the spec's requests are the harness's alone
             stdout=subprocess.PIPE,
             text=True,
             env={

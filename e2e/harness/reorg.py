@@ -60,8 +60,10 @@ RESPARE: Final = _p2wsh(_push(0x43))
 FUNDING: Final = 100_000  # each funded coin
 FEE_SATS: Final = 1_000  # the funding's and the co-spend's
 REMINED_BLOCKS: Final = CONFIRMING_BLOCKS + 2  # after the reorg: a longer chain than the one it replaces
-TIP_BEFORE: Final = 103 + CONFIRMING_BLOCKS
-TIP_AFTER: Final = 102 + REMINED_BLOCKS
+FORK_HEIGHT: Final = 102  # the funding's block: on both chains
+COSPEND_HEIGHT: Final = FORK_HEIGHT + 1  # the co-spend's block, which the reorg replaces
+TIP_BEFORE: Final = COSPEND_HEIGHT + CONFIRMING_BLOCKS
+TIP_AFTER: Final = FORK_HEIGHT + REMINED_BLOCKS
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,8 @@ def mine_with_reorg(node: RegtestNode) -> ReorgChain:
     )
     (cospend_block,) = _mine_to_spare(node, 1)
     _mine_to_spare(node, CONFIRMING_BLOCKS)
+    if node.admin("getblockcount") != TIP_BEFORE:
+        raise RuntimeError("the reorg chain isn't the height its constants say")
     for txid, block in ((funding, funded_block), (cospend, cospend_block)):
         if node.admin("getrawtransaction", [txid, 1]).get("blockhash") != block:
             raise RuntimeError(f"the harness's transaction {txid} isn't in its block")
@@ -104,7 +108,8 @@ def mine_with_reorg(node: RegtestNode) -> ReorgChain:
 
 def reorg(node: RegtestNode, chain: ReorgChain) -> Reorged:
     """Replace the co-spend's block and those after it with a longer chain that confirms it again."""
-    if node.admin("getblockcount") != TIP_BEFORE or node.admin("getblockhash", [103]) != chain.cospend_block:
+    tip = node.admin("getblockcount")
+    if tip != TIP_BEFORE or node.admin("getblockhash", [COSPEND_HEIGHT]) != chain.cospend_block:
         raise RuntimeError("the reorg runs once, on the chain `mine_with_reorg` made")
     node.admin("invalidateblock", [chain.cospend_block])
     if chain.cospend_txid not in node.admin("getrawmempool"):

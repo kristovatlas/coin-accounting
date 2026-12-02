@@ -284,18 +284,42 @@ export async function startApp(
     // The harness's lines, read in order: the first announces the app; a reorg's answer comes later.
     const lines = createInterface({ input: proc.stdout });
     const queued: string[] = [];
-    const waiting: ((line: string) => void)[] = [];
+    const waiting: { done: (line: string) => void; fail: (error: Error) => void }[] = [];
+    let closed = false;
     lines.on("line", (l) => {
       const next = waiting.shift();
-      if (next) next(l);
+      if (next) next.done(l);
       else queued.push(l);
     });
-    const nextLine = (what: string): Promise<string> =>
+    lines.on("close", () => {
+      closed = true; // its output ended: no line will come for anyone still waiting
+      for (const w of waiting.splice(0)) w.fail(new Error("the harness's output ended"));
+    });
+    const nextLine = (what: string, timeoutMs?: number): Promise<string> =>
       new Promise((done, fail) => {
         const ready = queued.shift();
         if (ready !== undefined) return done(ready);
-        waiting.push(done);
-        proc.once("exit", (code) => fail(new Error(`the harness exited (${code}) before ${what}`)));
+        if (closed || proc.exitCode !== null || proc.signalCode !== null) {
+          return fail(new Error(`the harness ended (${proc.exitCode ?? proc.signalCode}) before ${what}`));
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const entry = {
+          done: (l: string) => {
+            clearTimeout(timer);
+            done(l);
+          },
+          fail: (error: Error) => {
+            clearTimeout(timer);
+            fail(new Error(`${error.message} before ${what}`));
+          },
+        };
+        if (timeoutMs !== undefined) {
+          timer = setTimeout(() => {
+            waiting.splice(waiting.indexOf(entry), 1); // a later line isn't this one's
+            fail(new Error(`the harness gave no line within ${timeoutMs} ms for ${what}`));
+          }, timeoutMs);
+        }
+        waiting.push(entry);
       });
     const line = await nextLine("the app served");
     const info = JSON.parse(line) as {
@@ -321,8 +345,11 @@ export async function startApp(
       ? async (): Promise<Reorged> => {
           if (requested) throw new Error("the harness makes one reorg");
           requested = true;
-          const answer = nextLine("the reorg's answer");
-          proc.stdin.write("reorg\n");
+          const answer = nextLine("the reorg's answer", 60_000);
+          answer.catch(() => undefined); // a failed write throws below; this answer then goes unread
+          await new Promise<void>((done, fail) =>
+            proc.stdin.write("reorg\n", (error) => (error ? fail(error) : done())),
+          );
           const reply = JSON.parse(await answer) as { reorged?: unknown; error?: string };
           if (reply.reorged === undefined) throw new Error(reply.error ?? "the harness made no reorg");
           return checkedReorged(reply.reorged, reorg);
