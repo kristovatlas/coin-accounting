@@ -242,3 +242,58 @@ def test_a_damaged_override_is_refused_with_the_remedy_t408(
     conn.execute(f"UPDATE block_time_override SET {column} = ?", (value,))  # noqa: S608 - a test's column
     with pytest.raises(TracingError, match="restore the user DB from a backup"):
         bt.holding(conn)
+
+
+def _moved(conn: sqlite3.Connection, chain: Chain, height: int, when: datetime) -> None:
+    """A reorg moved TXID into block `height` at `when`: its old copy is gone from the cache."""
+    conn.execute("DELETE FROM tx_cache WHERE txid = ?", (TXID,))
+    chain.tx(
+        TXID,
+        height,
+        when,
+        ((Outpoint(h(98), 0), TxOut(5_000, STRANGER, "witness_v0_keyhash")),),
+        (TxOut(4_900, STRANGER, "witness_v0_keyhash"),),
+    )
+
+
+def test_a_held_override_says_its_block_time_and_that_it_applies_479(conn: sqlite3.Connection) -> None:
+    cache(conn)
+    new = bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    [held] = bt.held(conn)
+    assert (held.override.id, held.block_time, held.applies) == (new, BLOCK_TIME, True)
+
+
+@pytest.mark.parametrize(
+    ("height", "when"),
+    [
+        (121, BLOCK_TIME),  # another block, at the same time: set against the other block
+        (121, BLOCK_TIME + timedelta(hours=4)),  # another block, out of range too
+    ],
+)
+def test_an_override_a_reorg_moved_says_the_new_block_time_and_that_it_no_longer_applies_479(
+    conn: sqlite3.Connection, height: int, when: datetime
+) -> None:
+    """ADR 0046 §6: set against a block the transaction is no longer in, it no longer applies (the ledger
+    blocks: `override_stale`); the listing gives the block time the transaction has now."""
+    chain = cache(conn)
+    bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    _moved(conn, chain, height, when)
+    [held] = bt.held(conn)
+    assert (held.block_time, held.applies) == (when, False)
+
+
+def test_an_override_whose_transaction_isnt_cached_has_no_block_time_and_doesnt_apply_479(
+    conn: sqlite3.Connection,
+) -> None:
+    cache(conn)
+    bt.set_block_time(conn, TXID, BLOCK_TIME + timedelta(hours=1), made_at=AT)
+    conn.execute("DELETE FROM tx_cache WHERE txid = ?", (TXID,))
+    [held] = bt.held(conn)
+    assert (held.block_time, held.applies) == (None, False)
+
+
+def test_applies_is_the_block_and_the_range_adr0046() -> None:
+    o = bt.BlockTime(1, TXID, h(10_120), BLOCK_TIME + timedelta(hours=2), AT, None)
+    assert bt.applies(o, h(10_120), BLOCK_TIME)  # two hours: in range
+    assert not bt.applies(o, h(10_121), BLOCK_TIME)  # another block
+    assert not bt.applies(o, h(10_120), BLOCK_TIME - timedelta(seconds=1))  # a second over

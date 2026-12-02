@@ -91,6 +91,41 @@ def in_range(at: datetime, block_time: datetime) -> bool:
     return abs(at - block_time) <= RANGE
 
 
+def applies(o: BlockTime, blockhash: str | None, block_time: datetime) -> bool:
+    """Whether override `o` applies to a cached copy of its transaction in block `blockhash` at
+    `block_time`: set against that block, and within range of its time (ADR 0046 §6). The one rule the
+    ledger and the overrides' listing share; otherwise it is stale and the ledger blocks."""
+    return o.blockhash == blockhash and in_range(o.at, block_time)
+
+
+@dataclass(frozen=True, slots=True)
+class Held:
+    """An override that holds, with what the chain cache says of it now (#479): the cached block's time
+    of its transaction (the copy it was set against, else the one confirmed copy there is; None when
+    none is cached), and whether it applies there."""
+
+    override: BlockTime
+    block_time: datetime | None
+    applies: bool
+
+
+def held(conn: sqlite3.Connection) -> list[Held]:
+    """Every override that holds, by id, each with its transaction's cached block time and whether it
+    applies (`applies`); read in the caller's snapshot."""
+    out: list[Held] = []
+    for o in holding(conn):
+        copies = [tx for tx in cached_txs(conn, o.txid) if tx.blockhash is not None and tx.block_time]
+        mine = [tx for tx in copies if tx.blockhash == o.blockhash]
+        shown = mine or (copies if len(copies) == 1 else [])
+        if not shown:
+            out.append(Held(o, None, False))
+            continue
+        [tx] = shown[:1]
+        block_time = datetime.fromtimestamp(int(tx.block_time or 0), UTC)
+        out.append(Held(o, block_time, applies(o, tx.blockhash, block_time)))
+    return out
+
+
 def _withdraw(conn: sqlite3.Connection, held: BlockTime, at: str) -> str:
     """Withdraw `held` inside the caller's transaction, at the later of `at` and when it was made, so a
     clock that moved back can't make an undo fail: that time."""

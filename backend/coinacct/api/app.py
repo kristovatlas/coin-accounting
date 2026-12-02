@@ -103,7 +103,8 @@ Routes:
   owner can link one of their coins (`present`), withdrawing a holding one with the other answer;
   `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
   is logged).
-  `GET /api/block-times` lists the user's block time overrides that hold; `POST /api/block-times` sets
+  `GET /api/block-times` lists the user's block time overrides that hold, each with its transaction's
+  cached block time and whether it still applies there (#479: else it blocks); `POST /api/block-times` sets
   one for a cached confirmed transaction (ADR 0046 §6: within two hours of its block time, in whole
   seconds), replacing a holding one; `POST /api/block-times/withdraw` withdraws one (T-408: each is logged).
   A refusal is a 422 with a fixed message, a busy DB 503.
@@ -915,13 +916,16 @@ def _tracing_routes(app: FastAPI, service: tracing_service.Tracing, authenticate
         return {
             "block_times": [
                 {
-                    "id": o.id,
-                    "txid": o.txid,
-                    "blockhash": o.blockhash,
-                    "at": o.at.isoformat(),
-                    "made_at": o.made_at,
+                    "id": h.override.id,
+                    "txid": h.override.txid,
+                    "blockhash": h.override.blockhash,
+                    "at": h.override.at.isoformat(),
+                    "made_at": h.override.made_at,
+                    # the cached block's own time now, and whether the override applies there (#479)
+                    "block_time": None if h.block_time is None else h.block_time.isoformat(),
+                    "applies": h.applies,
                 }
-                for o in service.block_times()
+                for h in service.block_times()
             ]
         }
 

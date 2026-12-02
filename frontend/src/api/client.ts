@@ -671,7 +671,15 @@ export const addLink = (session: string, eventId: number, txid: string, vout: nu
 export const removeLink = (session: string, eventId: number, txid: string, vout: number) =>
   call<{ id: number }>(session, "POST", "/api/events/links/remove", { id: eventId, txid, vout });
 
-export type BlockTime = { id: number; txid: string; blockhash: string; at: string; made_at: string };
+export type BlockTime = {
+  id: number;
+  txid: string;
+  blockhash: string;
+  at: string;
+  made_at: string;
+  block_time: string | null; // the cached block's own time now; null when the transaction isn't cached
+  applies: boolean; // false: a reorg moved it, or it is out of range, and it blocks (#479, ADR 0046 §6)
+};
 export const getBlockTimes = (session: string) =>
   call<{ block_times: BlockTime[] }>(session, "GET", "/api/block-times");
 export const setBlockTime = (session: string, txid: string, at: string) =>

@@ -177,6 +177,9 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await expect(override).toHaveCount(1);
     await expect(override.locator(".txid")).toHaveText(txid);
     await expect(override.locator("td").nth(1)).toHaveText(new RegExp(`^${minute}:00(\\+00:00|Z)$`)); // stored as entered, in UTC
+    // #479: the cached block's own time beside it, and it applies (no stale notice)
+    await expect(override.locator(".override-block-time")).toHaveText(new Date((blockTime ?? 0) * 1000).toISOString().replace(".000Z", "+00:00"));
+    await expect(override.locator(".override-stale")).toHaveCount(0);
     await expect(page.locator("#tracing-error")).toHaveCount(0);
     await override.locator(".withdraw-override").click();
     await expect(page.locator("#block-times")).toHaveCount(0);

@@ -6,7 +6,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -313,6 +313,8 @@ def test_a_busy_db_is_a_503(tmp_path: Path) -> None:
             ("/api/tracking-starts/clear", {"account": w.wallet}),
             ("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 1}),
             ("/api/events/links/remove", {"id": event, "txid": TXID, "vout": 0}),
+            ("/api/block-times", {"txid": TXID, "at": "2024-03-03T00:30:00Z"}),  # #479
+            ("/api/block-times/withdraw", {"id": 1}),
         ):
             reply = w.post(path, body)
             assert reply.status == 503 and "busy" in reply.json()["error"]
@@ -385,6 +387,8 @@ def test_a_block_time_override_is_set_listed_and_withdrawn_as_the_users_t408(wor
         "2024-03-03T00:30:00+00:00",  # in UTC
         NOW,
     )
+    # #479: the cached block's own time, and whether the override applies there
+    assert (held["block_time"], held["applies"]) == (BLOCK_TIME.isoformat(), True)
     assert world.post("/api/block-times/withdraw", {"id": new}).json() == {"id": new}
     assert world.get("/api/block-times").json() == {"block_times": []}
     assert [s for _, s, _ in world.logged("override")] == [txid, txid]
@@ -411,6 +415,53 @@ def test_an_invalid_block_time_override_is_refused_without_echoing_it(
     assert all(str(v).encode() not in reply.body for v in body.values())
     assert world.get("/api/block-times").json() == {"block_times": []}
     assert world.log_size() == 0
+
+
+def test_a_new_override_replaces_the_holding_one_479(world: World) -> None:
+    """One override per transaction: setting another withdraws the first, in the same transaction; both
+    are logged, and only the new one is listed."""
+    txid = _cached(world)
+    first = world.post("/api/block-times", {"txid": txid, "at": "2024-03-03T00:30:00Z"}).json()["id"]
+    second = world.post("/api/block-times", {"txid": txid, "at": "2024-03-03T00:45:00Z"}).json()["id"]
+    assert second != first
+    [held] = world.get("/api/block-times").json()["block_times"]
+    assert (held["id"], held["at"], held["applies"]) == (second, "2024-03-03T00:45:00+00:00", True)
+    assert world.post("/api/block-times/withdraw", {"id": first}).status == 422  # no longer holds
+    assert [s for _, s, _ in world.logged("override")] == [txid, txid, txid]  # set, withdrawn, set
+
+
+def test_an_override_a_reorg_moved_is_listed_as_not_applying_479(world: World) -> None:
+    """ADR 0046 §6: the transaction is now in another block, so the override set against the old one no
+    longer applies (the ledger blocks); the listing says so, with the block time it has now."""
+    txid = _cached(world)
+    world.post("/api/block-times", {"txid": txid, "at": "2024-03-03T00:30:00Z"})
+    world.db.execute("DELETE FROM tx_cache WHERE txid = ?", (txid,))
+    moved = BLOCK_TIME + timedelta(minutes=20)
+    tip = Tip(f"{10_200:064x}", 200)
+    cc.put_tx(
+        world.db,
+        Tx(
+            TXID,
+            f"{10_121:064x}",
+            80,
+            int(moved.timestamp()),
+            (TxIn(Outpoint(OTHER, 0), 0, None),),
+            (TxOut(4_900, "0014" + "33" * 20, "witness_v0_keyhash"),),
+        ),
+        121,
+        tip,
+    )
+    [held] = world.get("/api/block-times").json()["block_times"]
+    assert (held["block_time"], held["applies"]) == (moved.isoformat(), False)
+
+
+@pytest.mark.parametrize("body", [{}, {"id": "1"}, {"id": 1.0}, {"id": True}, {"id": 1, "extra": 1}])
+def test_a_malformed_withdraw_body_is_refused_479(world: World, body: dict[str, Any]) -> None:
+    txid = _cached(world)
+    new = world.post("/api/block-times", {"txid": txid, "at": "2024-03-03T00:30:00Z"}).json()["id"]
+    assert new == 1
+    assert world.post("/api/block-times/withdraw", body).status == 422
+    assert [h["id"] for h in world.get("/api/block-times").json()["block_times"]] == [new]  # still holds
 
 
 def test_withdrawing_an_unknown_override_is_refused(world: World) -> None:

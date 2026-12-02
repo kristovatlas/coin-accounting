@@ -303,6 +303,7 @@ export function Tracing({ session }: { session: string }) {
             <tr>
               <th>Transaction</th>
               <th>Time used (UTC)</th>
+              <th>Block time now (UTC)</th>
               <th>Set</th>
               <th />
             </tr>
@@ -311,7 +312,17 @@ export function Tracing({ session }: { session: string }) {
             {overrides.map((o) => (
               <tr key={o.id}>
                 <td className="txid">{o.txid}</td>
-                <td>{o.at}</td>
+                <td>
+                  {o.at}
+                  {!o.applies && (
+                    <span className="override-stale">
+                      {" "}
+                      No longer applies: the transaction is no longer in the block it was set against, or the time is more than
+                      two hours from its block&apos;s. Your reports are blocked until you withdraw it or set a new one.
+                    </span>
+                  )}
+                </td>
+                <td className="override-block-time">{o.block_time ?? "not in the chain cache"}</td>
                 <td>{o.made_at}</td>
                 <td>
                   <button type="button" className="withdraw-override" disabled={busy} onClick={() => void run(() => withdrawBlockTime(session, o.id))}>
