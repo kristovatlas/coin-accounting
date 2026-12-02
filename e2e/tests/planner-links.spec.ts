@@ -101,6 +101,11 @@ test("the sell planner links a payment's change certainly, and suggests an unrec
     await expect(link).toHaveClass(/planner-certain/);
     await expect(link.locator(".planner-confidence")).toHaveText("Certain");
     await expect(link).toContainText("An exchange");
+    // From the payment itself (paid to them), not passed on from an earlier coin: a link passed on names
+    // the coin it came from, and the same reason.
+    await expect(link).toContainText(`transaction ${chain.payment_txid}`);
+    await expect(link).not.toContainText("from coin");
+    await expect(row(change).locator(".planner-link")).toHaveCount(1);
     // The received coin: no event records it, so no link, only a suggestion naming the receipt.
     const unlinked = groups.filter({ has: page.locator(".planner-set", { hasText: "No known link" }) });
     await expect(unlinked.locator("td.planner-outpoint")).toHaveText([received]);
@@ -131,13 +136,14 @@ test("the sell planner links a payment's change certainly, and suggests an unrec
       account: broker,
       to: wallet,
       at: "2025-01-02T10:00:00Z",
-      sats: 99_000,
+      sats: 99_000, // the receipt's one output: harness.payment's FUNDING - FEE_SATS
       txid: chain.receipt_txid,
     });
     await page.locator("#planner-refresh").click();
     const receivedLink = row(received).locator(".planner-link", { hasText: "received from them" });
     await expect(receivedLink).toHaveClass(/planner-certain/);
     await expect(receivedLink).toContainText("An exchange");
+    await expect(row(received).locator(".planner-link")).toHaveCount(1);
     await expect(page.locator("#planner-suggestions")).toHaveCount(0);
     await expect(page.locator("#planner-unmatched")).toHaveCount(0); // the withdrawal paid the wallet's coin
     await expect(known.locator("td.planner-outpoint")).toHaveCount(2); // the change and the received coin
