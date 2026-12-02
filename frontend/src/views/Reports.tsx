@@ -79,12 +79,12 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "chain_order" && other !== undefined)
     return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time (or your override of it), or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
-    return `Event ${event}'s transaction would run after event ${other}'s, which is in a block dated later, so it would take another tax date than its own block's. There's no screen to set a block-time override yet; it comes with coin tracing's screens.`;
+    return `Event ${event}'s transaction would run after event ${other}'s, which is in a block dated later, so it would take another tax date than its own block's. To keep them in date order, give one of the two transactions a block-time override under Coin tracing, within two hours of its own block's time.`;
   if (reason === "chain_order") // the engine's own check, which names no other event
     return `Event ${event} can't run in chain order: an event of an account its transaction touches is recorded at or after its block time. Correct one of their timestamps, or unlink or correct the other event.`;
   if (reason === "chain_date" && other === undefined) return DATE_PUSHED(`Event ${event}'s transaction`, otherTxid);
   if (reason === "no_transaction")
-    return `Event ${event}'s transaction isn't in the chain cache yet, or its place in its block isn't known yet. Sync the chain again.`;
+    return `Event ${event}'s transaction isn't in the chain cache yet, isn't complete there yet, or its place in its block isn't known yet. Sync the chain again. If it stays blocked, check the transaction ID entered for event ${event}, or, if it has links, the transaction they name: to correct an ID, remove the event and add it again; to correct a link, remove the event's links under Coin tracing and add the right one.`;
   if (reason === "override_stale") return OVERRIDE_STALE(`Event ${event}'s transaction`);
   if (reason === "arrival_order" && other !== undefined)
     return `Event ${event} is recorded after its coin's block time, so it must run just before the coin, but that would change its order with event ${other}, of one of its accounts. Correct one of their timestamps (or a block-time override), or unlink or correct event ${other}.`;
@@ -93,14 +93,14 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
   if (reason === "arrival_date")
     return `Event ${event} is recorded after its coin's block time, on a later date, so it can't run before the coin as a linked arrival must. Correct its timestamp to the date of the coin's block (or the block-time override), or unlink it.`;
   if (reason === "no_txid")
-    return `Event ${event} spends from a coin-traced wallet but names no transaction. Enter its transaction ID.`;
+    return `Event ${event} spends from a coin-traced wallet but names no transaction. Remove the event and add it again with its transaction ID (events can't be edited yet).`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
 }
 
 // A chain event pushed onto another date by a transaction no stored event names (a received coin's, or an
 // unrecorded wallet transaction's), in a block dated later (ADR 0046 §1).
 const DATE_PUSHED = (what: string, by?: string) =>
-  `${what} would run after ${by !== undefined ? `transaction ${by}` : "a transaction no event records"}, in a block dated later, so it would take another tax date than its own block's. There's no screen to set a block-time override yet; it comes with coin tracing's screens.`;
+  `${what} would run after ${by !== undefined ? `transaction ${by}` : "a transaction no event records"}, in a block dated later, so it would take another tax date than its own block's. To keep them in date order, give one of the two transactions a block-time override under Coin tracing, within two hours of its own block's time.`;
 
 // A block time override that no longer holds: a reorg moved its transaction to another block, or the
 // block's time moved more than two hours from it (ADR 0046 §6). It is neither applied nor dropped.
@@ -130,7 +130,7 @@ function receivedTx(account: number, txid: string, reason: string, other?: numbe
   if (reason === "chain_order" && other !== undefined)
     return `${tx} can't run in chain order: event ${other}, of an account it pays, is recorded at or after its block time. Correct that event's timestamp.`;
   if (reason === "chain_date" && other !== undefined)
-    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. There's no screen to set a block-time override yet; it comes with coin tracing's screens.`;
+    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. To keep them in date order, give one of the two transactions a block-time override under Coin tracing, within two hours of its own block's time.`;
   if (reason === "chain_date") return DATE_PUSHED(tx, otherTxid);
   return `${tx} can't be traced: ${reason}.`;
 }
@@ -154,7 +154,7 @@ function unnamedTx(account: number, txid: string, reason: string, other?: number
   if (reason === "chain_order" && other !== undefined)
     return `${tx} can't run in chain order: event ${other}, of an account it touches, is recorded at or after its block time. Correct that event's timestamp.`;
   if (reason === "chain_date" && other !== undefined)
-    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. There's no screen to set a block-time override yet; it comes with coin tracing's screens.`;
+    return `${tx} would run after event ${other}'s transaction, in a block dated later, so it would take another tax date than its own block's. To keep them in date order, give one of the two transactions a block-time override under Coin tracing, within two hours of its own block's time.`;
   if (reason === "chain_date") return DATE_PUSHED(tx, otherTxid);
   return `${tx} can't be traced: ${reason}.`;
 }
@@ -181,7 +181,7 @@ const UNSUPPORTED: Record<string, string> = {
 // A received coin the engine blocked (ADR 0041 §4): the ledger's checks normally catch a crossing first.
 function receivedCoin(outpoint: string, reason: string): string {
   if (reason === "unrecorded_receipt")
-    return `Coin ${outpoint} was received from outside after its wallet's tracking start, and no recorded purchase or transfer is linked to it. Record where it came from and link it, or move the tracking start.`;
+    return `Coin ${outpoint} was received from outside after its wallet's tracking start, and no recorded purchase or transfer is linked to it. Record where it came from and link it, or move the tracking start, under Coin tracing.`;
   if (reason === "chain_order")
     return `Coin ${outpoint} can't run in chain order: an event of its wallet is recorded at or after its block time. Correct that event's timestamp.`;
   return `Coin ${outpoint} can't be traced: ${reason}.`;
@@ -206,10 +206,12 @@ function blocking(b: Blocking): string {
           : receivedTx(b.account, b.txid, b.reason, b.other, b.other_txid);
       if ("transaction" in b) return unrecorded(b.transaction, b.reason);
       if ("outpoint" in b) return receivedCoin(b.outpoint, b.reason);
+      if ("account" in b && b.reason === "scan_incomplete")
+        return `Wallet account ${b.account}'s addresses haven't all been scanned up to the latest block the app knows: the first sync, a newly added address, a wider descriptor window or a catch-up is still under way, so a coin it received might be missing. Let the sync finish, or sync again.`;
       if ("account" in b)
         return b.reason === "mempool_unchecked"
           ? `Wallet account ${b.account}'s unconfirmed transactions couldn't all be checked: the app's check of the node's mempool hasn't covered every one of its addresses yet (it runs after start-up, at each new block and every half minute), or an address has more unconfirmed activity than the check's limit, or the node stopped answering. This clears by itself once a check covers every address; a very busy address's clears once its transactions confirm.`
-          : `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start.`;
+          : `Wallet account ${b.account} has no tracking start, so the coins it received can't be traced. Set its tracking start under Coin tracing.`;
       return untraced(b.event, b.reason, b.other, b.other_txid);
     case "unknown_basis":
       return placeholder(b.lot) ?? `Lot ${b.lot} has an unknown basis. Enter the basis.`;
@@ -253,6 +255,21 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
           Automatic mode set aside your stored choice of lots for event{r.automatic.length > 1 ? "s" : ""}{" "}
           {r.automatic.join(", ")}: the account's standing method chose them (ADR 0021).
         </p>
+      )}
+      {r.after_the_fact.length > 0 && (
+        <div className="report-warning report-after-the-fact">
+          <h4>Coin tracing records changed after the fact</h4>
+          <ul>
+            {r.after_the_fact.map((m) => (
+              <li key={m.log}>
+                {m.kind === "link"
+                  ? `A link to output ${m.subject} was changed on ${m.at}, after transaction ${m.txid} spent it (${m.coin_at}).`
+                  : `Account ${m.subject}'s tracking start was changed on ${m.at}, after a coin it classifies (as a pool draw or an unrecorded receipt) arrived in transaction ${m.txid} (${m.coin_at}).`}
+              </li>
+            ))}
+          </ul>
+          <p>The figures use the records as they are now (ADR 0041 §5, ADR 0050). A record's first entry is never listed here.</p>
+        </div>
       )}
       {r.late !== undefined && r.late.length > 0 && (
         <div className="report-warning report-late">

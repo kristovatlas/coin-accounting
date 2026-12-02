@@ -58,6 +58,7 @@ from typing import Final, Literal, Protocol
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import (
+    AfterTheFact,
     Ledger,
     Run,
     Unchecked,
@@ -211,12 +212,15 @@ class Settings:
 
 
 # The input hash's format: changed whenever what it covers, or how it is serialized, changes.
-_HASH_FORMAT: Final = 8  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
+_HASH_FORMAT: Final = 11  # 2: coin tracing's input (ADR 0041); 3: the threshold and the ledger's checks;
 # 4: chain places, recorded times and the chain-order blocks (ADR 0046); 5: the received coins' blocks
 # and the reorged txids no event names; 6: the unnamed wallet transactions' blocks (`spends`); 7: the
 # wallets whose unconfirmed transactions the last mempool pass couldn't check; 8: each chain place's block
 # time override (ADR 0046 §6), the overrides that no longer hold (`override_stale`), and every holding
-# override's stored record (`Run.overrides`: id, txid, block, time and when it was made)
+# override's stored record (`Run.overrides`: id, txid, block, time and when it was made); 9: coin
+# tracing's change-log rows (`Run.tracing_log`: tracking starts, links and the whole-wallet FIFO setting);
+# 10: a wallet's `scan_incomplete` block (ADR 0048, #465); 11: the after-the-fact marks
+# (`Run.after_the_fact`, ADR 0050), which also rest on chain data a blocked run's other inputs may not carry
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +237,8 @@ class Report[T]:
     app_version: str = APP_VERSION
     ruleset: str = RULESET  # the built report's; a blocked one's every supported year's (`_report`)
     unsupported: tuple[str, ...] = UNSUPPORTED
+    # coin tracing records entered after the chain had settled what they change (ADR 0041 §5): marked
+    after_the_fact: tuple[AfterTheFact, ...] = ()
 
 
 class _Ruled(Protocol):
@@ -321,6 +327,10 @@ def input_hash(run: Run) -> str:
       and the queued txids no event names (`Run.reorged_txids`)
     - every block time override that holds, applied or stale, as stored (`Run.overrides`: its id, txid,
       the block it was set against, its time and when it was made; ADR 0046 §6)
+    - coin tracing's change log (`Run.tracing_log`, ADR 0041 §5): every row recording a tracking start,
+      a link or the whole-wallet FIFO setting, set, replaced or removed, with its id, time, subject,
+      before and after (as the log stores them) and origin, so a removed link or a changed start
+      changes the hash even where the current records are the same
     - coin tracing's input (ADR 0041): each coin-traced wallet's tracking start (`Run.wallets`), and,
       inside the events above, the lot links (`Coin`), each wallet transaction's inputs and outputs from
       the chain cache, and the coins received from outside (`Received`); each chain event's place
@@ -331,14 +341,13 @@ def input_hash(run: Run) -> str:
       block with the other event it names, and a received transaction it can't pass, `UncheckedCoin`),
       so a blocked run and an unblocked one never share a hash
 
-    Not covered yet: price rows (no report reads a price yet); the change-log records of links and
-    tracking starts; the time-zone database's version (#316); and a disposal's form facts, which come from
-    the account settings above until they can be entered. The report's own parameter (its tax year or
-    date), the app version and the rule set are shown beside the hash, not in it; its format
-    (`_HASH_FORMAT`) is in it and shown beside it as `input_hash_format`. A blocked report carries all of
-    these too. The hash holds no file path, only the ledger's values, ids and the zone's IANA name, and
-    reveals no input on its own: it can only confirm a guess at the complete input, or a guess at one part
-    of it, given the rest (as the audit trail shows).
+    Not covered yet: price rows (no report reads a price yet); the time-zone database's version (#316);
+    and a disposal's form facts, which come from the account settings above until they can be entered. The
+    report's own parameter (its tax year or date), the app version and the rule set are shown beside the
+    hash, not in it; its format (`_HASH_FORMAT`) is in it and shown beside it as `input_hash_format`. A
+    blocked report carries all of these too. The hash holds no file path, only the ledger's values, ids
+    and the zone's IANA name, and reveals no input on its own: it can only confirm a guess at the complete
+    input, or a guess at one part of it, given the rest (as the audit trail shows).
 
     A value it can't serialize one way raises `_Unhashable`, a `TypeError` (see `_canonical`).
     """
@@ -357,6 +366,12 @@ def _payload(run: Run) -> str:
         "reorged": _canonical(sorted(run.reorged)),
         "reorged_txids": _canonical(sorted(run.reorged_txids)),
         "overrides": _canonical(run.overrides),
+        "tracing_log": [
+            [r.id, r.at, r.kind, r.subject, r.before, r.after, r.origin] for r in run.tracing_log
+        ],
+        "after_the_fact": [
+            [m.log, m.at, m.kind, m.subject, m.txid, _canonical(m.coin_at)] for m in run.after_the_fact
+        ],
         # sorted on keys that never compare None with a number (a `TypeError` would escape `_Unhashable`)
         "unchecked": _canonical(
             sorted(
@@ -510,4 +525,12 @@ class Reports:
             raise ImportRefused(HASH_REFUSED) from None
         # one rule set covers every supported year, so a blocked report carries that one (T-503)
         ruleset = RULESET if isinstance(built, Blocked) else built.ruleset
-        return Report(built, _stale(run), run.automatic, settings(run), digest, ruleset=ruleset)
+        return Report(
+            built,
+            _stale(run),
+            run.automatic,
+            settings(run),
+            digest,
+            ruleset=ruleset,
+            after_the_fact=run.after_the_fact,
+        )

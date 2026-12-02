@@ -15,8 +15,9 @@ import pytest
 
 from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
+from coinacct.services import ledger as ledger_module
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin
+from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet
 from coinacct.storage import accounts as ac
 from coinacct.storage import block_times
 from coinacct.storage import chain_cache as cc
@@ -34,6 +35,7 @@ from tests.unit.services.test_ledger import (
     STRANGER,
     WALLET_SCRIPT,
     Chain,
+    cover,
     h,
 )
 
@@ -500,6 +502,7 @@ def test_a_provably_unspendable_output_isnt_a_received_coin_adr0041(
     conn, ledger = db
     burned = "6a" + "00" * 20
     conn.execute("UPDATE address SET script_hex = ? WHERE script_hex = ?", (burned, WALLET_SCRIPT))
+    cover(conn)
     receive(chain, script=burned, outputs=(TxOut(2_000, burned, "nulldata"), TxOut(6_990, STRANGER, KEYHASH)))
     run = ledger.run()
     assert received(run) == [] and run.unchecked == ()
@@ -544,6 +547,7 @@ def test_an_output_paying_the_wallet_that_no_row_records_blocks_t207(
     second = "0014" + "55" * 20
     receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)))
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "unscanned_output"),)
 
 
@@ -554,6 +558,7 @@ def test_a_row_naming_another_script_of_the_same_wallet_blocks_as_cache_damage_t
     conn, ledger = db
     second = "0014" + "55" * 20
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     receive(chain)
     conn.execute("UPDATE activity SET script_hex = ? WHERE txid = ?", (second, h(50)))
     assert ledger.run().unchecked == (UncheckedCoin(chain.wallet, h(50), "cache_mismatch"),)
@@ -619,6 +624,7 @@ def test_a_linked_output_isnt_checked_as_a_receipt_adr0041(
     conn, ledger = db
     second = "0014" + "55" * 20
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)))
     bought = ARRIVED - timedelta(minutes=1)  # before its coin's block, so it doesn't cross it (ADR 0046)
     buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, 3_000, D("5.00")), at=AT)
@@ -648,6 +654,7 @@ def test_a_self_spends_output_the_scan_hasnt_recorded_isnt_a_receipt_gap_adr0041
     tr.set_tracking_start(conn, chain.wallet, START, at=AT)
     second = "0014" + "55" * 20
     ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     receive(
         chain,
         spends=TxOut(9_000, OTHER_SCRIPT, KEYHASH),
@@ -665,6 +672,7 @@ def test_a_burned_output_the_scan_hasnt_recorded_isnt_a_receipt_gap_adr0041(
     tr.set_tracking_start(conn, chain.wallet, START, at=AT)
     burn = "6a" + "55" * 20
     ac.add_addresses(conn, [(burn, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    cover(conn)
     pool(chain)
     receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, burn, "nulldata")))
     assert not [u for u in ledger.run().unchecked if isinstance(u, UncheckedCoin)]
@@ -702,3 +710,295 @@ def test_an_override_sets_a_received_coins_tax_date_not_its_tracking_test_adr004
     assert run.unchecked == ()
     (r,) = received(run)
     assert (r.on, r.at, r.place) == (override.date(), override, ChainPlace(120, 1, ARRIVED, override))
+
+
+def test_the_run_carries_coin_tracings_change_log_from_its_snapshot_t503(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §5: a link added and removed again leaves no link, but its two log rows are in the run,
+    for the report's input hash."""
+    conn, ledger = db
+    before = ledger.run().tracing_log
+    receive(chain, sats=3_000)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), 2_000, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+    tr.remove_link(conn, buy, h(50), 0, at=AT)
+    after = ledger.run().tracing_log
+    assert after[: len(before)] == before
+    assert [(r.kind, r.subject.startswith(f"{buy}:")) for r in after[len(before) :]] == [
+        ("lot_link", True),
+        ("lot_link", True),
+    ]
+    assert after[-1].after == "null"
+
+
+def test_the_part_of_a_coin_its_link_doesnt_cover_draws_from_the_pool_before_the_tracking_start_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A coin of 3,000 sats whose link covers 2,000: the arrival brings its 2,000, and the other 1,000
+    draws from the pool, as an unlinked coin's sats do (ADR 0041 §4)."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pooled = pool(chain)
+    coin = receive(chain, sats=3_000)
+    bought = ARRIVED - timedelta(minutes=1)  # before its coin's block, so it doesn't cross it (ADR 0046)
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, 2_000, D("4.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+    run = ledger.run()
+    assert run.unchecked == () and run.blocking == ()
+    assert [(r.outpoint, r.value) for r in received(run)] == [(coin, 3_000)]
+    assert [(d.received, d.lot, d.sats) for d in run.result.draws] == [(f"rx{coin}", str(pooled), 1_000)]
+
+
+def test_the_part_of_a_coin_its_link_doesnt_cover_blocks_after_the_tracking_start_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """After the tracking start (the fixture's, in 2020) the uncovered 1,000 sats are an unrecorded
+    receipt, which blocks: before, they held no lot at all until spent (ADR 0041 §3, §4)."""
+    conn, ledger = db
+    coin = receive(chain, sats=3_000)
+    bought = ARRIVED - timedelta(minutes=1)
+    buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, 2_000, D("4.00")), at=AT)
+    tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+    run = ledger.run()
+    assert run.unchecked == ()
+    assert [(b.event, b.reason, b.detail) for b in run.blocking if isinstance(b, Untraced)] == [
+        (
+            f"rx{coin}",
+            "unrecorded_receipt",
+            f"1000 sats of {coin} no link covers, received after the tracking start",
+        )
+    ]
+    assert run.result.draws == ()
+
+
+def test_a_coin_its_links_cover_whole_draws_nothing_and_blocks_nothing_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Two arrivals linked to one coin, 1,000 + 2,000 of its 3,000 sats: covered whole, so no receipt."""
+    conn, ledger = db
+    receive(chain, sats=3_000)
+    bought = ARRIVED - timedelta(minutes=1)
+    for sats in (1_000, 2_000):
+        buy = ev.add_event(conn, ev.Event("buy", chain.wallet, bought, sats, D("4.00")), at=AT)
+        tr.add_link(conn, buy, tr.Link(h(50), 0, sats), at=AT)
+    run = ledger.run()
+    assert run.unchecked == () and run.blocking == ()
+    assert received(run) == []
+
+
+def test_a_moved_arrival_covers_its_part_before_the_rest_draws_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The arrival is recorded half an hour after its coin's block: ADR 0046 §3's move runs it at the
+    coin's start, before the coin is received, so only the uncovered 1,000 sats draw from the pool."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pooled = pool(chain)
+    coin = receive(chain, sats=3_000)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED + timedelta(minutes=30), 2_000, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(h(50), 0, 2_000), at=AT)
+    run = ledger.run()
+    assert run.unchecked == () and run.blocking == ()
+    assert [(d.received, d.lot, d.sats) for d in run.result.draws] == [(f"rx{coin}", str(pooled), 1_000)]
+
+
+def _bought(conn: sqlite3.Connection, chain: Chain, sats: int, link_sats: int, vout: int = 0) -> int:
+    """A buy recorded a minute before its coin's block, linked to output `vout` for `link_sats`."""
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), sats, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(h(50), vout, link_sats), at=AT)
+    return buy
+
+
+def test_a_pool_short_of_a_coins_uncovered_part_leaves_a_placeholder_of_that_part_t509(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The pool holds 400 of the 1,000 uncovered sats: the placeholder is the other 600, never the coin's
+    whole value."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    pool(chain, 400)
+    coin = receive(chain, sats=3_000)
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert sum(d.sats for d in run.result.draws) == 400
+    assert UnknownBasis(f"rx{coin}@@placeholder") in run.blocking
+    assert [p.sats for p in run.result.placeholders] == [600]
+
+
+def test_a_partly_linked_coin_below_the_confirmation_threshold_blocks_its_wallet_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """As a receipt now, its transaction's checks apply to it (ADR 0041 §5, T-207)."""
+    conn, ledger = db
+    receive(chain, height=Chain.TIP_HEIGHT, sats=3_000)
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert UncheckedCoin(chain.wallet, h(50), "unconfirmed") in run.unchecked
+    assert received(run) == []
+
+
+def test_a_partly_linked_output_the_scan_didnt_record_blocks_as_unscanned_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Judged by its cached value: the scan recorded output 0 but not output 1, which a link covers only
+    in part. It blocks rather than hold no lot. A script added after the scan passed that block blocks
+    its wallet first, as not scanned through the tip (ADR 0048, #465); with its coverage recorded and the
+    row still missing, the transaction blocks as `unscanned_output`."""
+    conn, ledger = db
+    second = "0014" + "55" * 20
+    ac.add_addresses(conn, [(second, None)], entity_id=1, tax_account_id=chain.wallet, source="manual")
+    receive(chain, outputs=(TxOut(2_000, WALLET_SCRIPT, KEYHASH), TxOut(3_000, second, KEYHASH)))
+    _bought(conn, chain, 1_000, 1_000, vout=1)
+    assert ledger.run().unchecked == (UncheckedWallet(chain.wallet, "scan_incomplete"),)
+    cover(conn)
+    run = ledger.run()
+    assert UncheckedCoin(chain.wallet, h(50), "unscanned_output") in run.unchecked
+
+
+def test_links_over_a_coins_value_leave_it_to_its_arrivals_which_block_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """Links of 2,000 + 2,000 on a 3,000-sat coin: covered (over), so no receipt; the links block."""
+    conn, ledger = db
+    receive(chain, sats=3_000)
+    _bought(conn, chain, 2_000, 2_000)
+    second = _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert received(run) == []
+    assert [(b.event, b.reason) for b in run.blocking if isinstance(b, Untraced)] == [
+        (str(second), "bad_link")
+    ]
+
+
+def test_a_row_understating_a_partly_linked_output_blocks_as_a_cache_mismatch_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """The cached output holds 3,000 sats, a damaged row says 2,000, and links cover 2,000: judged by the
+    row, the coin would look covered and its other 1,000 sats would vanish. Judged by the cached value,
+    it's a receipt, whose row the cache contradicts (T-408)."""
+    conn, ledger = db
+    chain.tx(
+        h(50),
+        120,
+        ARRIVED,
+        ((Outpoint(h(98), 0), TxOut(9_000, STRANGER, KEYHASH)),),
+        (TxOut(3_000, WALLET_SCRIPT, KEYHASH), TxOut(5_990, STRANGER, KEYHASH)),
+    )
+    cc.put_activity(conn, [cc.Activity("receive", WALLET_SCRIPT, h(50), 0, 2_000, h(10_120), 120)], chain.tip)
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert UncheckedCoin(chain.wallet, h(50), "cache_mismatch") in run.unchecked
+
+
+def test_a_partly_linked_output_in_a_transaction_the_scan_recorded_nothing_of_blocks_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """No row for the transaction at all (the scan hasn't reached its block for this script), but it's
+    cached and a link covers its output in part: the ledger can see the shortfall, so it blocks."""
+    conn, ledger = db
+    chain.tx(
+        h(50),
+        120,
+        ARRIVED,
+        ((Outpoint(h(98), 0), TxOut(9_000, STRANGER, KEYHASH)),),
+        (TxOut(3_000, WALLET_SCRIPT, KEYHASH), TxOut(5_990, STRANGER, KEYHASH)),
+    )
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert UncheckedCoin(chain.wallet, h(50), "unscanned_output") in run.unchecked
+    assert received(run) == []
+
+
+def test_a_partly_linked_output_of_a_spend_of_the_users_own_coin_isnt_blocked_as_unscanned_293(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """A transaction spending the user's own coin isn't a receipt from outside (the residual: its leaving
+    event's checks cover it, or its wallet blocks already), so no row is missing for it."""
+    conn, ledger = db
+    chain.tx(
+        h(50),
+        120,
+        ARRIVED,
+        ((Outpoint(h(98), 0), TxOut(9_000, WALLET_SCRIPT, KEYHASH)),),
+        (TxOut(3_000, WALLET_SCRIPT, KEYHASH), TxOut(5_990, STRANGER, KEYHASH)),
+    )
+    _bought(conn, chain, 2_000, 2_000)
+    run = ledger.run()
+    assert not [u for u in run.unchecked if isinstance(u, UncheckedCoin) and u.reason == "unscanned_output"]
+
+
+def test_a_tracking_start_moved_past_a_received_coin_is_marked_in_the_run_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §5: moving the start past a coin that had already arrived reclassifies it (an unrecorded
+    receipt becomes a pool draw), so the change is marked, naming the coin."""
+    conn, ledger = db
+    coin = receive(chain)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    last = run.tracing_log[-1]
+    assert last.kind == "tracking_start"
+    assert [(m.kind, m.subject, m.txid, m.coin_at) for m in run.after_the_fact if m.log == last.id] == [
+        ("tracking_start", str(chain.wallet), coin.split(":")[0], ARRIVED)
+    ]
+
+
+@pytest.mark.parametrize("where", ["history", "after_the_fact"])
+def test_a_damaged_change_log_row_refuses_the_run_with_its_remedy_t408(
+    db: tuple[sqlite3.Connection, Ledger], monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """T-408: coin tracing's change log, read for the input hash and the after-the-fact marks, refuses a
+    damaged row with the fixed remedy, never a crash."""
+    _conn, ledger = db
+
+    def damaged(*_args: object) -> object:
+        raise tr.TracingError(
+            "a stored tracking record is damaged (T-408): restore the user DB from a backup"
+        )
+
+    target = tr if where == "history" else ledger_module
+    monkeypatch.setattr(target, where, damaged)
+    with pytest.raises(ImportRefused, match="restore the user DB from a backup"):
+        ledger.run()
+
+
+def test_a_coin_linked_whole_isnt_marked_by_a_tracking_start_moved_past_it_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §4, §5: a coin its links cover whole is its link's, so no start classifies it: moving the
+    start past it marks nothing, judged by the current links (`Traced.covered`)."""
+    conn, ledger = db
+    coin = receive(chain)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), 2_000, D("4.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(coin.split(":")[0], 0, 2_000), at=AT)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    assert [m for m in run.after_the_fact if m.kind == "tracking_start"] == []
+
+
+def test_a_coin_linked_in_part_is_marked_by_a_tracking_start_moved_past_it_adr0041(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """ADR 0041 §4, #293: the part its link doesn't cover is the start's to classify, so moving the start
+    past the coin marks it (`_covered` leaves a coin linked in part out of `Traced.covered`)."""
+    conn, ledger = db
+    coin = receive(chain)
+    buy = ev.add_event(
+        conn, ev.Event("buy", chain.wallet, ARRIVED - timedelta(minutes=1), 1_000, D("2.00")), at=AT
+    )
+    tr.add_link(conn, buy, tr.Link(coin.split(":")[0], 0, 1_000), at=AT)
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    run = ledger.run()
+    last = run.tracing_log[-1]
+    assert [(m.kind, m.txid) for m in run.after_the_fact if m.log == last.id] == [
+        ("tracking_start", coin.split(":")[0])
+    ]

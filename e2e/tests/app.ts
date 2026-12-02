@@ -1,26 +1,69 @@
 // Shared E2E helpers (not a spec): start the app under test against regtest, stop it and remove its
 // workdir, and collect CSP violations (ENGINEERING §3.1). Synthetic regtest data only.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
-import type { Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 
 const python = process.env.COINACCT_E2E_PYTHON;
 const root = resolve(__dirname, "..", "..");
 
-export type Started = { proc: ChildProcessWithoutNullStreams; launchFile: string; port: number; workdir: string };
+/** A wallet's coin and its deposit to an exchange, which the harness made (e2e/harness/deposit.py, #494).
+ * The funding transaction spends block 1's coinbase (`coinbase_txid`) and pays `wallet_address` at
+ * output 0, in a block at `funded_at`; the deposit spends that coin and pays `exchange_address` at
+ * output 0, in a block at `deposited_at` (ISO times, UTC). */
+export type HarnessDeposit = {
+  coinbase_txid: string;
+  funding_txid: string;
+  deposit_txid: string;
+  funded_at: string;
+  deposited_at: string;
+  wallet_address: string;
+  exchange_address: string;
+};
+
+const TXID = /^[0-9a-f]{64}$/;
+const ADDRESS = /^bcrt1[02-9ac-hj-np-z]{8,87}$/;
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$/;
+
+/** The harness's deposit, checked before a spec types it into the UI or a selector. */
+function checkedDeposit(value: unknown): HarnessDeposit {
+  const d = value as Partial<Record<keyof HarnessDeposit, unknown>> | null;
+  const ok =
+    typeof d === "object" &&
+    d !== null &&
+    [d.coinbase_txid, d.funding_txid, d.deposit_txid].every((t) => typeof t === "string" && TXID.test(t)) &&
+    [d.funded_at, d.deposited_at].every((t) => typeof t === "string" && ISO_UTC.test(t)) &&
+    [d.wallet_address, d.exchange_address].every((a) => typeof a === "string" && ADDRESS.test(a)) &&
+    new Set([d.coinbase_txid, d.funding_txid, d.deposit_txid]).size === 3 &&
+    d.wallet_address !== d.exchange_address;
+  if (!ok) throw new Error(`unexpected harness deposit: ${JSON.stringify(value)}`);
+  return d as HarnessDeposit;
+}
+
+export type Started = {
+  proc: ChildProcessWithoutNullStreams;
+  launchFile: string;
+  port: number;
+  workdir: string;
+  deposit?: HarnessDeposit;
+};
 
 /** The harness's regtest node mines its first 101 blocks to this public test address
- * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. */
+ * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. With `withDeposit`,
+ * only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
 export const MINED_TO = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
 
-export async function startApp(): Promise<Started> {
+/** `withDeposit`: the chain also holds a wallet's coin and its deposit to an exchange, with fixed block
+ * times (`Started.deposit`, e2e/harness/deposit.py). */
+export async function startApp(options: { withDeposit?: boolean } = {}): Promise<Started> {
   if (!python) throw new Error("COINACCT_E2E_PYTHON is not set: run the E2E tests with `make e2e`");
   const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-"));
-  const proc = spawn(python, ["-m", "harness.app_under_test", workdir], {
+  const args = ["-m", "harness.app_under_test", workdir, ...(options.withDeposit ? ["--with-deposit"] : [])];
+  const proc = spawn(python, args, {
     cwd: join(root, "e2e"),
     env: {
       PATH: "/usr/bin:/bin",
@@ -35,28 +78,61 @@ export async function startApp(): Promise<Started> {
       lines.once("line", done);
       proc.once("exit", (code) => fail(new Error(`the harness exited (${code}) before the app served`)));
     });
-    const info = JSON.parse(line) as { launch_file?: string; port?: number; error?: string };
+    const info = JSON.parse(line) as { launch_file?: string; port?: number; error?: string; deposit?: unknown };
     if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
-    return { proc, launchFile: info.launch_file, port: info.port, workdir };
+    const deposit = options.withDeposit ? checkedDeposit(info.deposit) : undefined;
+    return { proc, launchFile: info.launch_file, port: info.port, workdir, deposit };
   } catch (error) {
-    await stop({ proc, launchFile: "", port: 0, workdir });
+    await stop({ proc, launchFile: "", port: 0, workdir }, false);
     throw error;
   }
 }
 
 /** Stop the app (if it still runs) and remove its workdir, whose launch file held a bootstrap token.
  * It waits for the harness to exit: the harness stops the launcher and the node before it does, so
- * nothing still runs in the workdir when it is removed (a stuck teardown is the test's timeout). */
-export async function stop(app: Started): Promise<void> {
+ * nothing still runs in the workdir when it is removed (a stuck teardown is the test's timeout).
+ * Then, for an app that started, it fails the spec on any network guard problem, shutdown included
+ * (#494): every spec runs the app under the guard. The failure is a soft assertion, so an error the
+ * spec already threw is still the one reported, with this one beside it. */
+export async function stop(app: Started, checkNetwork = true): Promise<void> {
+  let problems: string[] = [];
   try {
     if (app.proc.exitCode === null && app.proc.signalCode === null) {
       const exited = new Promise((done) => app.proc.once("exit", done));
       app.proc.kill("SIGTERM");
       await exited;
     }
+    if (checkNetwork) problems = guardProblems(app.workdir, app.proc.exitCode);
   } finally {
     rmSync(app.workdir, { recursive: true, force: true });
   }
+  expect.soft(problems, "the network guard (e2e/harness/net_guard.py, #494)").toEqual([]);
+}
+
+/** The harness's exit status when the guard couldn't log a finding (net_guard.WRITE_FAILED). */
+export const GUARD_WRITE_FAILED = 97;
+
+/** Everything wrong with a run as the network guard saw it: a log that is missing or never armed, a
+ * finding the guard couldn't log (the app ended with GUARD_WRITE_FAILED), and each finding it logged. */
+export function guardProblems(workdir: string, exitCode: number | null): string[] {
+  const problems: string[] = [];
+  if (exitCode === GUARD_WRITE_FAILED) problems.push("the network guard couldn't log a finding");
+  let log: string;
+  try {
+    log = readFileSync(join(workdir, "net-guard.log"), "utf-8");
+  } catch {
+    return [...problems, "the network guard left no log"];
+  }
+  const [first, ...rest] = log.split("\n");
+  if (first !== "net_guard: armed") return [...problems, "the network guard didn't arm"];
+  return [...problems, ...rest.filter((line) => line !== "")];
+}
+
+/** What the network guard has recorded so far, for a check while the app runs; throws unless it armed. */
+export function netFindings(app: Started): string[] {
+  const problems = guardProblems(app.workdir, null);
+  if (problems.some((p) => p.startsWith("the network guard "))) throw new Error(problems.join("; "));
+  return problems;
 }
 
 /** Collects securitypolicyviolation events and CSP console errors; call before navigating. */

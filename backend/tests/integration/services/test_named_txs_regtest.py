@@ -19,7 +19,7 @@ import pytest
 
 from coinacct.services import chain_sync, imports
 from coinacct.services.jobs import JobWorker, LastMempool, TipPoller
-from coinacct.services.ledger import Ledger, Unchecked, UncheckedCoin
+from coinacct.services.ledger import Ledger, Unchecked, UncheckedCoin, UncheckedWallet
 from coinacct.services.named_txs import NamedTxs
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache as cc
@@ -104,7 +104,9 @@ def test_a_sync_caches_a_wallet_spend_whole_and_the_ledger_traces_it_t508(
     before = ledger.run()
     assert Unchecked(leaving, "no_transaction") in before.unchecked
 
-    result = chain_sync.sync(rpc, conn, [])
+    assert UncheckedWallet(wallet, "scan_incomplete") in before.unchecked  # nothing scanned yet (#465)
+
+    result = chain_sync.sync(rpc, conn, imports.subjects(conn))  # scans the wallet through the tip
     assert result.complete and result.named == NamedTxs(cached=2)
     [copy] = cc.cached_txs(conn, spend)
     assert copy.whole and copy.blockhash == spent_in

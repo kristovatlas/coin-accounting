@@ -62,7 +62,8 @@ run (THREAT_MODEL T-501, T-507, T-508).
     output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
     a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
     the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
-    links are left out and it blocks (`bad_link`): its lots stay in the wallet's pool, so spending
+    links are left out and it blocks (`bad_link`; `no_transaction` while a sync can still settle it,
+    `_link_block`, #527): its lots stay in the wallet's pool, so spending
     the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
     transaction with the same value and script (`identical_outputs`, §3), whichever events link them:
     the canonical order can't tell them apart, and the lots they'd get may differ. A single
@@ -80,21 +81,25 @@ run (THREAT_MODEL T-501, T-507, T-508).
 
   - **coins received from outside** (§4, `_receipts`): every output the chain sync saw paying a traced
     wallet's script (`Receipt`) whose transaction spends none of the user's coins goes to the engine as
-    `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so it draws from the
-    wallet's pool if it arrived before the tracking start (judged by its block time, §2) and blocks otherwise
-    (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that blocks. Left out: a wallet
-    without a start (it blocks already), a linked output (its arrival brings its lots, moved to just before
-    its transaction where it is recorded after it, ADR 0046 §3, `_moves`; spending a part its links don't
-    cover blocks, `uncovered`), and a zero-value output. A transaction the cache can't vouch for yet (not
-    cached in the sync's block, not positioned, or not paying what the sync recorded), one below the
-    confirmation threshold (ADR 0041 §5), a wallet with a method tracing doesn't support (§3), two identical
-    outputs to the wallet, or a crossing (of its own wallet's events only) or date change blocks
-    (`UncheckedCoin`), and the wallet is left out. A provably unspendable output is burned, never a coin. Not
-    yet checked: that the chain sync's scan reaches the reference tip for every script of the wallet; a coin
-    in a range not scanned yet isn't seen until it is (#465).
+    `Received`, in chain order with the spends (its moment, place and rank, ADR 0046 §1), so it draws from
+    the wallet's pool if it arrived before the tracking start (judged by its block time, §2) and blocks
+    otherwise (`unrecorded_receipt`); a pool short of it leaves a placeholder lot that blocks. Left out: a
+    wallet without a start (it blocks already), an output its links cover whole (its arrival brings its
+    lots, moved to just before its transaction where it is recorded after it, ADR 0046 §3, `_moves`), and a
+    zero-value output. An output its links cover only in part goes to the engine whole: the engine takes the
+    linked sats from the arrivals' lots, and the rest draws or blocks as an unlinked coin's (#293); one the
+    scan hasn't recorded blocks (`unscanned_output`). Not passed: such a coin from a transaction spending
+    the user's own coins (from a wallet left out of the run, whose spend blocks already); spending its part
+    blocks as `uncovered`. A transaction the cache can't vouch for yet (not cached in the sync's block, not
+    positioned, or not paying what the sync recorded), one below the confirmation threshold (ADR 0041 §5), a
+    wallet with a method tracing doesn't support (§3), two identical outputs to the wallet, or a crossing
+    (of its own wallet's events only) or date change blocks (`UncheckedCoin`), and the wallet is left out. A
+    provably unspendable output is burned, never a coin. A wallet with a script the chain sync hasn't
+    scanned through the reference tip blocks too, so a coin in a range not scanned yet is never silently
+    missing (`_unscanned`, `scan_incomplete`; ADR 0048, #465).
 
-  Not yet passed: wallet transactions no stored event names (a consolidation, or an unrecorded
-  spend); a spend of a coin one made blocks as `uncovered`.
+  - **wallet transactions no stored event names** (§2, `_unnamed`): a consolidation, or an unrecorded
+    spend, goes to the engine as a wallet transaction with no leaving event.
 
 The engine refuses input it can't use (`EngineError`); the run then stops with a fixed message naming
 the event when the refusal names one (`refused`), which the API shows as a 422.
@@ -112,8 +117,9 @@ from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
 from coinacct.chain.mempool import MempoolView
+from coinacct.chain.spenders import BIP30_OVERWRITTEN
 from coinacct.domain.chain import Outpoint, Tx, TxOut
-from coinacct.services.imports import ImportRefused, db_errors
+from coinacct.services.imports import ImportRefused, db_errors, scanned_scripts
 from coinacct.storage import accounts, block_times, chain_cache, events, settings, tracing
 from coinacct.storage.db import Connection, DbBusy, DbError
 from coinacct.storage.events import ACQUISITIONS, DISPOSALS, Choice, Stored
@@ -260,7 +266,9 @@ type Check = Literal[
 @dataclass(frozen=True, slots=True)
 class Unchecked:
     """Blocking: what the ledger's own checks of the chain data found (ADR 0041 §1, §3, §5; T-207),
-    naming the stored event. `bad_link`: its links were left out (`traced_wallets`).
+    naming the stored event. `bad_link`: its links were left out (`traced_wallets`), since the chain
+    contradicts them or no sync can settle them; while the next sync still can (their transaction isn't
+    cached, whole or placed yet), it is `no_transaction` instead, as for a spend (#527, `_link_block`).
     `identical_outputs`: its links were left out, since an output they name shares value and script
     with another linked output of its transaction, and more than one event, or one that isn't an
     acquisition, links them (§3).
@@ -268,7 +276,8 @@ class Unchecked:
     T-207). The rest are a spend from a self-custody account that can't be traced, so the account isn't
     coin-traced in this run and its figures are FIFO's, provisionally: `no_transaction`, its transaction
     isn't in the chain cache whole (the chain sync caches it once it is confirmed and the node has it,
-    `services.named_txs`); `shared_transaction`, another leaving event names its transaction (§3);
+    `services.named_txs`), though on a linked arrival it only drops the links, as `bad_link` does;
+    `shared_transaction`, another leaving event names its transaction (§3);
     `fee_mismatch`, a deposit's or self-transfer's fee isn't its transaction's (ADR 0043);
     `unpaid_output`, no output of its transaction would pay it (`_pays`), so the engine would refuse it
     (§2); `other_method`, its wallet's recorded standing method isn't oldest-first (`specific`), which
@@ -343,11 +352,14 @@ class UncheckedWallet:
     T-205): no mempool pass holds yet, or the last one didn't cover one of its scripts (a busy script
     over the limit, a pass the node refused or garbled, or a script added since), so a spend or receipt
     below the threshold could be missed. A later sync's pass clears it, once every script is covered and
-    under the limit; a busy script's stays until its transactions confirm. The account isn't traced in
-    this run."""
+    under the limit; a busy script's stays until its transactions confirm. `scan_incomplete` (#465,
+    T-210): the chain sync hasn't scanned one of its scripts through the reference tip (the first sync,
+    a new address, a grown descriptor window, or a catch-up under way), so a coin it received could be
+    missing from its holdings and pool draws; the sync clears it once it finishes. The account isn't
+    traced in this run."""
 
     account: int
-    reason: Literal["mempool_unchecked"] = "mempool_unchecked"
+    reason: Literal["mempool_unchecked", "scan_incomplete"] = "mempool_unchecked"
 
 
 Blocked = Unchecked | UncheckedCoin | UncheckedWallet
@@ -404,6 +416,9 @@ class Traced:
     # each linked arrival moved to just before its coin's transaction (ADR 0046 §3, `_moves`): that
     # transaction's place, at which the arrival runs
     moved: Mapping[int, ChainPlace] = field(default_factory=dict)
+    chain: Chain | None = None  # what it was checked against: for the after-the-fact marks (`after_the_fact`)
+    # the outputs the current links cover whole (`_covered`): no tracking start classifies them
+    covered: frozenset[str] = frozenset()
 
 
 def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
@@ -413,6 +428,53 @@ def _one(txs: Mapping[str, Sequence[Tx]], txid: str | None) -> Tx | None:
     if len(copies) != 1 or not copies[0].whole:
         return None
     return copies[0]
+
+
+def _usable(chain: Chain, txid: str) -> Tx | None:
+    """The one cached copy of a transaction, once its position in its block is known, or None. Until the
+    next sync fetches the position, a copy can't be ordered against the wallet's other transactions, so
+    whatever relies on it blocks (ADR 0046 §5, #524). It must be whole, or a coinbase: a miner's reward
+    has no spent outputs to fetch, so its copy is never whole (#372), and its position is checked to be
+    its block's first (`chain_cache.place`), since there are no inputs to vouch for it."""
+    copies = chain.txs.get(txid, ())
+    if len(copies) != 1 or txid not in chain.places or not (copies[0].whole or copies[0].coinbase):
+        return None
+    return copies[0]
+
+
+def _link_block(chain: Chain, held: Sequence[Linked], e: events.Event, wallet: int) -> Check:
+    """Why an arrival's links were left out (#527): `bad_link` when the cache contradicts them already, or
+    no sync can settle them; `no_transaction` while the next sync still can, as for a spend.
+    - `bad_link`: one of BIP30's duplicate txids (T-208); the event names another txid; a txid cached in
+      more than one block (only BIP30's duplicates are, so the cache is damaged); a copy, whole or not,
+      whose outputs or block time contradict the links (`_coins`), or whose output a link claims more
+      sats of than it holds; a placed whole copy or coinbase
+      (a traced spend's, `_place`, since its outputs hold that spend's lots).
+    - `no_transaction`: the transaction isn't cached yet, or its copy isn't whole (nor a coinbase) yet,
+      or it is but its position isn't fetched yet (`services.named_txs`). A sync that the user DB or the
+      node refuses leaves it so (#456, #457), as it does a spend. A link to an output of another
+      wallet's spend that isn't placed yet turns `bad_link` once it is (§2.6), but only once that spend
+      is traced: if its wallet stays out of tracing, the link may stand, so it waits."""
+    txid = held[0].link.txid if held else None
+    if txid is None or txid in BIP30_OVERWRITTEN or e.txid not in (None, txid):
+        return "bad_link"
+    copies = chain.txs.get(txid, ())
+    if not copies:
+        return "no_transaction"  # the next sync caches it
+    if len(copies) != 1 or _coins(e, wallet, held, copies[0], chain.owners) is None:
+        return "bad_link"
+    if any(h.link.sats > copies[0].outputs[h.link.vout].sats for h in held):  # vouts checked by `_coins`
+        return "bad_link"  # over its output's value, which the engine would block (ADR 0041 §1)
+    if not (copies[0].whole or copies[0].coinbase):
+        return "no_transaction"  # the next sync completes it
+    return "bad_link" if txid in chain.places else "no_transaction"  # else the next sync places it
+
+
+def _linked(chain: Chain, txid: str) -> Tx | None:
+    """A link's transaction (`_usable`), or None. A link names a txid, not a block, so it can't tell
+    BIP30's duplicate coinbases apart: a link to either txid blocks, whichever copy is cached (T-208)."""
+    tx = _usable(chain, txid)
+    return None if tx is None or (tx.coinbase and txid in BIP30_OVERWRITTEN) else tx
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,6 +494,9 @@ class Chain:
     receipts: Sequence[Receipt] = ()  # every output the chain sync saw paying a self-custody script
     spendings: Sequence[Spending] = ()  # every coin of a self-custody script the chain sync saw spent
     mempool: MempoolView | None = None  # the last mempool pass a sync finished; None: none known yet
+    # the self-custody scripts the chain sync hasn't scanned through the reference tip (#465, T-210):
+    # every owned script outside `imports.scanned_scripts`, from the run's own snapshot
+    unscanned: frozenset[str] = frozenset()
     # the user's block time overrides that hold, by txid (ADR 0046 §6)
     overrides: Mapping[str, block_times.BlockTime] = field(default_factory=dict)
     # the user's time zone, for a chain event's tax date and the date check (ADR 0046 §1): required, so
@@ -451,6 +516,7 @@ def traced_wallets(
     unchecked: list[Blocked] = []
     spends, left_out = _spends(stored, chain, unchecked)
     blocks = _Blocks(unchecked, left_out)
+    _unscanned(chain, frozenset(starts), blocks)
     _unconfirmed(chain, frozenset(starts), blocks)
     # first: a transaction spending the wallet's coins blocks as such (`spends`), not as a receipt
     unnamed = _unnamed(chain, stored, frozenset(starts), blocks)
@@ -480,11 +546,13 @@ def traced_wallets(
             continue
         if wallet is None or wallet in left_out:  # it isn't traced in this run, and blocks already
             continue
-        tx = _one(chain.txs, held[0].link.txid) if held else None
+        tx = _linked(chain, held[0].link.txid) if held else None
         # a traced spend's outputs hold that spend's lots (ADR 0041 §2.6): a link there would be dropped
         checked = None if tx is None or tx.txid in spent_txs else _coins(e, wallet, held, tx, chain.owners)
         if tx is None or checked is None:
-            unchecked.append(Unchecked(event_id, "bad_link"))
+            # a link the next sync can still settle says so, as a spend does, so a correct link isn't
+            # taken for a wrong one (#527)
+            unchecked.append(Unchecked(event_id, _link_block(chain, held, e, wallet)))
             continue
         arrivals[event_id] = (tx, held, checked)
     same = _identical({i: (tx, held) for i, (tx, held, _) in arrivals.items()}, by_id)
@@ -539,6 +607,8 @@ def traced_wallets(
         unnamed_txs,
         overrides,
         {i: p for i, p in moved.items() if i in coins},  # an arrival whose links were left out isn't moved
+        chain,
+        frozenset(_covered(chain, links)),
     )
 
 
@@ -598,6 +668,55 @@ class _Receipt:
     coins: tuple[tuple[int, int, int], ...]
 
 
+def _covered(chain: Chain, links: Mapping[int, Sequence[Linked]]) -> set[str]:
+    """The linked outputs their links cover whole (links over a coin's value block as bad links): their
+    arrivals account for them. One its links cover only in part is left out, to be checked and passed as
+    a receipt (§4, #293), judged by its cached copy's value, else by the sync's row: a partly linked
+    output the scan hasn't recorded blocks its transaction as `unscanned_output` (`_unrecorded_parts`)."""
+    cover: dict[str, int] = {}
+    for held in links.values():
+        for h in held:
+            cover[h.link.outpoint] = cover.get(h.link.outpoint, 0) + h.link.sats
+    value = {f"{r.txid}:{r.vout}": r.sats for r in chain.receipts}
+    for outpoint in cover:
+        txid, _, vout = outpoint.partition(":")
+        copies = chain.txs.get(txid, ())
+        if len(copies) == 1 and vout.isdigit() and int(vout) < len(copies[0].outputs):
+            value[outpoint] = copies[0].outputs[int(vout)].sats
+    return {o for o, n in cover.items() if o not in value or n >= value[o]}
+
+
+def _block_unrecorded_parts(
+    chain: Chain,
+    links: Mapping[int, Sequence[Linked]],
+    linked: Set[str],
+    started: frozenset[int],
+    blocks: _Blocks,
+) -> None:
+    """Block each `(txid, account)` with an output its links cover only in part that the sync has no row
+    for, whatever else it recorded of the transaction: its cached copy pays it to a self-custody account,
+    so its uncovered part would hold no lot (§4, #293). The scan hasn't reached it (a script added after
+    it passed that block): it blocks as `unscanned_output`, and the wallet is left out. Left out, as for
+    receipts: a wallet already left out or without a start (unless its method is one tracing doesn't
+    support), and a transaction that spends the user's own coins."""
+    recorded = {f"{r.txid}:{r.vout}" for r in chain.receipts}
+    out: set[tuple[str, int]] = set()
+    for outpoint in {h.link.outpoint for held in links.values() for h in held} - linked - recorded:
+        txid, _, vout = outpoint.partition(":")
+        copies = chain.txs.get(txid, ())
+        if len(copies) != 1 or not vout.isdigit() or int(vout) >= len(copies[0].outputs):
+            continue
+        tx = copies[0]
+        if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
+            continue
+        owner = chain.owners.get(tx.outputs[int(vout)].script_hex)
+        if owner is not None and owner in chain.self_custody:
+            out.add((txid, owner))
+    for txid, account in sorted(out):
+        if account not in blocks.left_out and (account in started or account in chain.other_method):
+            blocks.add(UncheckedCoin(account, txid, "unscanned_output"), account)
+
+
 def _receipts(
     chain: Chain,
     links: Mapping[int, Sequence[Linked]],
@@ -608,16 +727,19 @@ def _receipts(
     by `txid/account` (ADR 0041 §4). Left out: a wallet already left out, or without a start (it blocks
     already); one that spends any of the user's coins (from the user's own wallets, not outside: a traced
     spend's outputs hold its lots, §2.6, and a coin an untraced one made blocks when spent, `uncovered`);
-    a linked output (its arrival brings its lots, ADR 0046 §3's move running it first: `_moves`;
-    spending a part its links don't cover blocks); and a zero-value output. One the cache can't vouch
+    an output its links cover whole (its arrival brings its lots, ADR 0046 §3's move running it first:
+    `_moves`); and a zero-value output. An output its links cover only in part is passed whole: the
+    engine takes the linked part from its arrival's lots, and the rest draws from the pool or blocks as
+    an unrecorded receipt, as an unlinked coin's does (§4, #293). One the cache can't vouch
     for, or below the confirmation threshold, blocks, and its wallet is left out (`UncheckedCoin`)."""
-    linked = {h.link.outpoint for held in links.values() for h in held}
+    linked = _covered(chain, links)
+    _block_unrecorded_parts(chain, links, linked, started, blocks)
     groups: dict[tuple[str, int], list[Receipt]] = {}
     for r in chain.receipts:
         groups.setdefault((r.txid, r.account), []).append(r)
     out: dict[str, _Receipt] = {}
     for (txid, account), every in sorted(groups.items()):
-        # a zero-value output is no coin (§3), and a linked one is its link's (§4): nothing to check
+        # a zero-value output is no coin (§3), and one its links cover whole is theirs (§4): nothing to check
         rs = [r for r in every if r.sats > 0 and f"{txid}:{r.vout}" not in linked]
         if not rs:
             continue
@@ -716,6 +838,15 @@ def _unnamed(
     return out
 
 
+def _unscanned(chain: Chain, started: frozenset[int], blocks: _Blocks) -> None:
+    """A traced wallet with a script the chain sync hasn't scanned through the reference tip blocks
+    (`UncheckedWallet`, `scan_incomplete`; #465, T-210), online or offline: a coin it received in the
+    range not scanned yet would be missing. Traced as in `_unconfirmed`."""
+    traced = (started | chain.other_method) & chain.self_custody
+    for account in sorted({a for s, a in chain.owners.items() if a in traced and s in chain.unscanned}):
+        blocks.add(UncheckedWallet(account, "scan_incomplete"), account)
+
+
 def _unconfirmed(chain: Chain, started: frozenset[int], blocks: _Blocks) -> None:
     """Every transaction the last mempool pass saw paying or spending a traced wallet's script blocks
     that wallet (ADR 0041 §5: below the threshold, as every mempool transaction is; T-207), and so does
@@ -763,8 +894,7 @@ def _vouched(
     pays the wallet an output no row records (`unscanned_output`: a script added after the scan passed
     that block, or one not scanned yet; the next sync, or an earlier start height, records it). A cached copy
     never changes, so no sync mends that: the remedy is removing the cache (T-207, T-408)."""
-    copies = chain.txs.get(txid, ())
-    tx = copies[0] if len(copies) == 1 and (copies[0].whole or copies[0].coinbase) else None
+    tx = _usable(chain, txid)  # a coinbase is taken as it is; the rows name its block (BIP30)
     if tx is None or txid not in chain.places:
         return "no_transaction"
     height = chain.places[txid][0]
@@ -972,7 +1102,7 @@ def _all_consistent(
     doesn't see), must agree with the others (`_consistent`, T-207)."""
     joint: dict[int | str, Tx] = dict(spends.items())
     joint |= {k: r.tx for k, r in receipts.items()}
-    joint |= {i: tx for i, txid in moved.items() if (tx := _one(chain.txs, txid)) is not None}
+    joint |= {i: tx for i, txid in moved.items() if (tx := _linked(chain, txid)) is not None}
     _consistent(joint, {k: _place(tx, chain) for k, tx in joint.items()})
 
 
@@ -1097,7 +1227,7 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
         wallet = None if e is None else e.account if e.kind in ACQUISITIONS else e.to
         if e is None or wallet is None or wallet in blocks.left_out or not held:
             continue
-        tx = _one(chain.txs, held[0].link.txid)
+        tx = _linked(chain, held[0].link.txid)
         if tx is None or tx.block_time is None or tx.txid not in chain.places or tx.txid in unmovable:
             continue
         if _coins(e, wallet, held, tx, chain.owners) is None:  # a bad link blocks as such, never moves
@@ -1496,10 +1626,12 @@ def engine_events(
         # the recorded time a choice is judged against: the block time, whatever the override, so an
         # override never makes a late choice look on time, nor an on-time one late (ADR 0046 §2, §6)
         raw_at = None if place is None else place.block_time
-        if s.id in moved:  # a moved arrival runs at its coin's start; recorded at the earlier time (§3)
-            # never after its moment, which an earlier override of its coin's block time sets (§6)
+        # a moved arrival runs at its coin's start, recorded at the earlier of the exchange's time and the
+        # block time, whatever an override says (§3, §6: an override never makes an on-time choice late;
+        # the engine allows it, #485)
+        if s.id in moved:
             moment = moved[s.id].start
-            raw_at = min(e.at, moved[s.id].block_time, moment)
+            raw_at = min(e.at, moved[s.id].block_time)
         ident, account = str(s.id), str(e.account)
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
@@ -1583,6 +1715,131 @@ type Blocking = (
 
 
 @dataclass(frozen=True, slots=True)
+class AfterTheFact:
+    """A coin tracing record changed after the chain had settled what it changes (ADR 0041 §5, ADR 0050,
+    T-508). `link`: change-log row `log` removed a link, or entered it again, at `at`, after transaction
+    `txid` spent the linked output (`subject`, `txid:vout`), at block time `coin_at`. `tracking_start`: row
+    `log` set or changed account `subject`'s tracking start after a coin it classifies arrived: `txid`, the
+    first such, at block time `coin_at`. The figures use the current records (§5); this marks them."""
+
+    log: int
+    at: str
+    kind: Literal["link", "tracking_start"]
+    subject: str
+    txid: str
+    coin_at: datetime
+
+
+def after_the_fact(
+    log: Sequence[tracing.Logged], chain: Chain | None, covered: Set[str] = frozenset()
+) -> tuple[AfterTheFact, ...]:
+    """Every change-log row of `log` that changed a record after the chain had settled what it changes, in log
+    order (ADR 0041 §5 as ADR 0050 amends it). A record's first entry is never marked, however late: a link's
+    first row (its `event:txid:vout` subject never logged before) and an account's first tracking start. A
+    link's later rows (a removal, or the link entered again) are marked after its coin's spend; a later
+    tracking start is judged against the last start the account had. Times are raw block times (ADR 0046 §2),
+    from each transaction's one cached copy (`_one`), confirmed: a coin not cached yet or unconfirmed isn't
+    known spent or arrived, and the run blocks on it already. A tracking start set or changed classifies the
+    coins from outside as pool draws or unrecorded receipts (§4), the ones `_receipts` would take: an output
+    with value, not provably unspendable, that the current links (`covered`, `_covered`) don't cover whole, in
+    a transaction spending none of the user's coins (a coinbase included), for a wallet whose method tracing
+    supports (an `other_method` wallet's coins block whatever its start). A change classifies those arriving
+    between the old and new start, and one set again after a removal is judged against the start removed. Its
+    removal classifies none: without a start the wallet blocks (§3). Judged by the current links, as the
+    figures are: a coin linked whole now rests on no start, whenever the link was made.
+
+    Every report carries every mark, whatever its tax year: a record that changes a coin's lot changes
+    the basis of whatever later disposes of it, in any year. The audit trail carries them as the other
+    reports do, in its envelope (§5's mark on the audit trail). A damaged row is refused (T-408)."""
+    spent, arrived = _coin_times(chain, covered)
+    marks = []
+    linked: set[str] = set()  # links whose first row has been read: later rows change them (ADR 0050)
+    last_start: dict[int, datetime] = {}  # each account's last start set, kept through a removal
+    for row in log:
+        recorded = tracing.logged_at(row)
+        if row.kind == "lot_link":
+            outpoint = tracing.logged_outpoint(row)
+            first = row.subject not in linked and row.before is None  # a removal never is
+            linked.add(row.subject)
+            hit = spent.get(outpoint)
+            if not first and hit is not None and hit[0] < recorded:
+                marks.append(AfterTheFact(row.id, row.at, "link", outpoint, hit[1], hit[0]))
+        elif row.kind == "tracking_start":
+            account, before, after = tracing.logged_starts(row)
+            # the last start set; else the row's own: one that names a start before it changed one
+            earlier = last_start.get(account, before)
+            if after is None:  # a removal: kept as the start removed, so setting one again is a change
+                if earlier is not None:
+                    last_start[account] = earlier
+                continue
+            last_start[account] = after
+            if earlier is None:  # the account's first start: a first entry (ADR 0050)
+                continue
+            lo, hi = sorted((earlier, after))
+            coins = sorted(c for c in arrived.get(account, ()) if c[0] < recorded and lo <= c[0] < hi)
+            if coins:
+                marks.append(
+                    AfterTheFact(row.id, row.at, "tracking_start", row.subject, coins[0][1], coins[0][0])
+                )
+    return tuple(marks)
+
+
+def _coin_times(
+    chain: Chain | None, covered: Set[str]
+) -> tuple[dict[str, tuple[datetime, str]], dict[int, list[tuple[datetime, str]]]]:
+    """`after_the_fact`'s chain times: each output's first confirmed spend, and each account's confirmed
+    receipts from outside that a tracking start classifies, as (raw block time, txid)."""
+    spent: dict[str, tuple[datetime, str]] = {}  # each output: its confirmed spend's time and txid
+    arrived: dict[int, list[tuple[datetime, str]]] = {}  # each account: its receipts from outside
+    if chain is not None:
+        for txid in sorted(chain.txs):
+            tx = _one(chain.txs, txid)
+            # below the threshold it blocks as `unconfirmed` (T-207): not known spent yet
+            if tx is None or tx.block_time is None or tx.confirmations < chain.confirmations:
+                continue
+            at = datetime.fromtimestamp(tx.block_time, UTC)
+            for i in tx.inputs:
+                if i.prevout is None:
+                    continue
+                key = _outpoint(i.prevout)  # a coin two transactions spend stops the run (T-207): the first
+                if key not in spent or (at, txid) < spent[key]:
+                    spent[key] = (at, txid)
+        groups: dict[tuple[str, int], list[Receipt]] = {}
+        for r in chain.receipts:
+            groups.setdefault((r.txid, r.account), []).append(r)
+        for (txid, account), every in sorted(groups.items()):
+            when = _classified(txid, account, every, chain, covered)
+            if when is not None:
+                arrived.setdefault(account, []).append((when, txid))
+    return spent, arrived
+
+
+def _classified(
+    txid: str, account: int, every: Sequence[Receipt], chain: Chain, covered: Set[str]
+) -> datetime | None:
+    """The raw block time of `txid`'s coins from outside into `account` that a tracking start classifies,
+    judged as `_receipts` judges them, or None if it classifies none. Not: an output of no value (§3)
+    or linked whole (§4); a wallet whose method tracing doesn't support (it blocks whatever its start,
+    §3); a transaction the cache can't vouch for (`_vouched`: not cached whole or in a block, or
+    contradicting the sync's rows), below the confirmation threshold, spending the user's own coins (its
+    coins trace from them, §2), or with outputs it can't tell apart; a burned output (§3). Each of those
+    blocks the run, or isn't the start's to classify."""
+    rs = [r for r in every if r.sats > 0 and f"{txid}:{r.vout}" not in covered]
+    if not rs or account in chain.other_method:
+        return None
+    tx = _vouched(txid, rs, account, chain, covered)
+    if isinstance(tx, str) or tx.block_time is None or tx.confirmations < chain.confirmations:
+        return None
+    if any(i.spent is not None and i.spent.script_hex in chain.owners for i in tx.inputs):
+        return None
+    ranks = _ranks(tx)
+    coins = [ranks[r.vout] for r in rs if not tx.outputs[r.vout].unspendable]
+    if not coins or any(rank is None for rank in coins):
+        return None
+    return datetime.fromtimestamp(tx.block_time, UTC)
+
+
+@dataclass(frozen=True, slots=True)
 class Run:
     inputs: list[Event]
     result: Result
@@ -1603,6 +1860,11 @@ class Run:
     reorged_txids: tuple[str, ...] = ()
     # every block time override that holds, applied or stale, as stored (ADR 0046 §6; T-503: in the hash)
     overrides: tuple[block_times.BlockTime, ...] = ()
+    # coin tracing's change log, as stored: tracking starts, links and the whole-wallet FIFO setting, with
+    # their edits, removals and times (ADR 0041 §5; T-503: in the hash)
+    tracing_log: tuple[tracing.Logged, ...] = ()
+    # coin tracing records entered after the chain had settled what they change (ADR 0041 §5)
+    after_the_fact: tuple[AfterTheFact, ...] = ()
 
     @property
     def ignored(self) -> tuple[int, ...]:
@@ -1674,6 +1936,11 @@ class Ledger:
                 except settings.SettingsError as e:  # its fixed message names the remedy (T-408)
                     raise ImportRefused(str(e)) from None
                 traced = _read_wallets(reader, stored, tax_accounts, confirmations, zone, mempool)
+                try:
+                    logged = tracing.history(reader)
+                    marked = after_the_fact(logged, traced.chain, traced.covered)
+                except tracing.TracingError as e:  # its fixed message names the remedy (T-408)
+                    raise ImportRefused(str(e)) from None
                 reader.execute("COMMIT")
             finally:
                 reader.close()
@@ -1715,6 +1982,8 @@ class Ledger:
                 confirmations,
                 unnamed,
                 traced.overrides,
+                logged,
+                marked,
             )
 
 
@@ -1753,6 +2022,7 @@ def _read_wallets(  # noqa: PLR0913, PLR0917 - the snapshot, what it holds, the 
         starts = tracing.tracking_starts(reader)
         overrides = {o.txid: o for o in block_times.holding(reader)}
         links = tracing.all_links(reader, stored)
+        scanned = scanned_scripts(reader)
         owners = {
             a.script_hex: a.tax_account_id for a in accounts.addresses(reader) if a.tax_account_id is not None
         }
@@ -1804,6 +2074,7 @@ def _read_wallets(  # noqa: PLR0913, PLR0917 - the snapshot, what it holds, the 
             receipts,
             spendings,
             mempool,
+            frozenset(owners) - scanned,
             overrides,
             zone=zone,
         ),

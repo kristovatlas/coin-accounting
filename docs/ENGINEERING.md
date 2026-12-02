@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| Version | 0.2.35 |
-| Last updated | 2026-10-09 |
+| Version | 0.2.37 |
+| Last updated | 2026-12-01 |
 | Related | [`PLAN.md`](../PLAN.md) · [`THREAT_MODEL.md`](THREAT_MODEL.md) · [`DEPENDENCIES.md`](DEPENDENCIES.md) · `docs/adr/` · `docs/architecture.md` |
 
 Items marked **(verify at setup)** depend on tool behaviour to be confirmed when M0 configures the toolchain. If a tool doesn't behave as described, the M0 PR must propose an equivalent control here. Tool versions referenced: pnpm 12.x, uv (current), Socket Firewall Free 1.15.x, as of 2026-09.
@@ -75,6 +75,7 @@ Configured in `pyproject.toml` `[tool.uv]`.
   | `make audit` | The pinned `osv-scanner` binary (§2.3, `make audit-tools`) against `uv.lock` and `pnpm-lock.yaml`. It sends package names and versions to `api.osv.dev` (THREAT_MODEL §6), with an empty config from outside the repository, `--no-resolve` and an empty environment (ADR 0027). One tool for both ecosystems, so no `pip-audit` dependency tree |
   | `make test` | The backend unit and regtest integration tests (`pytest`, with only the named plugins and the socket guard, §3.2) under `coverage`, then the §3.3 floors: 85 % overall, 95 % for each of `chain/`, `tax/`, `doxx/` that exists. Needs the pinned `bitcoind` (`make test-tools`); the harness in `e2e/harness/` verifies it before each run |
   | `make lint` | `ruff check`, `ruff format --check` and `mypy --strict` on `backend/` (§5.1). The older `scripts/` aren't covered yet |
+  | `make mutation [MUTANTS='coinacct.tax.engine.* coinacct.doxx.cospend.*']` | `mutmut` on `tax/` and `doxx/` with the unit and integration tests (§3.4; needs `make test-tools`; config in `backend/setup.cfg`, run from `backend/` so mutant names match the modules the tests import), then its results. Each run starts from an empty `backend/mutants/` (gitignored): mutmut re-tests a mutant only when its function changes, not when the tests do, so kept results could be stale. `MUTANTS` limits the run to mutant names matching any of its space-separated patterns (module-name characters and `*`), e.g. a PR's changed modules; the target checks it as well as the agent guard. The target lists survivors but doesn't fail on them: comparing them with §3.4's budget is still manual (#499) |
 
   Contributors, AI agents and CI all use these targets. CI jobs call `make toolchain` and `make bootstrap`, never raw installers.
 - **No silent fallback:** if `sfw` is missing, not the pinned version, or fails to start, the scripts **stop with an error**. They never drop through to an unwrapped install. Whether `sfw` fails open when the Socket API is unreachable must be tested at setup. If it does, the wrapper detects that and stops **(verify at setup)**.
@@ -244,6 +245,8 @@ Price-fetch tests use a local stub server. The guard catches accidental phoning 
 - weekly in full, and before each milestone is closed
 
 **Budget: zero unexplained survivors** in `tax/engine.py` and the box-selection rules, and ≤ 5 % elsewhere in those modules. An equivalent mutant is excluded only when it is listed with a reason in `tests/mutation-exclusions.md`.
+
+mutmut counts any failing test run as a kill, so a test that fails for a reason other than the mutant hides a survivor. Each pytest run in a mutation run therefore gets a temporary directory of its own (`tests/mutation_basetemp.py`, loaded by `backend/mutation-pytest.ini`): mutmut runs several at once, and in pytest's shared numbered directory one run could delete another's mid-test (#499).
 
 ### 3.5 Anti-test-slop rules
 
@@ -438,3 +441,5 @@ A change is done only when:
 | 2026-10-06 | 0.2.33 | §2.3: the E2E browser pin: Chrome for Testing's headless shell 153.0.8010.12 (the build `@playwright/test` 1.63.0 uses) in `scripts/toolchain.lock`, a safe zip extractor in `toolchain.py`, and the `e2e-tools` target (M0.3 H4) |
 | 2026-10-06 | 0.2.34 | §3.1: the first E2E test (M0.3 H4). `make frontend` builds the production bundle, which the launcher reads into memory at start-up (`api/` has no filesystem access; architecture §2, ADR 0034) and the app serves under its CSP. `make e2e` starts a regtest node and the real launcher (`e2e/harness/app_under_test.py`), and drives the pinned headless Chrome through the launch file, the session claim, the status and Quit, failing on any CSP violation. CI's `tests` job runs it on Linux and macOS |
 | 2026-10-09 | 0.2.35 | §4.1: what "storage format changes" covers for user-DB migrations, per ADR 0038 (#232), which the owner accepts before this lands: a migration within PLAN §2's data model needs no ADR of its own; the cases that still do are listed there |
+| 2026-11-30 | 0.2.36 | §2.3: the `make mutation` target, so §3.4's mutation runs can happen (#499): `mutmut` 3.7.0 joins the dev group, with `libcst` pinned at 1.8.6 and its native dependencies allowed by ADR 0049 (DEPENDENCIES.md), and the agent guard allows the target with `MUTANTS` patterns of module-name characters and `*` only. §3.4 itself is unchanged. |
+| 2026-12-01 | 0.2.37 | §3.4: each pytest run in a mutation run gets its own temporary directory. mutmut's concurrent runs shared pytest's numbered directory, where one could delete another's mid-test, and the failures counted as kills: the first two full runs missed 33 and 15 survivors (#499). |
