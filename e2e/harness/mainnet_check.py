@@ -12,7 +12,8 @@ prints a Markdown report to paste into PLAN, so it measures public scripts only:
 - addresses paid in one block. Pick a block you have no transaction in: `--pick-height` is required
   on mainnet (elsewhere the default is 1,000 blocks below the scan's stop height).
 
-    PYTHONPATH=backend:e2e .toolchain/bin/python3 -m harness.mainnet_check --config <data>/config.toml
+    PYTHONPATH=backend:e2e .toolchain/bin/python3 -m harness.mainnet_check --config <data>/config.toml \
+        --pick-height <a block with none of your transactions>
 
 It measures what PLAN §1 lists: the indexes' state (their sizes on disk need `du`, printed as a
 command), `scanblocks` time per range for one script and for a ranged descriptor, candidate blocks
@@ -81,6 +82,9 @@ class Scanner:
     abort_rpc: Any
     clock: Callable[[], float] = time.perf_counter
     aborted: list[bool | None] = field(default_factory=list)
+    # PLAN §1's scan protocol, step 3: checked after every scan, since scanblocks skips a filter range
+    # it can't read and still says it completed
+    guard: Callable[[], None] = lambda: None
 
     def scan(self, scanobject: object, start: int, stop: int) -> Timed:
         began = self.clock()
@@ -102,6 +106,7 @@ class Scanner:
         blocks = result.get("relevant_blocks")
         if not isinstance(blocks, list) or not all(isinstance(b, str) for b in blocks):
             raise CheckError("scanblocks returned malformed block hashes")
+        self.guard()
         return Timed(seconds, tuple(blocks))
 
     def _abort(self) -> None:
@@ -194,6 +199,16 @@ def _filter_index_reaches(rpc: Any, stop: int) -> list[str]:
     ]
 
 
+def _still_covered(rpc: Any, stop: int, stop_hash: str) -> None:
+    state = rpc.call("getindexinfo").get(FILTER_INDEX)
+    height = state.get("best_block_height", -1) if isinstance(state, dict) else -1
+    if height < stop or rpc.call("getblockhash", [stop]) != stop_hash:
+        raise CheckError(
+            f"the chain or the block filter index changed during a scan (block {stop}): the "
+            "measurement may have skipped blocks, so run the check again"
+        )
+
+
 def report(  # noqa: PLR0913 - the client, the options and the clock
     rpc: Any,
     *,
@@ -229,6 +244,8 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     desc, label = _descriptor(rpc, chain, descriptor)
     out = [f"## Mainnet check: {chain}, {version}, tip {tip}", "", "### Indexes", ""]
     out += _filter_index_reaches(rpc, stop)
+    stop_hash = rpc.call("getblockhash", [stop])
+    scanner.guard = lambda: _still_covered(rpc, stop, stop_hash)
     out += [
         "",
         "Sizes on disk: from inside the Bitcoin datadir, run `du -sh indexes/*` (so no path of yours is "

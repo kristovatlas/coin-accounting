@@ -308,3 +308,26 @@ def test_ranges_that_clamp_to_the_same_blocks_are_scanned_once() -> None:
     _report(node, range_sizes=[5_000, 3_000], windows=[10])
     scans = [c for c in node.calls if c[0] == "scanblocks"]
     assert len(scans) == 1 + 1 + 1 + 1  # descriptor per range, one window, one script, busy
+
+
+@pytest.mark.parametrize("change", ["reorg", "index"])
+def test_a_scan_is_refused_when_the_chain_or_index_moves_under_it(change: str) -> None:
+    """PLAN §1's scan protocol, step 3: rechecked after every scan."""
+    scans = 0
+
+    def scan(_params: Any) -> Any:
+        nonlocal scans
+        scans += 1
+        return {"completed": True, "relevant_blocks": ["b1"]}
+
+    def blockhash(_params: Any) -> str:
+        return "other" if change == "reorg" and scans else "hash"
+
+    def indexinfo(_params: Any) -> Any:
+        height = 1_800 if change == "index" and scans else 2_000
+        return {"basic block filter index": {"synced": True, "best_block_height": height}}
+
+    node = Node(scanblocks=scan, get_block_hash=blockhash, get_index_info=indexinfo)
+    with pytest.raises(CheckError, match="changed during a scan"):
+        _report(node)
+    assert scans == 1  # refused after the first scan
