@@ -171,6 +171,14 @@ function unrecorded(txid: string, reason: string): string {
 }
 
 // Transaction shapes coin tracing doesn't support yet (ADR 0041 §3): no event the user records fixes them.
+// whether coin-traced wallets were checked against the mempool (#475, #602). A pass is current for
+// MEMPOOL_MAX_AGE (services/jobs.py); `test_a_pass_is_current_for_a_few_minutes_602` keeps "a few
+// minutes" true. The E2E asserts the online text in full.
+const MEMPOOL_CHECKED =
+  "Coin-traced wallets are checked against your node's mempool: one with an unconfirmed transaction blocks this report, and so does one that no recent pass covered (each pass is current for a few minutes; there is none just after start-up or when the node stops answering). A transaction your node hasn't received, or received after the last pass began, isn't seen. Other accounts aren't checked.";
+const MEMPOOL_NOT_CHECKED =
+  "Not checked: the app ran offline, so an unconfirmed transaction in a coin-traced wallet, if you have any, couldn't block this report.";
+
 const UNSUPPORTED: Record<string, string> = {
   shared: "it spends inputs that aren't yours (a coinjoin or other shared transaction)",
   several_accounts: "it spends coins of several of your accounts",
@@ -291,9 +299,8 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
         <dt>Unconfirmed transactions</dt>
         <dd className="envelope-mempool">
           {r.mempool_checked
-            ? // the pass is at most MEMPOOL_MAX_AGE old (services/jobs.py, 150 s): #602
-              "Coin-traced wallets are checked against your node's last mempool pass, at most a few minutes old: one with an unconfirmed transaction, or that no current pass covered, blocks this report. A transaction broadcast since that pass isn't seen. Other accounts aren't checked."
-            : "Not checked: the app ran offline, so an unconfirmed transaction in a coin-traced wallet, if you have any, couldn't block this report."}
+            ? MEMPOOL_CHECKED
+            : MEMPOOL_NOT_CHECKED}
         </dd>
         <dt>Accounts</dt>
         <dd className="envelope-accounts">

@@ -17,9 +17,9 @@ trail, and sent to one of architecture §6's two destinations (ADR 0045 §2):
 8949, its box totals; for the audit trail, the pool lots no coin holds and what the engine doesn't
 record yet) come a `late` part, every late choice with the standing method's figures it is judged
 against (ADR 0040), and a part of `field,value` rows: the report's parameter, the app version, the
-rule set, the input hash and its format, the time zone, the confirmation threshold and each
-account's settings, whether coin-traced wallets were checked against the node's mempool
-(`mempool_checked`: no offline; #475), every stated position, every stale choice's warning, a
+rule set, the input hash and its format, the time zone, the confirmation threshold, whether
+coin-traced wallets were checked against the node's mempool (`mempool_checked`, the flag alone: no
+offline; #475), each account's settings, every stated position, every stale choice's warning, a
 stopped late-choice replay, each choice automatic mode set aside, and the situations the app doesn't
 handle. Each part has its own header, and a blank line before it (`storage.exports.join`). The audit
 trail's JSON export is the JSON route's reply, which carries the envelope too.
