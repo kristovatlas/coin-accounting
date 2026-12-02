@@ -56,5 +56,6 @@ MADR-format records of significant decisions (see [ADR 0001](0001-record-decisio
 | [0047](0047-remembered-suggestion-rejections.md) | A rejected suggestion is remembered per address and owner |
 | [0048](0048-scan-coverage-blocks-a-traced-wallet.md) | A coin-traced wallet's reports block until its scripts are scanned through the reference tip |
 | [0049](0049-native-code-for-mutmut.md) | Prebuilt native-code wheels for mutmut's dependencies |
+| [0050](0050-mark-changes-not-first-entries.md) | Coin tracing marks changes after the fact, not first entries |
 
 Template: [0000-template.md](0000-template.md).

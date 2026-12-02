@@ -31,6 +31,7 @@ PLAN §2's whole-wallet FIFO setting isn't built here: the engine doesn't suppor
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from collections.abc import Iterator, Sequence
@@ -266,6 +267,58 @@ def history(conn: sqlite3.Connection) -> tuple[Logged, ...]:
             raise TracingError(_DAMAGED)
         out.append(Logged(i, at, kind, subject, before, after, origin))
     return tuple(out)
+
+
+def logged_at(row: Logged) -> datetime:
+    """When `row` was entered: its app-set time (T-408), in UTC as `change_log.now()` writes it. Damage
+    is refused: another offset or form, or a time before the genesis block."""
+    return _logged_moment(row.at)
+
+
+def _logged_moment(text: object) -> datetime:
+    """A logged UTC moment, as the app writes one (`_stored_moment`'s rule), from the genesis block on."""
+    try:
+        return _stored_moment(text)
+    except ValueError:
+        raise TracingError(_DAMAGED) from None
+
+
+def logged_outpoint(row: Logged) -> str:
+    """The output a `lot_link` row links or unlinks, as `txid:vout` (its subject is `event:txid:vout`).
+    Damage is refused."""
+    event, _, outpoint = row.subject.partition(":")
+    txid, _, vout = outpoint.partition(":")
+    if row.kind != "lot_link" or not _digits(event) or not is_hash(txid) or not _digits(vout):
+        raise TracingError(_DAMAGED)
+    return outpoint
+
+
+def logged_starts(row: Logged) -> tuple[int, datetime | None, datetime | None]:
+    """A `tracking_start` row's account, and its start before and after the change, each None where the
+    account had none. Damage is refused: an account id is a positive SQLite rowid, so at most 19 digits
+    (never one `int` would refuse, past Python's 4,300-digit limit)."""
+    if row.kind != "tracking_start" or not _digits(row.subject) or len(row.subject) > 19:
+        raise TracingError(_DAMAGED)
+    account = int(row.subject)
+    if not 0 < account < 2**63:
+        raise TracingError(_DAMAGED)
+    return account, _logged_start(row.before), _logged_start(row.after)
+
+
+def _digits(text: str) -> bool:
+    """A number as the app writes it: ASCII digits, no leading zero (a damaged `01` would match nothing)."""
+    return text.isascii() and text.isdigit() and (text == "0" or not text.startswith("0"))
+
+
+def _logged_start(text: str | None) -> datetime | None:
+    try:
+        state = None if text is None else json.loads(text)
+        if state is None:
+            return None
+        start = state["start"]
+    except (ValueError, TypeError, KeyError, RecursionError):  # RecursionError: JSON nested too deep
+        raise TracingError(_DAMAGED) from None
+    return _logged_moment(start)
 
 
 def _arrival_wallet(event: ev.Event) -> int | None:
