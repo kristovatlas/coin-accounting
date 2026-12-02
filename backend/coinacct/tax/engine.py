@@ -199,6 +199,8 @@ OPENING_DAY: Final = date(2025, 1, 1)  # the 2025 opening allocation's date (Rev
 RETURN_DUE_2025: Final = datetime(2026, 4, 14, 10, tzinfo=UTC)
 # 2025-01-01 begins here first, at UTC+14: no block before it is in 2025 in any zone (#481)
 EARLIEST_2025: Final = datetime(2024, 12, 31, 10, tzinfo=UTC)
+# and 2024 ends here last, at UTC-12: no moment from it on is in 2024 in any zone (#587)
+LATEST_2024_END: Final = datetime(2025, 1, 1, 12, tzinfo=UTC)
 OVERRIDE_RANGE: Final = timedelta(hours=2)  # a block time override's range either side (ADR 0046 §6)
 RESERVED: Final = ("@", "#")  # the separators in the lot ids the engine builds (lot@transfer, lot@tx#vout)
 SPLIT: Final = "#"  # in a per-output moved or split-off lot's id: lot@event#vout
@@ -2129,16 +2131,18 @@ def _check_named_kind(event: Event, named: frozenset[str]) -> None:
 
 def _check_new_year(event: WalletTx | Received, named: frozenset[str]) -> None:
     """A caller's `blocks_2025` (`named`) names only a wallet transaction dated before 2025-01-01 by an
-    override earlier than its block time, in a block that is in 2025 in some zone (#481): the engine can't
-    see the user's zone, but it checks the rest, so a caller's bug fails closed rather than moving the
-    deadline. Called once the event's place is checked (`_checked_place`); any other kind of event named
-    is refused before."""
+    override earlier than its block time, in a block that is in 2025 in some zone, the override in 2024 in
+    some zone (#481, #587). The engine can't see the user's zone, so it checks only these bounds, which
+    hold in every zone (UTC-12 to UTC+14); the caller owns the exact rule in the user's zone. A caller's bug
+    outside them fails closed rather than moving the deadline. Called once the event's place is checked
+    (`_checked_place`); any other kind of event named is refused before."""
     if event.id in named and not (
         isinstance(event, WalletTx)
         and event.place is not None
         and event.place.override is not None
         and event.place.override < event.place.block_time
         and event.place.block_time >= EARLIEST_2025
+        and event.place.override < LATEST_2024_END
         and event.on < OPENING_DAY
     ):
         raise EngineError(f"event {event.id!r}: {_NOT_NEW_YEAR}")
