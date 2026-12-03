@@ -318,6 +318,16 @@ function Notices({ r }: { r: Envelope & Partial<Built> }) {
           judged against your own lots, not the standing method's, so one may go unwarned (ADR 0040).
         </p>
       )}
+      {r.suggested.length > 0 && (
+        <div className="report-warning report-suggested">
+          <h4>Situations these reports don't cover may apply</h4>
+          <ul>
+            {r.suggested.map((s) => (
+              <li key={s}>{s}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       <dl className="report-envelope">
         <dt>App version</dt>
         <dd className="envelope-app-version">{r.app_version}</dd>
