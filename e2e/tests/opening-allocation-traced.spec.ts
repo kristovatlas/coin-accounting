@@ -41,10 +41,21 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     await page.goto(pathToFileURL(app.launchFile).href);
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
-    // 1. The wallet: the miner's address, scanned.
+    // 1. The wallet.
     await page.locator("#new-wallet-name").fill("Miner");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Miner"]);
+
+    // 2. Its tracking start, after its coins arrived: those no link covers draw from its pool (ADR 0041 §4).
+    // Set before the import, whose sync then caches the transactions paying a traced wallet (a start set
+    // later waits for the next block's sync, which regtest never mines).
+    await page.locator("#tracing-refresh").click();
+    const start = page.locator("#tracking-starts tbody tr").filter({ hasText: "Miner" });
+    await start.getByLabel("Tracking start for Miner (UTC)").fill("2025-06-01T00:00");
+    await start.locator(".set-start").click();
+    await expect(start.locator("td").nth(1)).toHaveText(/^2025-06-01T00:00:00/);
+
+    // The miner's address, scanned.
     await page.locator("#import-text").fill(MINED_TO);
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
@@ -54,13 +65,6 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
       await page.locator("#holdings-refresh").click();
       await expect(address.locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
-
-    // 2. Its tracking start, after its coins arrived: those no link covers draw from its pool (ADR 0041 §4).
-    await page.locator("#tracing-refresh").click();
-    const start = page.locator("#tracking-starts tbody tr").filter({ hasText: "Miner" });
-    await start.getByLabel("Tracking start for Miner (UTC)").fill("2025-06-01T00:00");
-    await start.locator(".set-start").click();
-    await expect(start.locator("td").nth(1)).toHaveText(/^2025-06-01T00:00:00/);
 
     // 3. The purchase the coins came from, before them: 5,000 BTC for $5,000.00, $1.00 a BTC.
     await page.locator("#events-refresh").click();
