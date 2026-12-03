@@ -494,6 +494,16 @@ def test_a_replay_stopped_at_a_wallet_spend_names_its_stored_event_adr0040(world
             Untraced("3", "no_tracking_start", "the engine's detail"),
             {"kind": "untraced", "account": 3, "reason": "no_tracking_start"},
         ),
+        # an opening allocation that would split identical outputs names them, by outpoint (ADR 0052)
+        (
+            Untraced("5", "opening_identical_outputs", "the engine's detail", ("ab:0", "ab:1")),
+            {
+                "kind": "untraced",
+                "event": 5,
+                "reason": "opening_identical_outputs",
+                "outputs": ["ab:0", "ab:1"],
+            },
+        ),
     ],
 )
 def test_each_coin_tracing_block_renders_its_fields_adr0041_adr0046(

@@ -125,7 +125,8 @@ def test_other_accounts_keep_their_lots() -> None:
     assert {lot.id for lot in result.holdings} == {"c", "open@1", "open@2"}
 
 
-def test_a_coin_traced_wallets_allocation_blocks_for_now_adr0041() -> None:
+def test_a_coin_traced_wallet_with_no_tracking_start_still_takes_its_allocation_adr0041() -> None:
+    """The wallet blocks for its missing tracking start; the allocation still replaces its pool."""
     wallet = Acquisition("w1", "w", date(2024, 1, 1), "buy", 50, D("1.00"))
     result = run(
         [wallet, opening(OpeningLot(50, D("1.00"), date(2024, 1, 1)), account="w")],
@@ -133,9 +134,8 @@ def test_a_coin_traced_wallets_allocation_blocks_for_now_adr0041() -> None:
     )
     assert [(b.event, b.reason) for b in result.blocking if isinstance(b, Untraced)] == [
         ("w", "no_tracking_start"),
-        ("open", "opening_allocation"),
     ]
-    assert {lot.id for lot in result.holdings} == {"w1"}
+    assert {lot.id for lot in result.holdings} == {"open@1"}
 
 
 # Lateness (ADR 0041 §5): after the user's first sale, disposition or transfer from 2025-01-01, from any

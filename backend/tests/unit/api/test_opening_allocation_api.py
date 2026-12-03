@@ -181,9 +181,13 @@ def test_allocating_more_sats_than_the_account_held_blocks_every_report_t509(wor
     for route in ROUTES:
         reply = world.get(route)
         assert reply.status == 200, (route, reply.body)
-        assert {"kind": "opening_mismatch", "event": event, "held": 500, "allocated": 1_000} in reply.json()[
-            "blocked"
-        ], route
+        assert {
+            "kind": "opening_mismatch",
+            "event": event,
+            "held": 500,
+            "allocated": 1_000,
+            "linked": 0,
+        } in reply.json()["blocked"], route
 
 
 def test_allocating_more_basis_than_was_replaced_blocks_every_report(world: World) -> None:
@@ -199,16 +203,27 @@ def test_allocating_more_basis_than_was_replaced_blocks_every_report(world: Worl
         } in world.get(route).json()["blocked"], route
 
 
-def test_a_coin_traced_wallet_s_allocation_blocks_as_not_supported_yet_adr0041(world: World) -> None:
-    """Not as a spend without a txid, whose remedy (enter the txid) storage would refuse."""
+def test_a_coin_traced_wallet_s_allocation_can_t_replace_its_linked_coins_adr0041(world: World) -> None:
+    """The wallet's only coin traces back to a link (the buy's): its lots are kept (ADR 0041 §5), so the
+    allocation has nothing to replace and blocks as a mismatch that names the linked sats. Not as a
+    spend without a txid, whose remedy (enter the txid) storage would refuse."""
     world.buy("2024-01-02T12:00:00+00:00", 1_000, "10.00")
     lots = [{"sats": 1_000, "basis": "10.00", "acquired": "2024-01-02"}]
     body = {"usd": "10.00", "method": "by wallet", "lots": lots}
     event = world.add("opening_allocation_2025", world.wallet, "2025-01-03T12:00:00Z", 1_000, **body)
     for route in ROUTES:
         blocked = world.get(route).json()["blocked"]
-        assert {"kind": "untraced", "event": event, "reason": "opening_allocation"} in blocked, route
-        assert not any(b.get("reason") in ("no_txid", "no_transaction") for b in blocked), (route, blocked)
+        mismatch = {
+            "kind": "opening_mismatch",
+            "event": event,
+            "held": 0,
+            "allocated": 1_000,
+            "linked": 1_000,
+        }
+        assert mismatch in blocked, (route, blocked)
+        assert not any(
+            b.get("reason") in ("no_txid", "no_transaction", "opening_allocation") for b in blocked
+        )
 
 
 def test_a_chain_event_at_its_attested_moment_doesn_t_cross_it_adr0046(world: World) -> None:

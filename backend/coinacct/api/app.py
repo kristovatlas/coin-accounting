@@ -1072,7 +1072,10 @@ def _untraced(item: Any) -> dict[str, Any]:
             "reason": item.reason,
         }
     named = "account" if item.reason == "no_tracking_start" else "event"
-    return {"kind": "untraced", named: int(item.event), "reason": item.reason}
+    found = {"kind": "untraced", named: int(item.event), "reason": item.reason}
+    if item.outputs:  # an allocation's identical outputs, by outpoint (stored chain data, not free text)
+        found["outputs"] = list(item.outputs)
+    return found
 
 
 def _blocking(item: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per kind of item
@@ -1097,8 +1100,9 @@ def _blocking(item: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per ki
         return {
             "kind": "opening_mismatch",
             "event": int(item.event),
-            "held": item.held,
+            "held": item.held,  # in a coin-traced wallet: the sats it could replace, the linked ones aside
             "allocated": item.allocated,
+            "linked": item.linked,  # a coin-traced wallet's sats on linked coins, which it can't replace
         }
     if isinstance(item, ledger_service.OpeningBasisAdded):  # more basis allocated than replaced
         return {

@@ -520,7 +520,8 @@ export type Blocking =
   // check, names its account; every other untraced block, its event (ADR 0041)
   | { kind: "untraced"; account: number; reason: "no_tracking_start" | "mempool_unchecked" | "scan_incomplete" }
   // a chain-order or date block also names the other event (ADR 0046 §1)
-  | { kind: "untraced"; event: number; reason: string; other?: number; other_txid?: string }
+  // an opening allocation's `opening_identical_outputs` also names the outputs, by outpoint
+  | { kind: "untraced"; event: number; reason: string; other?: number; other_txid?: string; outputs?: string[] }
   // a transaction from outside paying a traced wallet coins the run can't pass (ADR 0041 §4)
   // with `spends`, instead a transaction spending its coins that no stored event records (ADR 0041 §2)
   | {
@@ -539,7 +540,7 @@ export type Blocking =
   | { kind: "reorged"; event: number }
   // a 2025 opening allocation of more sats than its account held, or allocating more basis in all than the
   // lots it replaced (ADR 0008 §6)
-  | { kind: "opening_mismatch"; event: number; held: number; allocated: number }
+  | { kind: "opening_mismatch"; event: number; held: number; allocated: number; linked: number }
   | {
       kind: "opening_basis_added";
       allocated: string;

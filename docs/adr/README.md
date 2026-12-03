@@ -58,5 +58,6 @@ MADR-format records of significant decisions (see [ADR 0001](0001-record-decisio
 | [0049](0049-native-code-for-mutmut.md) | Prebuilt native-code wheels for mutmut's dependencies |
 | [0050](0050-mark-changes-not-first-entries.md) | Coin tracing marks changes after the fact, not first entries |
 | [0051](0051-toolchain-hash-pins-for-v1.md) | Hash-pinned toolchain downloads, without signature checks, for v1 |
+| [0052](0052-linked-sats-spent-first.md) | Within one lot, a traced transaction spends the linked sats first |
 
 Template: [0000-template.md](0000-template.md).
