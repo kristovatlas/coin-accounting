@@ -584,6 +584,7 @@ def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
     fields += [("automatic_unused_choice", f"event {i}") for i in out.automatic]
     fields += _marks(out.after_the_fact, isinstance(report, AuditTrail))
     fields += [("unsupported", u) for u in out.unsupported]
+    fields += [("may_apply", u) for u in out.suggested]
     return render([Column("field", T), Column("value", T)], fields)
 
 
