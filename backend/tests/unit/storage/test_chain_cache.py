@@ -546,7 +546,7 @@ def test_the_upgrade_from_schema_18_keeps_the_queue_unmarked_t506(tmp_path: Path
         old.close()
     conn = open_db(data)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(STEPS) == 20
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(STEPS) == 21
         assert cc.pending_review(conn) == {h(53)} and cc.wallet_review(conn) == frozenset()
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE review_queue SET wallet = 2")
