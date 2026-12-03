@@ -9,9 +9,12 @@ one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `-
 others, from `harness.cospend`; with `--with-payment`, also `"payment"`: a wallet's payment to an exchange
 with change, and the exchange's payment to the wallet, from `harness.payment`; with `--with-cluster`, also
 `"cluster"`: a common-input cluster and a likely mix, from `harness.cluster`; with `--with-unconfirmed`,
-also `"unconfirmed"`: a co-spend of a wallet's coin left in the mempool, from `harness.unconfirmed`), then
-waits until the launcher exits (the spec quits it through the UI) and exits with the launcher's status. On
-SIGTERM it stops the launcher and the node.
+also `"unconfirmed"`: a co-spend of a wallet's coin left in the mempool, from `harness.unconfirmed`; with
+`--with-reorg`, also `"reorg"`: a confirmed co-spend of a wallet's coin, from `harness.reorg`, and then the
+harness reads one line from stdin, `reorg`, makes the reorg `harness.reorg.reorg` describes, and prints
+`{"reorged": {...}}` with the new tip, or `{"error": ...}`), then waits until the launcher exits (the spec
+quits it through the UI) and exits with the launcher's status. On SIGTERM it stops the launcher and the
+node.
 Synthetic regtest data only.
 """
 
@@ -22,14 +25,16 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import FrameType
 
+from harness import reorg
 from harness.cluster import mine_with_cluster
 from harness.cospend import mine_with_cospend
 from harness.deposit import mine_with_deposit
 from harness.payment import mine_with_payment
-from harness.regtest import regtest_node
+from harness.regtest import RegtestNode, regtest_node
 from harness.unconfirmed import mine_with_unconfirmed
 
 E2E = Path(__file__).resolve().parents[1]
@@ -37,6 +42,20 @@ BACKEND = E2E.parent / "backend"
 NET_LOG = "net-guard.log"  # in the workdir: harness.net_guard's record, read by the specs (#494)
 ANNOUNCE = re.compile(r"coinacct: launch file (.+)\n")
 URL = re.compile(r"http://127\.0\.0\.1:(\d+)/#bootstrap=")
+
+
+def _serve_reorg(node: RegtestNode, chain: reorg.ReorgChain) -> None:
+    """Wait for the spec's `reorg` line on stdin, make the reorg once, and answer on stdout."""
+    request = sys.stdin.readline()
+    if request != "reorg\n":
+        announce({"error": "the harness takes one request, `reorg`"})
+        return
+    try:
+        done = reorg.reorg(node, chain)
+    except Exception as err:  # every failure must answer, or the spec waits for nothing
+        announce({"error": f"the reorg failed: {type(err).__name__}: {err}"})
+        return
+    announce({"reorged": {"tip_height": done.tip_height, "cospend_block": done.cospend_block}})
 
 
 def announce(info: dict[str, object]) -> None:
@@ -51,6 +70,7 @@ CHAINS = (
     "--with-payment",
     "--with-cluster",
     "--with-unconfirmed",
+    "--with-reorg",
 )  # the optional chain, at most one
 
 
@@ -66,6 +86,7 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
         payment = mine_with_payment(node) if chain == "--with-payment" else None
         cluster = mine_with_cluster(node) if chain == "--with-cluster" else None
         unconfirmed = mine_with_unconfirmed(node) if chain == "--with-unconfirmed" else None
+        reorged = reorg.mine_with_reorg(node) if chain == "--with-reorg" else None
         if chain is None:
             node.mine(101)
         config = data / "config.toml"
@@ -85,6 +106,7 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
                 "--allow-unencrypted-storage",
                 "--no-browser",
             ],
+            stdin=subprocess.DEVNULL,  # the spec's requests are the harness's alone
             stdout=subprocess.PIPE,
             text=True,
             env={
@@ -157,7 +179,18 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
                 "wallet_address": unconfirmed.wallet_address,
                 "unknown_address": unconfirmed.unknown_address,
             }
+        if reorged is not None:
+            info["reorg"] = {
+                "tip_height": reorg.TIP_BEFORE,
+                "funding_txid": reorged.funding_txid,
+                "cospend_txid": reorged.cospend_txid,
+                "cospend_block": reorged.cospend_block,
+                "wallet_address": reorged.wallet_address,
+                "unknown_address": reorged.unknown_address,
+            }
         announce(info)
+        if reorged is not None:  # the spec's one request, while the app runs (a daemon: it ends with us)
+            threading.Thread(target=_serve_reorg, args=(node, reorged), daemon=True).start()
         return launcher.wait()
 
 

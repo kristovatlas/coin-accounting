@@ -160,6 +160,53 @@ function checkedUnconfirmed(value: unknown): HarnessUnconfirmed {
   return u as HarnessUnconfirmed;
 }
 
+/** A confirmed co-spend a reorg will remove, which the harness made (e2e/harness/reorg.py, #611): the
+ * funding pays `wallet_address` (output 0) and `unknown_address` (1); `cospend_txid` spends both, in
+ * block `cospend_block` until the spec asks for the reorg (`Started.requestReorg`). */
+export type HarnessReorg = {
+  tip_height: number; // before the reorg
+  funding_txid: string;
+  cospend_txid: string;
+  cospend_block: string;
+  wallet_address: string;
+  unknown_address: string;
+};
+
+/** The harness's reorg chain, checked before a spec types it into the UI or a selector. */
+function checkedReorg(value: unknown): HarnessReorg {
+  const r = value as Partial<Record<keyof HarnessReorg, unknown>> | null;
+  const hashes = r === null || typeof r !== "object" ? [] : [r.funding_txid, r.cospend_txid, r.cospend_block];
+  const ok =
+    hashes.length === 3 &&
+    hashes.every((t) => typeof t === "string" && TXID.test(t)) &&
+    new Set(hashes).size === 3 &&
+    r !== null &&
+    [r.wallet_address, r.unknown_address].every((a) => typeof a === "string" && ADDRESS.test(a)) &&
+    r.wallet_address !== r.unknown_address &&
+    typeof r.tip_height === "number" &&
+    Number.isInteger(r.tip_height);
+  if (!ok) throw new Error(`unexpected harness reorg chain: ${JSON.stringify(value)}`);
+  return r as HarnessReorg;
+}
+
+/** The harness's answer to a reorg: the new tip, and the block that confirms the co-spend again. */
+export type Reorged = { tip_height: number; cospend_block: string };
+
+function checkedReorged(value: unknown, before: HarnessReorg): Reorged {
+  const r = value as Partial<Record<keyof Reorged, unknown>> | null;
+  const ok =
+    r !== null &&
+    typeof r === "object" &&
+    typeof r.tip_height === "number" &&
+    Number.isInteger(r.tip_height) &&
+    r.tip_height > before.tip_height && // a reorg to a longer chain
+    typeof r.cospend_block === "string" &&
+    TXID.test(r.cospend_block) &&
+    r.cospend_block !== before.cospend_block;
+  if (!ok) throw new Error(`unexpected harness reorg answer: ${JSON.stringify(value)}`);
+  return r as Reorged;
+}
+
 export type Started = {
   proc: ChildProcessWithoutNullStreams;
   launchFile: string;
@@ -170,11 +217,15 @@ export type Started = {
   payment?: HarnessPayment;
   cluster?: HarnessCluster;
   unconfirmed?: HarnessUnconfirmed;
+  reorg?: HarnessReorg;
+  /** With `withReorg`: ask the harness for the reorg (once), and wait for its answer. */
+  requestReorg?: () => Promise<Reorged>;
 };
 
 /** The harness's regtest node mines its first 101 blocks to this public test address
  * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. With `withDeposit`,
- * `withCoSpend`, `withPayment`, `withCluster` or `withUnconfirmed`, only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
+ * `withCoSpend`, `withPayment`, `withCluster`, `withUnconfirmed` or `withReorg`, only blocks 2 to 101
+ * (block 1 and every block after 101 pay a script no spec imports). */
 export const MINED_TO = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
 
 /** `withDeposit`: the chain also holds a wallet's coin and its deposit to an exchange, with fixed block
@@ -183,7 +234,8 @@ export const MINED_TO = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrx
  * change, and the exchange's payment to the wallet (`Started.payment`, e2e/harness/payment.py).
  * `withCluster`: a common-input cluster and a likely mix (`Started.cluster`, e2e/harness/cluster.py).
  * `withUnconfirmed`: a co-spend left in the mempool (`Started.unconfirmed`, e2e/harness/unconfirmed.py).
- * At most one of them. */
+ * `withReorg`: a confirmed co-spend, and a reorg the spec requests (`Started.reorg`,
+ * `Started.requestReorg`, e2e/harness/reorg.py). At most one of them. */
 export async function startApp(
   options: {
     withDeposit?: boolean;
@@ -191,6 +243,7 @@ export async function startApp(
     withPayment?: boolean;
     withCluster?: boolean;
     withUnconfirmed?: boolean;
+    withReorg?: boolean;
   } = {},
 ): Promise<Started> {
   if (!python) throw new Error("COINACCT_E2E_PYTHON is not set: run the E2E tests with `make e2e`");
@@ -200,10 +253,11 @@ export async function startApp(
     options.withPayment,
     options.withCluster,
     options.withUnconfirmed,
+    options.withReorg,
   ];
   if (chains.filter(Boolean).length > 1) {
     throw new Error(
-      "the harness makes one chain: a deposit, a co-spend, a payment, a cluster or an unconfirmed co-spend",
+      "the harness makes one chain: a deposit, a co-spend, a payment, a cluster, an unconfirmed co-spend or a reorg",
     );
   }
   const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-"));
@@ -217,7 +271,9 @@ export async function startApp(
           ? ["--with-cluster"]
           : options.withUnconfirmed
             ? ["--with-unconfirmed"]
-            : [];
+            : options.withReorg
+              ? ["--with-reorg"]
+              : [];
   const args = ["-m", "harness.app_under_test", workdir, ...chain];
   const proc = spawn(python, args, {
     cwd: join(root, "e2e"),
@@ -228,12 +284,51 @@ export async function startApp(
       PYTHONDONTWRITEBYTECODE: "1",
     },
   });
+  // A failed write to the harness (it has exited) is reported where it is made (`requestReorg`); unheard,
+  // the stream's error event would crash the worker.
+  proc.stdin.on("error", () => undefined);
   try {
-    const line: string = await new Promise((done, fail) => {
-      const lines = createInterface({ input: proc.stdout });
-      lines.once("line", done);
-      proc.once("exit", (code) => fail(new Error(`the harness exited (${code}) before the app served`)));
+    // The harness's lines, read in order: the first announces the app; a reorg's answer comes later.
+    const lines = createInterface({ input: proc.stdout });
+    const queued: string[] = [];
+    const waiting: { done: (line: string) => void; fail: (error: Error) => void }[] = [];
+    let closed = false;
+    lines.on("line", (l) => {
+      const next = waiting.shift();
+      if (next) next.done(l);
+      else queued.push(l);
     });
+    lines.on("close", () => {
+      closed = true; // its output ended: no line will come for anyone still waiting
+      for (const w of waiting.splice(0)) w.fail(new Error("the harness's output ended"));
+    });
+    const nextLine = (what: string, timeoutMs?: number): Promise<string> =>
+      new Promise((done, fail) => {
+        const ready = queued.shift();
+        if (ready !== undefined) return done(ready);
+        if (closed || proc.exitCode !== null || proc.signalCode !== null) {
+          return fail(new Error(`the harness ended (${proc.exitCode ?? proc.signalCode}) before ${what}`));
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const entry = {
+          done: (l: string) => {
+            clearTimeout(timer);
+            done(l);
+          },
+          fail: (error: Error) => {
+            clearTimeout(timer);
+            fail(new Error(`${error.message} before ${what}`));
+          },
+        };
+        if (timeoutMs !== undefined) {
+          timer = setTimeout(() => {
+            waiting.splice(waiting.indexOf(entry), 1); // a later line isn't this one's
+            fail(new Error(`the harness gave no line within ${timeoutMs} ms for ${what}`));
+          }, timeoutMs);
+        }
+        waiting.push(entry);
+      });
+    const line = await nextLine("the app served");
     const info = JSON.parse(line) as {
       launch_file?: string;
       port?: number;
@@ -243,6 +338,7 @@ export async function startApp(
       payment?: unknown;
       cluster?: unknown;
       unconfirmed?: unknown;
+      reorg?: unknown;
     };
     if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
     const deposit = options.withDeposit ? checkedDeposit(info.deposit) : undefined;
@@ -250,6 +346,22 @@ export async function startApp(
     const payment = options.withPayment ? checkedPayment(info.payment) : undefined;
     const cluster = options.withCluster ? checkedCluster(info.cluster) : undefined;
     const unconfirmed = options.withUnconfirmed ? checkedUnconfirmed(info.unconfirmed) : undefined;
+    const reorg = options.withReorg ? checkedReorg(info.reorg) : undefined;
+    let requested = false;
+    const requestReorg = reorg
+      ? async (): Promise<Reorged> => {
+          if (requested) throw new Error("the harness makes one reorg");
+          requested = true;
+          const answer = nextLine("the reorg's answer", 60_000);
+          answer.catch(() => undefined); // a failed write throws below; this answer then goes unread
+          await new Promise<void>((done, fail) =>
+            proc.stdin.write("reorg\n", (error) => (error ? fail(error) : done())),
+          );
+          const reply = JSON.parse(await answer) as { reorged?: unknown; error?: string };
+          if (reply.reorged === undefined) throw new Error(reply.error ?? "the harness made no reorg");
+          return checkedReorged(reply.reorged, reorg);
+        }
+      : undefined;
     return {
       proc,
       launchFile: info.launch_file,
@@ -260,6 +372,8 @@ export async function startApp(
       payment,
       cluster,
       unconfirmed,
+      reorg,
+      requestReorg,
     };
   } catch (error) {
     await stop({ proc, launchFile: "", port: 0, workdir }, false);
@@ -278,6 +392,7 @@ export async function stop(app: Started, checkNetwork = true): Promise<void> {
   try {
     if (app.proc.exitCode === null && app.proc.signalCode === null) {
       const exited = new Promise((done) => app.proc.once("exit", done));
+      app.proc.stdin.end(); // a harness waiting for a request reads EOF and stops waiting
       app.proc.kill("SIGTERM");
       await exited;
     }
