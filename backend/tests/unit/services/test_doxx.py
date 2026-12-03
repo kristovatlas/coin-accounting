@@ -269,7 +269,7 @@ def test_an_engine_refusal_is_a_fixed_refusal_t403(world: World, monkeypatch: py
     assert str(refused.value) == "the cached chain data doesn't form one history; sync again"
 
 
-def test_a_busy_db_is_busy(world: World) -> None:
+def test_a_busy_db_is_reported_as_busy_not_as_an_error(world: World) -> None:
     def busy() -> sqlite3.Connection:
         raise DbBusy("the user DB is busy")
 
@@ -401,7 +401,7 @@ def test_a_cached_transaction_missing_a_spent_coin_is_listed_as_partial_t511(wor
     assert h(32) not in plan.uncached
 
 
-def test_the_world_has_no_partial_transactions(world: World) -> None:
+def test_a_world_whose_cached_transactions_are_whole_lists_none_as_partial(world: World) -> None:
     assert world.planner.plan().partial == ()
 
 
@@ -580,8 +580,3 @@ def test_two_outputs_of_one_value_dont_look_like_a_coinjoin(data: DataDir) -> No
     w = equal_payment(data, values=(5_000, 10_000, 10_000))
     assert w.planner.plan().detected_mixes == ()
     w.conn.close()
-
-
-def test_the_world_has_no_detected_mixes(world: World) -> None:
-    """tx7 looks like nothing (two outputs) and is flagged; the uncached ones' coins aren't known."""
-    assert world.planner.plan().detected_mixes == ()

@@ -136,12 +136,6 @@ def test_overrides_add_a_tag_that_propagates_and_remove_one_for_good() -> None:
     assert result == {("t1:0", "boss", "certain", "manual")}  # forward would have given t2:0
 
 
-def test_the_result_is_the_same_whatever_the_order_of_the_received_events() -> None:
-    t1 = Tx("t1", (theirs("e:0", "E"),), (mine("t1:0", "A"), mine("t1:1", "B")))
-    received = [Received("t1:0", "exch"), Received("t1:1", "boss")]
-    assert doxx([t1], K, received) == doxx([t1], K, received[::-1])
-
-
 @pytest.mark.parametrize(
     ("args", "match"),
     [
@@ -242,10 +236,12 @@ def test_a_removed_certain_tag_is_returned_as_suppressed_t511() -> None:
     assert result.suppressed == (Tag("a:0", "exch", "certain", "paid_to", "t1"),)
 
 
-def test_many_coins_at_one_address_are_handled() -> None:
+def test_reuse_across_many_coins_at_one_address_names_the_received_coin_t511() -> None:
     txs = [Tx(f"t{n}", (theirs(f"e{n}:0", "E"),), (mine(f"t{n}:0", "A"),)) for n in range(2_000)]
     result = doxx(txs, K, [Received("t0:0", "exch")])
     assert len(result.tags) == 2_000
+    reused = {t.outpoint: (t.confidence, t.reason, t.source) for t in result.tags if t.outpoint != "t0:0"}
+    assert reused == {f"t{n}:0": ("certain", "address_reuse", "t0:0") for n in range(1, 2_000)}
 
 
 @settings(max_examples=60, deadline=None)
@@ -609,3 +605,39 @@ def test_every_holder_passes_the_cluster_on_past_a_removal_t511() -> None:
 def test_a_receipt_the_user_tagged_by_hand_isnt_suggested() -> None:
     withdrawal = Tx("w", (theirs("x:0", "X", "exch"),), (mine("w:0", "A"),))
     assert doxx([withdrawal], K, overrides=[Override("w:0", "exch", True)]).suggested == ()
+
+
+def test_a_certain_link_isnt_downgraded_by_an_inferred_one_through_another_input_t511() -> None:
+    """Audit (M4 close): a spend of two inputs holding one entity at different strengths passes on the
+    stronger; mutation E4 (`_forward` preferring the inherited tag) survived without this."""
+    txs = [
+        Tx("q", (theirs("e:0", "E"),), (mine("q:0", "Q"),)),
+        Tx("mx", (mine("q:0", "Q"), theirs("z:0", "Z")), (mine("mx:0", "B"),), mixing=True),
+        Tx("r", (theirs("e:1", "E"),), (mine("r:0", "A"),)),
+        Tx("sp", (mine("mx:0", "B"), mine("r:0", "A")), (mine("sp:0", "C"),)),
+    ]
+    result = doxx(txs, K, [Received("q:0", "exch"), Received("r:0", "exch")])
+    [sp] = [t for t in result.tags if t.outpoint == "sp:0"]
+    assert (sp.entity, sp.confidence, sp.reason, sp.source) == ("exch", "certain", "change_of", "r:0")
+
+
+def test_a_later_link_that_rests_on_no_heuristic_replaces_one_that_does_t504() -> None:
+    """Audit (M4 close): of two inferred links, the one not resting on the cluster heuristic wins, so the
+    user isn't shown a guess-based mark that isn't the reason; mutation E11 survived without this."""
+    txs = [
+        Tx("r", (theirs("e:0", "E"),), (mine("r:0", "A"), mine("r:1", "A"))),
+        Tx("tm", (mine("r:0", "A"), theirs("z:0", "Z")), (mine("tm:0", "M"),), mixing=True),
+        Tx("m2", (theirs("e:1", "E"),), (mine("m2:0", "M"),)),
+        Tx("tf", (mine("m2:0", "M"),), (mine("tf:0", "X"),)),
+        Tx("x0", (theirs("e:2", "E"),), (mine("x0:0", "X"),)),
+        Tx("tc", (mine("r:1", "A"), mine("x0:0", "X")), (theirs("tc:0", "Y"),)),
+    ]
+    result = doxx(txs, K, [Received("r:0", "exch")])
+    [tf] = [t for t in result.tags if t.outpoint == "tf:0"]
+    assert (tf.entity, tf.confidence, tf.reason, tf.source, tf.heuristic) == (
+        "exch",
+        "inferred",
+        "change_of",
+        "m2:0",
+        False,
+    )

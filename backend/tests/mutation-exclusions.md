@@ -1,6 +1,6 @@
 # Mutation exclusions
 
-Equivalent mutants from `make mutation` (mutmut 3.7.0 on `coinacct/tax/` and `coinacct/doxx/`; ENGINEERING §3.4): changes no input the code accepts can tell apart from the original, with the reason for each. Every other mutant is killed by a test.
+Equivalent mutants from `make mutation` (mutmut 3.7.0 on `coinacct/tax/` and `coinacct/doxx/`; ENGINEERING §3.4): changes no input the code accepts can tell apart from the original, with the reason for each. Every other mutant is killed by a test. The last section is a record of M4's earlier manual sample, not `mutmut` output.
 
 - **Runs:** three full runs on 2026-12-01 (#499).
   - **The first:** 5,490 mutants: 5,128 killed, 9 timed out, 353 survived. 264 of the survivors are now killed by new tests (`tests/unit/tax/test_engine_kills_*.py`, `test_tax_kills_*.py`, `tests/unit/doxx/test_doxx_kills_*.py`), and 89 are listed below as equivalent (91 before review: see "Review").
@@ -161,3 +161,12 @@ The full run on `tax/` at f56d4b4. 80 of its 114 survivors matched the entries a
 Not equivalent, and not killed (a timeout):
 
 - engine.xǁ_Engineǁ_standing__mutmut_16 (`first += 1` -> `first = 1`): with two or more used-up lots at the start of an account's FIFO order, the scan loops forever; with fewer, `first` ends where it would anyway. Every input that tells it apart hangs, so the run counts it a timeout, never a kill.
+
+## The manual sample of `doxx/engine.py` (PR #492, before `mutmut`)
+
+Two hand-made mutants from M4's manual sample of `doxx/`, which `mutmut` doesn't generate in this form. They're kept as a record of what that sample found.
+
+- **E5, `_reuse`:** `next((h for h in best if h[3] != c), None)` → the first of `best`, even when it is `c` itself.
+  - **Why it's equivalent:** when `c` is its own best holder, the mutant makes `c` give the entity to itself, at the rank of the tag `c` already holds. `give` never replaces a tag with an equal one, so the result is the same.
+- **E7, `_clusters`:** `if len(at) < 2:` → `if len(at) < 1:`.
+  - **Why it's equivalent:** a transaction with one address then reaches the join step, but has nothing to join it to (`find` is never called). `_cluster` skips its only address, which is already `reached`. Only the running time changes.

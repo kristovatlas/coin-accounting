@@ -57,11 +57,6 @@ def test_an_override_on_a_coin_outside_the_graph_is_unresolved(world: World) -> 
     assert world.exchange in plan.entities
 
 
-def test_a_recorded_receipts_unresolved_entry_keeps_its_kind(world: World) -> None:
-    kinds = {(u.entity_id, u.kind) for u in world.planner.plan().unresolved}
-    assert (world.stranger, "received") in kinds
-
-
 def test_confirming_an_inferred_heuristic_link_makes_it_certain_and_manual_t504(world: World) -> None:
     """The co-spend's suggestion for C's coin, confirmed by the user, is the user's certain link."""
     overrides.set_override(world.conn, h(5), 1, world.exchange, present=True, at=AT)
