@@ -41,7 +41,15 @@ ROUTES = (
     "/api/reports/holdings?as_of=2025-12-31",
     "/api/reports/audit-trail?year=2025",
 )
-ENVELOPE = ("app_version", "ruleset", "settings", "input_hash", "input_hash_format", "unsupported")
+ENVELOPE = (
+    "app_version",
+    "ruleset",
+    "settings",
+    "input_hash",
+    "input_hash_format",
+    "unsupported",
+    "suggested",
+)
 # synthetic scripts: the wallet's own, someone else's, and an exchange's deposit address
 WALLET_SCRIPT, STRANGER, EXCHANGE_SCRIPT = ("0014" + byte * 20 for byte in ("11", "33", "44"))
 KEYHASH = "witness_v0_keyhash"
