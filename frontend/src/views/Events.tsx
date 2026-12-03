@@ -5,7 +5,9 @@ import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 
 import {
   type Accounts,
+  addEntity,
   addEvent,
+  addTaxAccount,
   btc,
   type Choice,
   type EventInput,
@@ -146,6 +148,11 @@ export function Events({ session }: { session: string }) {
   const [method, setMethod] = useState("");
   const [lotRows, setLotRows] = useState<LotRow[]>([{ ...NEW_LOT }]);
   const [choosing, setChoosing] = useState<number | null>(null);
+  // a new exchange account (#319): its exchange, whether it issues Form 1099-DA, and who picks its lots
+  const [exchange, setExchange] = useState("");
+  const [exchangeAccount, setExchangeAccount] = useState("");
+  const [issues1099da, setIssues1099da] = useState(false);
+  const [byHand, setByHand] = useState(false);
   const [lots, setLots] = useState("");
 
   // each load takes a number; only the latest one's answer is used, so a slow earlier load never
@@ -180,6 +187,35 @@ export function Events({ session }: { session: string }) {
       return false;
     } finally {
       setBusy(false);
+    }
+  }
+
+  // An exchange account (#319): the exchange as an entity, reused when one of that name exists, and a
+  // custodial account at it. Without it a fresh install can't enter a deposit, withdrawal or exchange sale.
+  // Names are unique among entities and among accounts, so a clash is named here before anything is sent.
+  async function onAddExchange() {
+    const name = exchange.trim();
+    const accountName = exchangeAccount.trim() === "" ? name : exchangeAccount.trim();
+    if (name === "") return setError("Enter the exchange's name.");
+    if (accounts?.tax_accounts.some((t) => t.name === accountName))
+      return setError(`An account named "${accountName}" exists already. Give this one another account name.`);
+    const known = accounts?.entities.find((e) => e.name === name);
+    if (known && known.kind !== "exchange")
+      return setError(`"${name}" is already the name of something that isn't an exchange. Use another name.`);
+    const done = await run(async () => {
+      try {
+        const entity = known ? known.id : (await addEntity(session, name, "exchange")).id;
+        await addTaxAccount(session, accountName, "custodial", entity, !byHand, issues1099da);
+      } catch (e) {
+        await load(); // an exchange made before the account was refused is then reused on the next try
+        throw e;
+      }
+    });
+    if (done) {
+      setExchange("");
+      setExchangeAccount("");
+      setIssues1099da(false);
+      setByHand(false);
     }
   }
 
@@ -326,6 +362,40 @@ export function Events({ session }: { session: string }) {
         Refresh
       </button>
       {error && <p id="events-error">{error}</p>}
+      <fieldset id="new-exchange" disabled={busy}>
+        <legend>Add an exchange account</legend>
+        <input
+          autoComplete="off"
+          id="exchange-name"
+          aria-label="Exchange"
+          placeholder="Exchange name"
+          maxLength={200}
+          value={exchange}
+          onChange={(e) => setExchange(e.target.value)}
+        />
+        <input
+          autoComplete="off"
+          id="exchange-account-name"
+          aria-label="Account name"
+          placeholder="Account name (default: the exchange's)"
+          maxLength={200}
+          value={exchangeAccount}
+          onChange={(e) => setExchangeAccount(e.target.value)}
+        />
+        <label>
+          <input id="exchange-1099da" type="checkbox" checked={issues1099da} onChange={(e) => setIssues1099da(e.target.checked)} />{" "}
+          It sends me Form 1099-DA: from 2025, coins spent straight from this account then count as reported to the IRS
+          (Form 8949 box H/K, not I/L). Its sales are taken as exchange sales either way: reported (H/K) from 2025, not
+          reported (C/F) before. This can't be changed later.
+        </label>
+        <label>
+          <input id="exchange-by-hand" type="checkbox" checked={byHand} onChange={(e) => setByHand(e.target.checked)} /> I choose
+          which lots each sale, spend, gift or transfer out uses (otherwise first in, first out)
+        </label>
+        <button id="exchange-add" type="button" onClick={() => void onAddExchange()}>
+          Add
+        </button>
+      </fieldset>
       <fieldset id="new-event" disabled={busy}>
         <legend>Add an event</legend>
         <select autoComplete="off" id="event-kind" value={kind} onChange={(e) => setKind(e.target.value as EventKind)}>
