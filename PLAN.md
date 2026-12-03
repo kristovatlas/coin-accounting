@@ -99,6 +99,8 @@ The app keeps **no chain index of its own**. Bitcoin Core's built-in indexes ans
 
   The range size, window size and activity budget are set from these results. Any change of approach needs an ADR.
 
+  The tool: `e2e/harness/mainnet_check.py` (run as `PYTHONPATH=backend:e2e .toolchain/bin/python3 -m harness.mainnet_check --config <data>/config.toml --pick-height <block>`). Run it with the app stopped (Core runs one `scanblocks` at a time for every user). It connects as the app's read-only RPC user, over loopback, with the app's client, and uses only public scripts: BIP 32's first test key (on mainnet no other descriptor is accepted), the genesis address as the high-volume script, and the smoke test's addresses, taken from a block the human has no transaction in. It refuses to measure past the block filter index, aborts the node's running scan only when its own may still be running (T-212; Core's abort isn't tied to a caller, hence the app stopped), requires `--pick-height` on mainnet, prints a Markdown report to paste here, and writes nothing.
+
 ### 2. User data model (`backend/coinacct/storage/`, SQLite + versioned migrations; the migration tool is chosen in M0 under the dependency rules)
 Amounts are integer sats. Fiat is `Decimal`, stored as a string with a currency code. The tax ledger is USD.
 - `entity`: id, name, kind (`self | exchange | employer | merchant | person | unknown`), **`knows_identity`** flag (default true for exchanges and employers), notes.
