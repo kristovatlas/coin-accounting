@@ -638,7 +638,6 @@ NOT_RECORDED: Final[tuple[str, ...]] = (
     "the basis a sale's, spend's or transfer's fee carry moved, apart from the row's or part's own basis,"
     " and, from a gift's lot, which of its two bases moved (ADR 0043); for a consolidation's fee that joins"
     " another lot, the gift lot's other basis",
-    "the ids of the lots an opening allocation makes (ADR 0008 §6)",
     "which of the trail's entries a coin tracing record entered after the fact affects: the records"
     " themselves are listed with the trail (`after_the_fact`, ADR 0041 §5)",
 )

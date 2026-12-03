@@ -112,7 +112,7 @@ import re
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from itertools import islice
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
@@ -120,10 +120,11 @@ from zoneinfo import ZoneInfo
 from coinacct.chain.mempool import MempoolView
 from coinacct.chain.spenders import BIP30_OVERWRITTEN
 from coinacct.domain.chain import Outpoint, Tx, TxOut
+from coinacct.domain.money import usd
 from coinacct.services.imports import ImportRefused, db_errors, scanned_scripts
 from coinacct.storage import accounts, block_times, chain_cache, events, settings, tracing
 from coinacct.storage.db import Connection, DbBusy, DbError
-from coinacct.storage.events import ACQUISITIONS, DISPOSALS, Choice, Stored
+from coinacct.storage.events import ACQUISITIONS, DISPOSALS, OPENING, OPENING_DAY, Choice, Stored
 from coinacct.storage.tracing import Linked, TrackingStart
 from coinacct.tax import engine
 from coinacct.tax import tracing as engine_tracing
@@ -161,6 +162,8 @@ __all__ = [
     "Ledger",
     "MissingLots",
     "Moved",
+    "OpeningBasisAdded",
+    "OpeningMismatch",
     "Run",
     "Unchecked",
     "UncheckedCoin",
@@ -241,9 +244,9 @@ def refused(error: engine.EngineError) -> ImportRefused:
 # input hash takes no other spelling and refuses the report otherwise (`services.reports._canonical`;
 # `test_ledger.py` `test_every_usd_amount_from_storage_is_in_exact_cents_395`). Coin tracing's inputs
 # (`traced_wallets`) carry sats and chain data only; a wallet transaction's leaving event is a stored
-# event's. When opening allocations are passed to the engine (#293), each of their amounts must reach it
-# in that form too: pass it through `domain.money.signed_usd` (or `usd`), which quantizes to the cent,
-# refuses anything finer and maps -0.00 to 0.00, or every report over such an input is refused.
+# event's. An opening allocation's lots' amounts reach it in that form too (`_arrival` passes each
+# through `domain.money.usd`, which quantizes to the cent, refuses anything finer and maps -0.00 to
+# 0.00), or every report over such an input would be refused.
 
 
 type Check = Literal[
@@ -1030,7 +1033,8 @@ def _spends(
     by_id = {s.id: s.event for s in stored}
     for s in sorted(stored, key=lambda s: s.id):
         e = s.event
-        if e.account not in chain.self_custody or e.kind in ACQUISITIONS:
+        # an opening allocation leaves nothing: in a traced wallet the engine blocks it (ADR 0041 §5)
+        if e.account not in chain.self_custody or e.kind in ACQUISITIONS or e.kind == OPENING:
             continue
         if e.account in chain.other_method:
             left_out.add(e.account)
@@ -1099,6 +1103,8 @@ def _index(
     when = {s.id: moved[s.id].start if s.id in moved else s.event.at for s in stored}
     by_account: dict[int, list[tuple[datetime, int]]] = {}
     for s in stored:
+        if s.event.kind == OPENING:  # it runs on 2025-01-01, not at its attested moment: no crossing
+            continue
         for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
             by_account.setdefault(account, []).append((when[s.id], s.id))
     for rows in by_account.values():
@@ -1291,7 +1297,7 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
     by_id = {s.id: s.event for s in stored}
     by_account: dict[int, list[tuple[datetime, int]]] = {}
     for s in stored:
-        if s.id not in spends:
+        if s.id not in spends and s.event.kind != OPENING:  # it runs on 2025-01-01, not when attested
             for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
                 by_account.setdefault(account, []).append((s.event.at, s.id))
     for rows in by_account.values():
@@ -1831,6 +1837,8 @@ def engine_events(
             m = moved[s.id]  # order recorded among the arrivals moved there
             recorded = (s.event.at - _EPOCH) // timedelta(microseconds=1)
             return m.start, (0, m.height, m.position, -1, recorded), s.id
+        if s.event.kind == OPENING:  # on 2025-01-01, before every other 2025 event (ADR 0008 §6)
+            return datetime.combine(OPENING_DAY, time(), zone), (-1,), s.id
         if place is None:
             return s.event.at, (1,), s.id
         return moments[s.id], (0, place.height, place.position), s.id
@@ -1861,21 +1869,8 @@ def engine_events(
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
         identified_at = None if choice is None else choice[1]
-        if e.kind in ACQUISITIONS:
-            out.append(
-                Acquisition(
-                    ident,
-                    account,
-                    on,
-                    e.kind,  # type: ignore[arg-type]  # one of the engine's acquisition kinds
-                    e.sats - e.fee_sats,
-                    e.usd,
-                    e.fmv,
-                    e.donor_acquired,
-                    e.donor_always_long,
-                    coins.get(s.id, ()),
-                )
-            )
+        if e.kind in ACQUISITIONS or e.kind == OPENING:
+            out.append(_arrival(ident, account, on, e, coins.get(s.id, ())))
             continue
         leaving: Disposal | Transfer
         if e.kind in DISPOSALS:
@@ -1913,6 +1908,38 @@ def engine_events(
         tx = spends.get(s.id)
         out.append(leaving if tx is None or traced is None else _wallet_tx(s, leaving, tx, traced, place))
     return out
+
+
+def _arrival(
+    ident: str, account: str, on: date, e: events.Event, coins: tuple[engine.Coin, ...]
+) -> Acquisition | engine.OpeningAllocation:
+    """An acquisition, or the 2025 opening allocation (dated 2025-01-01, recorded when the user attests
+    they made it: ADR 0008 §6), as the engine takes it."""
+    if e.kind == OPENING:
+        lots = tuple(  # each amount in exact cents, as the input hash takes it (the note above `Check`)
+            engine.OpeningLot(
+                p.sats,
+                usd(p.basis),
+                p.acquired,
+                p.always_long,
+                None if p.loss_basis is None else usd(p.loss_basis),
+                p.received,
+            )
+            for p in e.lots
+        )
+        return engine.OpeningAllocation(ident, account, OPENING_DAY, lots, e.at, e.method or "")
+    return Acquisition(
+        ident,
+        account,
+        on,
+        e.kind,  # type: ignore[arg-type]  # one of the engine's acquisition kinds
+        e.sats - e.fee_sats,
+        e.usd,
+        e.fmv,
+        e.donor_acquired,
+        e.donor_always_long,
+        coins,
+    )
 
 
 def automatic_accounts(tax_accounts: Sequence[accounts.TaxAccount]) -> frozenset[int]:

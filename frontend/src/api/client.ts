@@ -348,7 +348,21 @@ export type EventKind =
   | "gift_out"
   | "deposit"
   | "withdrawal"
-  | "self_transfer";
+  | "self_transfer"
+  | "opening_allocation_2025";
+
+/** A lot of the 2025 opening allocation (ADR 0008 §6): its sats, basis and date; an inheritance's
+ * `always_long`; a gift's `received` date, and its `loss_basis` where the FMV at the gift was below the
+ * donor's basis. Listed with its engine id, `<event>@<n>`, which a choice of lots names. */
+export type OpeningLotInput = {
+  sats: number;
+  basis: string;
+  acquired: string;
+  always_long?: boolean;
+  received?: string | null;
+  loss_basis?: string | null;
+};
+export type OpeningLot = Required<OpeningLotInput> & { lot: string };
 
 /** An event as the API takes it: USD amounts as exact-cent text, moments as ISO 8601 text with a zone. */
 export type EventInput = {
@@ -367,10 +381,17 @@ export type EventInput = {
   missing_basis?: string | null;
   missing_acquired?: string | null;
   note?: string | null;
+  method?: string | null; // the opening allocation's: the method the user states they used
+  lots?: OpeningLotInput[]; // and its lots
 };
 
 export type Choice = { lot: string; sats: number };
-export type StoredEvent = Required<EventInput> & { id: number; choices: Choice[]; identified_at: string | null };
+export type StoredEvent = Required<Omit<EventInput, "lots">> & {
+  id: number;
+  lots: OpeningLot[];
+  choices: Choice[];
+  identified_at: string | null;
+};
 
 export const getEvents = (session: string) => call<{ events: StoredEvent[] }>(session, "GET", "/api/events");
 
@@ -505,6 +526,16 @@ export type Blocking =
   // a received coin no link covers, after its wallet's tracking start (ADR 0041 §3)
   | { kind: "untraced"; outpoint: string; reason: string }
   | { kind: "reorged"; event: number }
+  // a 2025 opening allocation of more sats than its account held, or allocating more basis in all than the
+  // lots it replaced (ADR 0008 §6)
+  | { kind: "opening_mismatch"; event: number; held: number; allocated: number }
+  | {
+      kind: "opening_basis_added";
+      allocated: string;
+      replaced: string;
+      allocated_loss_side: string;
+      replaced_loss_side: string;
+    }
   // a removed transaction no stored event names: a received coin's, or a link's (T-506)
   | { kind: "reorged"; txid: string };
 /** A lot part as the ledger shows it: an allocation, a gift given or a moved part. */
@@ -608,6 +639,19 @@ export type Movement = {
   moves: Part[];
   created: { lot: string; acquired: string; sats: number; basis: string; unknown_basis: boolean }[];
   draws: { lot: string; sats: number; outpoint: string }[]; // a received coin's pool draws (ADR 0041 §4)
+  // a 2025 opening allocation's: the lots it replaced, the lots it made and when the user made it
+  replaced?: {
+    lot: string;
+    acquired: string;
+    sats: number;
+    basis: string;
+    loss_basis: string | null;
+    loss_from: string | null;
+    always_long: boolean;
+    unknown_basis: boolean;
+  }[];
+  lots?: OpeningLot[];
+  recorded_at?: string;
   // where a consolidation's or a wallet gift's fee basis went (ADR 0043): `basis` is what went to `onto`
   // (the lower of a gift lot's two where it joins another lot); `onto` null where it isn't recovered (a
   // gift's; an untraceable consolidation's with no lot left only behind a block, which builds no trail);
@@ -626,7 +670,37 @@ export type Movement = {
 // `pool`: a coin-traced wallet's lots on no coin at the year's end, probably a duplicate buy or an
 // unrecorded sale (ADR 0041 §4)
 export type PoolLot = { account: number; lot: string; sats: number };
-export type AuditTrail = { tax_year: number; movements: Movement[]; pool: PoolLot[]; not_recorded: string[] };
+/** A 2025 opening allocation recorded after its deadline: the first 2025 sale, disposition or transfer
+ * (an event's id, `{outpoint}` or `{transaction}`), or the 2025 return's due date if `first` is null. */
+export type LateOpening = {
+  event: number;
+  recorded_at: string;
+  deadline: string;
+  first: number | { outpoint: string } | { transaction: string } | null;
+};
+/** Sats and basis allocated for an acquisition date unlike those of the lots replaced (ADR 0008 §6). */
+export type OpeningDiffers = {
+  acquired: string;
+  always_long: boolean;
+  loss_from: string | null;
+  allocated_sats: number;
+  allocated_basis: string;
+  allocated_loss_basis: string;
+  replaced_sats: number;
+  replaced_basis: string;
+  replaced_loss_basis: string;
+  unknown: boolean;
+  fifo: string | null;
+  gift: boolean;
+};
+export type AuditTrail = {
+  tax_year: number;
+  movements: Movement[];
+  pool: PoolLot[];
+  not_recorded: string[];
+  opening_late: LateOpening[];
+  opening_differs: OpeningDiffers[];
+};
 /** A report as a route returns it: the envelope, and either its figures or what blocks it. */
 export type Report<T> = Envelope & (Blocked | (Built & T));
 
