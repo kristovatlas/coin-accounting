@@ -61,8 +61,9 @@ run (THREAT_MODEL T-501, T-507, T-508).
   - **a link** (an arrival's lots on a wallet output, `storage.tracing`) is passed as a `Coin` with
     the output's value, in the canonical order (largest first, then by script, §2.3), only if the
     output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
-    a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
-    the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
+    a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, the
+    lot entered no more than two hours after the output's block time (§1), and, when the transaction
+    spends any of the user's own coins, the links cover the output whole (T-508). Otherwise the event's
     links are left out and it blocks (`bad_link`; `no_transaction` while a sync can still settle it,
     `_link_check`, #527): its lots stay in the wallet's pool, so spending
     the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
@@ -565,10 +566,11 @@ def traced_wallets(
         blocks.add(*found)
         del moved[found[0].event]
     spends, places, moments = order.spends, order.places, order.moments
-    # an unnamed transaction's outputs hold its lots too (§2.6)
+    # an unnamed transaction's outputs hold its lots too (§2.6); `whole`, the outputs links cover whole
     spent_txs = {tx.txid for tx in spends.values()} | {
         u.tx.txid for k, u in unnamed.items() if k in order.received
     }
+    whole = _covered(chain, links)
     over_value: set[int] = set()
     shadow: set[int] = set()  # arrivals into a wallet left out until a sync: judged, never traced (#538)
     arrivals, waiting = _arrivals(
@@ -579,6 +581,7 @@ def traced_wallets(
         settling=blocks.settling(),
         shadow=shadow,
         spent_txs=spent_txs,
+        whole=whole,
         # a transaction a wallet may spend in, though not placed yet: a stored leaving event's, or one the
         # sync saw spend a wallet's coin; once placed, links to its outputs are `bad_link` if that spend
         # is traced then, which isn't known yet, so an over-value link there keeps its `bad_link`
@@ -651,7 +654,7 @@ def traced_wallets(
         overrides,
         {i: p for i, p in moved.items() if i in coins},  # an arrival whose links were left out isn't moved
         chain,
-        frozenset(_covered(chain, links)),
+        frozenset(whole),
     )
 
 
@@ -1559,6 +1562,17 @@ def _identical(
     return out
 
 
+def _part_of_own_coin(tx: Tx, held: Sequence[Linked], whole: Set[str], owners: Mapping[str, int]) -> bool:
+    """Whether an arrival links part of a coin made by a transaction spending the user's own coins
+    (T-508, #293): it isn't a receipt from outside (§4), so nothing would account for the rest. A traced
+    spend's outputs are refused already (§2.6); this covers any other own spend, such as one from a
+    wallet with no tracking start. Each such case blocks already through that wallet (its missing
+    start, or its being left out); this makes the link itself block, naming it, so the block holds
+    whatever happens to the spending wallet."""
+    spends_own = any(i.spent is not None and i.spent.script_hex in owners for i in tx.inputs)
+    return spends_own and any(h.link.outpoint not in whole for h in held)
+
+
 def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what the run left out
     links: Mapping[int, Sequence[Linked]],
     by_id: Mapping[int, events.Event],
@@ -1568,23 +1582,25 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
     settling: Set[int],
     shadow: set[int],
     spent_txs: set[str],
+    whole: Set[str],
     spending: Set[str],
     unchecked: list[Blocked],
     over_value: set[int],
 ) -> tuple[dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]], dict[int, tuple[Tx, Sequence[Linked]]]]:
-    """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a
-    sync may still settle (`waiting`, with their one cached copy), which the caller judges across events
-    (#534), with those of them over an output's value in `over_value` (#539), unless their transaction may
-    be a wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`). An arrival
-    into a wallet left out only until a sync (`settling`) is checked too, and put in `shadow`: its wallet
-    blocks already, so only what contradicts its links is reported (`bad_link`, and, with the other links,
-    `identical_outputs` and an over-fill), never that they wait, and its coins are known only for judging
-    the other links (#538). Not a link to a transaction a wallet may spend in (`spending`): the left-out
-    wallet's own spend isn't in `spent_txs`, and once it is traced its outputs' links are `bad_link`
-    (§2.6), so such a link waits (#545). A wallet left out for any other reason blocks until the user
-    acts, so its arrivals aren't judged. A shadow arrival on a usable copy never reaches the engine, which
-    would check its links' sats, so it goes with the waiting links, judged over the value and across
-    events there (#545)."""
+    """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a sync
+    may still settle (`waiting`, with their one cached copy), which the caller judges across events (#534),
+    with those of them over an output's value in `over_value` (#539), unless their transaction may be a
+    wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`), as does a link to part
+    of a coin made by a spend of the user's own coins (`_part_of_own_coin`; `whole`, the outputs links cover
+    whole; T-508, #293). An arrival into a wallet left out only until a sync (`settling`) is checked too, and
+    put in `shadow`: its wallet blocks already, so only what contradicts its links is reported (`bad_link`,
+    and, with the other links, `identical_outputs` and an over-fill), never that they wait, and its coins are
+    known only for judging the other links (#538). Not a link to a transaction a wallet may spend in
+    (`spending`): the left-out wallet's own spend isn't in `spent_txs`, and once it is traced its outputs'
+    links are `bad_link` (§2.6), so such a link waits (#545). A wallet left out for any other reason blocks
+    until the user acts, so its arrivals aren't judged. A shadow arrival on a usable copy never reaches the
+    engine, which would check its links' sats, so it goes with the waiting links, judged over the value and
+    across events there (#545)."""
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
     waiting: dict[int, tuple[Tx, Sequence[Linked]]] = {}
     for event_id, held in sorted(links.items()):
@@ -1619,6 +1635,9 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
                 over_value.add(event_id)
             elif event_id not in shadow or reason in {"bad_link", "over_value"}:
                 unchecked.append(Unchecked(event_id, "bad_link" if reason == "over_value" else reason))
+            continue
+        if _part_of_own_coin(tx, held, whole, chain.owners):  # part of an own spend's coin (T-508, #293)
+            unchecked.append(Unchecked(event_id, "bad_link"))
             continue
         if event_id in shadow:  # never the engine's: judged across events with the waiting links (#545)
             waiting[event_id] = (tx, held)

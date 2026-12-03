@@ -23,7 +23,7 @@ from coinacct.services.events import Events
 from coinacct.services.exports import Exports
 from coinacct.services.ledger import Ledger
 from coinacct.services.lifecycle import Shutdown
-from coinacct.services.reports import Reports
+from coinacct.services.reports import FORK_SUGGESTED, GIFT_SUGGESTED, Reports
 from coinacct.services.startup import NodeStatus
 from coinacct.storage import accounts as ac
 from coinacct.storage import chain_cache, tracing
@@ -127,7 +127,7 @@ def test_the_8949_export_is_written_under_the_apps_name_with_its_envelope_t503(w
     ]
     assert '-7.50,"short"' in text  # numbers unquoted, a negative gain kept as a number (T-702)
     assert totals[1] == ["H", "1", "12.50", "20.00", "-7.50"]
-    fields = dict((k, v) for k, v in envelope[1:] if k not in {"position", "unsupported"})
+    fields = dict((k, v) for k, v in envelope[1:] if k not in {"position", "unsupported", "may_apply"})
     shown = w.get("/api/reports/8949?year=2025").json()
     assert fields["tax_year"] == "2025"
     assert (fields["time_zone"], fields["confirmations"]) == (
@@ -142,6 +142,7 @@ def test_the_8949_export_is_written_under_the_apps_name_with_its_envelope_t503(w
     assert fields["input_hash_format"] == str(shown["input_hash_format"])
     assert [v for k, v in envelope[1:] if k == "position"] == shown["positions"]
     assert [v for k, v in envelope[1:] if k == "unsupported"] == shown["unsupported"]
+    assert [v for k, v in envelope[1:] if k == "may_apply"] == shown["suggested"]
 
 
 def test_two_exports_in_one_second_get_two_names_never_one_over_the_other(w: Exporting) -> None:
@@ -395,6 +396,28 @@ def test_a_received_gifts_csv_rows_carry_the_donors_date_and_the_dual_basis_t503
     _same_allocation(sold, shown[sale]["allocations"][0])
     # a loss below the FMV takes the FMV basis, and with it a holding period from the gift (ADR 0011)
     assert (sold["term"], sold["rule"], sold["lot_loss_basis"]) == ("short", "fmv_at_gift", "8.00")
+
+
+def test_the_csv_lists_the_situations_the_data_suggests_as_the_json_does_t507(w: Exporting) -> None:
+    """A buy before 2017-18's forks and a gift worth more than the donor's basis: the JSON envelope and
+    the CSV's `may_apply` rows carry both warnings, in the same order, as written."""
+    w.add("buy", w.exchange, "2017-03-01T12:00:00Z", 1_000, usd="10.00")
+    w.add(
+        "gift_in",
+        w.exchange,
+        "2025-01-02T12:00:00Z",
+        1_000,
+        usd="10.00",
+        fmv="12.00",
+        donor_acquired="2020-01-01",
+    )
+    w.sale()
+    shown = w.get("/api/reports/8949?year=2025").json()
+    assert shown["suggested"] == [FORK_SUGGESTED, GIFT_SUGGESTED]
+    reply = w.post("/api/exports/8949/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    *_, envelope = _parts(reply.body.decode("utf-8"))
+    assert [v for k, v in envelope[1:] if k == "may_apply"] == [FORK_SUGGESTED, GIFT_SUGGESTED]
 
 
 def test_a_csv_export_names_each_choice_automatic_mode_set_aside_adr0021(w: Exporting) -> None:
