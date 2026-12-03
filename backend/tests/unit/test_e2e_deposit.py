@@ -63,7 +63,15 @@ def test_a_length_the_one_byte_encoding_cant_hold_is_refused_494(n: int) -> None
         _compact(n)
 
 
-@pytest.mark.parametrize("args", [[], ["workdir", "--with-spend"], ["workdir", "--with-deposit", "extra"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["workdir", "--with-spend"],
+        ["workdir", "--with-deposit", "extra"],
+        ["workdir", "--with-deposit", "--with-cospend"],  # one chain at most (#411)
+    ],
+)
 def test_the_app_under_test_refuses_other_arguments_before_starting_anything_494(
     args: list[str], tmp_path: Path
 ) -> None:
@@ -79,5 +87,15 @@ def test_the_app_under_test_refuses_other_arguments_before_starting_anything_494
         check=False,
     )
     assert result.returncode == 1
-    assert result.stderr.strip() == "usage: python -m harness.app_under_test <workdir> [--with-deposit]"
+    assert result.stderr.strip() == (
+        "usage: python -m harness.app_under_test <workdir> [--with-deposit | --with-cospend]"
+    )
+    assert list(tmp_path.iterdir()) == []  # no workdir, no node
+
+
+def test_the_app_under_test_refuses_an_unknown_chain_before_starting_anything_411(tmp_path: Path) -> None:
+    from harness.app_under_test import main  # noqa: PLC0415 - the module, not its __main__ check
+
+    with pytest.raises(ValueError, match="unknown chain"):
+        main(tmp_path / "work", chain="--with-cospent")
     assert list(tmp_path.iterdir()) == []  # no workdir, no node

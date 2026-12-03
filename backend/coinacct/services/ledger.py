@@ -61,8 +61,9 @@ run (THREAT_MODEL T-501, T-507, T-508).
   - **a link** (an arrival's lots on a wallet output, `storage.tracing`) is passed as a `Coin` with
     the output's value, in the canonical order (largest first, then by script, §2.3), only if the
     output is cached, its script is the arrival wallet's, its value isn't zero, its transaction isn't
-    a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, and
-    the lot entered no more than two hours after the output's block time (§1). Otherwise the event's
+    a traced spend's (whose outputs that spend's lots fill, §2.6), the event names no other txid, the
+    lot entered no more than two hours after the output's block time (§1), and, when the transaction
+    spends any of the user's own coins, the links cover the output whole (T-508). Otherwise the event's
     links are left out and it blocks (`bad_link`; `no_transaction` while a sync can still settle it,
     `_link_check`, #527): its lots stay in the wallet's pool, so spending
     the coin blocks too (`uncovered`). So does every arrival linked to one of two outputs of a
@@ -112,7 +113,7 @@ import re
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from itertools import islice
 from typing import Final, Literal
 from zoneinfo import ZoneInfo
@@ -120,10 +121,11 @@ from zoneinfo import ZoneInfo
 from coinacct.chain.mempool import MempoolView
 from coinacct.chain.spenders import BIP30_OVERWRITTEN
 from coinacct.domain.chain import Outpoint, Tx, TxOut
+from coinacct.domain.money import usd
 from coinacct.services.imports import ImportRefused, db_errors, scanned_scripts
 from coinacct.storage import accounts, block_times, chain_cache, events, settings, tracing
 from coinacct.storage.db import Connection, DbBusy, DbError
-from coinacct.storage.events import ACQUISITIONS, DISPOSALS, Choice, Stored
+from coinacct.storage.events import ACQUISITIONS, DISPOSALS, OPENING, OPENING_DAY, Choice, Stored
 from coinacct.storage.tracing import Linked, TrackingStart
 from coinacct.tax import engine
 from coinacct.tax import tracing as engine_tracing
@@ -161,6 +163,8 @@ __all__ = [
     "Ledger",
     "MissingLots",
     "Moved",
+    "OpeningBasisAdded",
+    "OpeningMismatch",
     "Run",
     "Unchecked",
     "UncheckedCoin",
@@ -241,9 +245,9 @@ def refused(error: engine.EngineError) -> ImportRefused:
 # input hash takes no other spelling and refuses the report otherwise (`services.reports._canonical`;
 # `test_ledger.py` `test_every_usd_amount_from_storage_is_in_exact_cents_395`). Coin tracing's inputs
 # (`traced_wallets`) carry sats and chain data only; a wallet transaction's leaving event is a stored
-# event's. When opening allocations are passed to the engine (#293), each of their amounts must reach it
-# in that form too: pass it through `domain.money.signed_usd` (or `usd`), which quantizes to the cent,
-# refuses anything finer and maps -0.00 to 0.00, or every report over such an input is refused.
+# event's. An opening allocation's lots' amounts reach it in that form too (`_arrival` passes each
+# through `domain.money.usd`, which quantizes to the cent, refuses anything finer and maps -0.00 to
+# 0.00), or every report over such an input would be refused.
 
 
 type Check = Literal[
@@ -562,10 +566,11 @@ def traced_wallets(
         blocks.add(*found)
         del moved[found[0].event]
     spends, places, moments = order.spends, order.places, order.moments
-    # an unnamed transaction's outputs hold its lots too (§2.6)
+    # an unnamed transaction's outputs hold its lots too (§2.6); `whole`, the outputs links cover whole
     spent_txs = {tx.txid for tx in spends.values()} | {
         u.tx.txid for k, u in unnamed.items() if k in order.received
     }
+    whole = _covered(chain, links)
     over_value: set[int] = set()
     shadow: set[int] = set()  # arrivals into a wallet left out until a sync: judged, never traced (#538)
     arrivals, waiting = _arrivals(
@@ -576,6 +581,7 @@ def traced_wallets(
         settling=blocks.settling(),
         shadow=shadow,
         spent_txs=spent_txs,
+        whole=whole,
         # a transaction a wallet may spend in, though not placed yet: a stored leaving event's, or one the
         # sync saw spend a wallet's coin; once placed, links to its outputs are `bad_link` if that spend
         # is traced then, which isn't known yet, so an over-value link there keeps its `bad_link`
@@ -648,7 +654,7 @@ def traced_wallets(
         overrides,
         {i: p for i, p in moved.items() if i in coins},  # an arrival whose links were left out isn't moved
         chain,
-        frozenset(_covered(chain, links)),
+        frozenset(whole),
     )
 
 
@@ -1030,7 +1036,8 @@ def _spends(
     by_id = {s.id: s.event for s in stored}
     for s in sorted(stored, key=lambda s: s.id):
         e = s.event
-        if e.account not in chain.self_custody or e.kind in ACQUISITIONS:
+        # an opening allocation leaves nothing: in a traced wallet the engine blocks it (ADR 0041 §5)
+        if e.account not in chain.self_custody or e.kind in ACQUISITIONS or e.kind == OPENING:
             continue
         if e.account in chain.other_method:
             left_out.add(e.account)
@@ -1099,6 +1106,8 @@ def _index(
     when = {s.id: moved[s.id].start if s.id in moved else s.event.at for s in stored}
     by_account: dict[int, list[tuple[datetime, int]]] = {}
     for s in stored:
+        if s.event.kind == OPENING:  # it runs on 2025-01-01, not at its attested moment: no crossing
+            continue
         for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
             by_account.setdefault(account, []).append((when[s.id], s.id))
     for rows in by_account.values():
@@ -1291,7 +1300,7 @@ def _moves(  # noqa: PLR0913, PLR0917, PLR0912 - the move's inputs and its check
     by_id = {s.id: s.event for s in stored}
     by_account: dict[int, list[tuple[datetime, int]]] = {}
     for s in stored:
-        if s.id not in spends:
+        if s.id not in spends and s.event.kind != OPENING:  # it runs on 2025-01-01, not when attested
             for account in {s.event.account} if s.event.to is None else {s.event.account, s.event.to}:
                 by_account.setdefault(account, []).append((s.event.at, s.id))
     for rows in by_account.values():
@@ -1553,6 +1562,17 @@ def _identical(
     return out
 
 
+def _part_of_own_coin(tx: Tx, held: Sequence[Linked], whole: Set[str], owners: Mapping[str, int]) -> bool:
+    """Whether an arrival links part of a coin made by a transaction spending the user's own coins
+    (T-508, #293): it isn't a receipt from outside (§4), so nothing would account for the rest. A traced
+    spend's outputs are refused already (§2.6); this covers any other own spend, such as one from a
+    wallet with no tracking start. Each such case blocks already through that wallet (its missing
+    start, or its being left out); this makes the link itself block, naming it, so the block holds
+    whatever happens to the spending wallet."""
+    spends_own = any(i.spent is not None and i.spent.script_hex in owners for i in tx.inputs)
+    return spends_own and any(h.link.outpoint not in whole for h in held)
+
+
 def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what the run left out
     links: Mapping[int, Sequence[Linked]],
     by_id: Mapping[int, events.Event],
@@ -1562,23 +1582,25 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
     settling: Set[int],
     shadow: set[int],
     spent_txs: set[str],
+    whole: Set[str],
     spending: Set[str],
     unchecked: list[Blocked],
     over_value: set[int],
 ) -> tuple[dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]], dict[int, tuple[Tx, Sequence[Linked]]]]:
-    """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a
-    sync may still settle (`waiting`, with their one cached copy), which the caller judges across events
-    (#534), with those of them over an output's value in `over_value` (#539), unless their transaction may
-    be a wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`). An arrival
-    into a wallet left out only until a sync (`settling`) is checked too, and put in `shadow`: its wallet
-    blocks already, so only what contradicts its links is reported (`bad_link`, and, with the other links,
-    `identical_outputs` and an over-fill), never that they wait, and its coins are known only for judging
-    the other links (#538). Not a link to a transaction a wallet may spend in (`spending`): the left-out
-    wallet's own spend isn't in `spent_txs`, and once it is traced its outputs' links are `bad_link`
-    (§2.6), so such a link waits (#545). A wallet left out for any other reason blocks until the user
-    acts, so its arrivals aren't judged. A shadow arrival on a usable copy never reaches the engine, which
-    would check its links' sats, so it goes with the waiting links, judged over the value and across
-    events there (#545)."""
+    """Each traced arrival's links, checked one event at a time: the usable ones as coins, and those a sync
+    may still settle (`waiting`, with their one cached copy), which the caller judges across events (#534),
+    with those of them over an output's value in `over_value` (#539), unless their transaction may be a
+    wallet's spend (`spending`). Every other left-out link blocks here (`_link_check`), as does a link to part
+    of a coin made by a spend of the user's own coins (`_part_of_own_coin`; `whole`, the outputs links cover
+    whole; T-508, #293). An arrival into a wallet left out only until a sync (`settling`) is checked too, and
+    put in `shadow`: its wallet blocks already, so only what contradicts its links is reported (`bad_link`,
+    and, with the other links, `identical_outputs` and an over-fill), never that they wait, and its coins are
+    known only for judging the other links (#538). Not a link to a transaction a wallet may spend in
+    (`spending`): the left-out wallet's own spend isn't in `spent_txs`, and once it is traced its outputs'
+    links are `bad_link` (§2.6), so such a link waits (#545). A wallet left out for any other reason blocks
+    until the user acts, so its arrivals aren't judged. A shadow arrival on a usable copy never reaches the
+    engine, which would check its links' sats, so it goes with the waiting links, judged over the value and
+    across events there (#545)."""
     arrivals: dict[int, tuple[Tx, Sequence[Linked], tuple[Coin, ...]]] = {}
     waiting: dict[int, tuple[Tx, Sequence[Linked]]] = {}
     for event_id, held in sorted(links.items()):
@@ -1613,6 +1635,9 @@ def _arrivals(  # noqa: PLR0913 - the links, their events, the chain, and what t
                 over_value.add(event_id)
             elif event_id not in shadow or reason in {"bad_link", "over_value"}:
                 unchecked.append(Unchecked(event_id, "bad_link" if reason == "over_value" else reason))
+            continue
+        if _part_of_own_coin(tx, held, whole, chain.owners):  # part of an own spend's coin (T-508, #293)
+            unchecked.append(Unchecked(event_id, "bad_link"))
             continue
         if event_id in shadow:  # never the engine's: judged across events with the waiting links (#545)
             waiting[event_id] = (tx, held)
@@ -1831,6 +1856,8 @@ def engine_events(
             m = moved[s.id]  # order recorded among the arrivals moved there
             recorded = (s.event.at - _EPOCH) // timedelta(microseconds=1)
             return m.start, (0, m.height, m.position, -1, recorded), s.id
+        if s.event.kind == OPENING:  # on 2025-01-01, before every other 2025 event (ADR 0008 §6)
+            return datetime.combine(OPENING_DAY, time(), zone), (-1,), s.id
         if place is None:
             return s.event.at, (1,), s.id
         return moments[s.id], (0, place.height, place.position), s.id
@@ -1861,21 +1888,8 @@ def engine_events(
         choice = None if s.id in ignored or s.id in spends else chosen.get(s.id)
         picks = None if choice is None else tuple(Pick(c.lot, c.sats) for c in choice[0])
         identified_at = None if choice is None else choice[1]
-        if e.kind in ACQUISITIONS:
-            out.append(
-                Acquisition(
-                    ident,
-                    account,
-                    on,
-                    e.kind,  # type: ignore[arg-type]  # one of the engine's acquisition kinds
-                    e.sats - e.fee_sats,
-                    e.usd,
-                    e.fmv,
-                    e.donor_acquired,
-                    e.donor_always_long,
-                    coins.get(s.id, ()),
-                )
-            )
+        if e.kind in ACQUISITIONS or e.kind == OPENING:
+            out.append(_arrival(ident, account, on, e, coins.get(s.id, ())))
             continue
         leaving: Disposal | Transfer
         if e.kind in DISPOSALS:
@@ -1913,6 +1927,38 @@ def engine_events(
         tx = spends.get(s.id)
         out.append(leaving if tx is None or traced is None else _wallet_tx(s, leaving, tx, traced, place))
     return out
+
+
+def _arrival(
+    ident: str, account: str, on: date, e: events.Event, coins: tuple[engine.Coin, ...]
+) -> Acquisition | engine.OpeningAllocation:
+    """An acquisition, or the 2025 opening allocation (dated 2025-01-01, recorded when the user attests
+    they made it: ADR 0008 §6), as the engine takes it."""
+    if e.kind == OPENING:
+        lots = tuple(  # each amount in exact cents, as the input hash takes it (the note above `Check`)
+            engine.OpeningLot(
+                p.sats,
+                usd(p.basis),
+                p.acquired,
+                p.always_long,
+                None if p.loss_basis is None else usd(p.loss_basis),
+                p.received,
+            )
+            for p in e.lots
+        )
+        return engine.OpeningAllocation(ident, account, OPENING_DAY, lots, e.at, e.method or "")
+    return Acquisition(
+        ident,
+        account,
+        on,
+        e.kind,  # type: ignore[arg-type]  # one of the engine's acquisition kinds
+        e.sats - e.fee_sats,
+        e.usd,
+        e.fmv,
+        e.donor_acquired,
+        e.donor_always_long,
+        coins,
+    )
 
 
 def automatic_accounts(tax_accounts: Sequence[accounts.TaxAccount]) -> frozenset[int]:

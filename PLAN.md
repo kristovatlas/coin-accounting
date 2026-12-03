@@ -347,7 +347,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
    - **M0.2 toolchain and dependencies:**
      - install the toolchain, and confirm each tool setting marked "verify at setup"
      - `make propose-*` for each approved dependency; Socket review; human approval; `make bootstrap`
-     - the lockfile policy check, `make audit`, zizmor/actionlint, and the signature checks for Node and `bitcoind`
+     - the lockfile policy check, `make audit`, zizmor/actionlint, and the signature checks for Node and `bitcoind` (deferred past v1: ADR 0051, #15)
    - **M0.3 app skeleton:**
      - the launcher (hardening, storage checks, bootstrap file) and the FastAPI app (Host check, bearer session, CSP)
      - the RPC client with node checks (pruned, chain, version, indexes, canary)
@@ -406,7 +406,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
 7. **M6 lot engine:**
    - events, per-account basis
    - identification timing
-   - the 2025 opening allocation
+   - the 2025 opening allocation. Progress: stored as an event with the method the user states and its lots (m0021, `storage/events.py`), one per account and change-logged with its lots; entered and listed through `POST /api/events` and `GET /api/events`; passed to the engine on 2025-01-01, before every other 2025 event, recorded at the moment the user attests they made it (`services/ledger.py`); its lots (`<id>@<n>`) can be chosen like any lot. The audit trail (JSON and CSV) shows the lots it replaced and made, and its late and differing warnings; more sats than the account held, or more basis than the lots it replaced, blocks every report. A coin-traced wallet's allocation blocks until ADR 0041 §5's treatment is built. The Events view enters one (the method, and each lot's BTC, basis, date, inheritance and gift dates) and lists its lots with their ids (`frontend/src/views/Events.tsx`, `e2e/tests/opening-allocation.spec.ts`)
    - fees (ADR 0043)
    - gifts and inheritance
    - blocking conditions
