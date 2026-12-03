@@ -14,6 +14,7 @@ from coinacct.tax.engine import (
     Coin,
     CoinLot,
     Disposal,
+    Drawn,
     Event,
     OpeningLot,
     OpeningMismatch,
@@ -501,3 +502,205 @@ def test_replaced_pool_sats_it_doesn_t_re_allocate_are_a_placeholder_not_dropped
     assert result.blocking == (UnknownBasis("open@@placeholder"),)
     assert coins(result) == {("k:0", "A1", 600), ("r:0", "open@1", 700)}
     assert result.pool == (PoolLot("w", "open@@placeholder", 300),)
+
+
+# Issue #624: the remaining carry, fee and twin paths of a traced allocation, hand-worked.
+
+LINKED_DRAWN: list[Event] = [  # A3 (1,000, $10): 400 linked on m:0, the other 600 drawn onto r:0
+    Acquisition("A3", "w", date(2024, 1, 1), "buy", 1_000, D("10.00"), coins=(Coin("m:0", 400, 400),)),
+    received("rm", "m:0", 400, 1, 2),
+    received("r", "r:0", 600, 3, 1),
+]
+BOTH = (Spent("m:0", 400, "w"), Spent("r:0", 600, "w"))
+
+
+def test_drawn_records_a_self_transfer_carried_survive_a_fee_split_in_the_other_wallet() -> None:
+    """r:0's drawn 700 of A2 move whole to v (A2@m, still drawn). v then consolidates tx:0 into 400 and 290
+    with a 10-sat fee: A2@m is on both outputs, so the fee's fragment on cx:0 (first in the canonical
+    order) becomes a lot of its own, A2@m@c#0 (its 400 sats' $8.00 and the fee's $0.20), and its drawn record
+    moves to that name. v's allocation replaces both fragments, none kept, and fills both coins."""
+    move = Transfer("m", "w", "v", date(2024, 4, 1), at(4, 1), "self_transfer", 700)
+    outs = (Output(0, 700, PAY, account="v", event="m", kind="self_custody"),)
+    split = (
+        Output(0, 400, CHANGE, account="v", kind="self_custody"),
+        Output(1, 290, PAY, account="v", kind="self_custody"),
+    )
+    events: list[Event] = [
+        *LINKED[2:],
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("r:0", 700, "w"),), outs, move),
+        WalletTx("c", "v", date(2024, 5, 1), at(5, 1), "cx", (Spent("tx:0", 700, "v"),), split),
+        opening(OpeningLot(690, D("14.00"), date(2023, 1, 1)), account="v"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert [(lot.id, lot.account, lot.sats, lot.basis) for lot in result.replaced] == [
+        ("A2@m", "v", 290, D("5.80")),
+        ("A2@m@c#0", "v", 400, D("8.20")),
+    ]
+    assert coins(result) == {("cx:0", "open@1", 400), ("cx:1", "open@1", 290)}
+    assert result.pool == (PoolLot("w", "A2", 300),)  # w's undrawn A2 is w's, untouched
+
+
+def test_a_lot_spanning_two_paid_outputs_is_replaced_under_both_per_output_names() -> None:
+    """r:0's drawn 700 of A2 move to v in two outputs (400 and 300): the moved lot is one per output,
+    A2@m#0 and A2@m#1, and v's drawn records follow those names, so v's allocation replaces both."""
+    move = Transfer("m", "w", "v", date(2024, 4, 1), at(4, 1), "self_transfer", 700)
+    outs = (
+        Output(0, 400, PAY, account="v", event="m", kind="self_custody"),
+        Output(1, 300, PAY, account="v", event="m", kind="self_custody"),
+    )
+    events: list[Event] = [
+        *LINKED[2:],
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("r:0", 700, "w"),), outs, move),
+        opening(OpeningLot(700, D("14.00"), date(2023, 1, 1)), account="v"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert [(lot.id, lot.sats, lot.basis) for lot in result.replaced] == [
+        ("A2@m#0", 400, D("8.00")),
+        ("A2@m#1", 300, D("6.00")),
+    ]
+    assert coins(result) == {("tx:0", "open@1", 400), ("tx:1", "open@1", 300)}
+
+
+def test_a_self_transfer_s_fee_of_its_own_drawn_lot_carries_onto_the_moved_part() -> None:
+    """r:0's drawn 700 of A2 move to v as 690 with a 10-sat fee of the same lot: the moved part A2@m takes
+    the fee's basis ($13.80 + $0.20) and stays drawn, all 690 of it, so v's allocation replaces it whole."""
+    move = Transfer("m", "w", "v", date(2024, 4, 1), at(4, 1), "self_transfer", 700, 10)
+    outs = (Output(0, 690, PAY, account="v", event="m", kind="self_custody"),)
+    events: list[Event] = [
+        *LINKED[2:],
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", (Spent("r:0", 700, "w"),), outs, move),
+        opening(OpeningLot(690, D("14.00"), date(2023, 1, 1)), account="v"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert [(lot.id, lot.sats, lot.basis) for lot in result.replaced] == [("A2@m", 690, D("14.00"))]
+    assert coins(result) == {("tx:0", "open@1", 690)}
+
+
+def test_a_traced_disposal_paying_out_drawn_sats_leaves_the_change_all_drawn() -> None:
+    """A spend of m:0 and r:0 pays 500 and keeps 490, with a 10-sat fee. Linked first (ADR 0052): the
+    payment takes A3's linked 400 and 100 drawn, the fee 10 drawn, and the change 490 drawn, so nothing
+    linked is kept and the allocation replaces all 490. The spend's row carries the fee's basis."""
+    spend = Disposal("s", "w", date(2024, 4, 1), at(4, 1), "spend", 500, D("5.00"))
+    outs = (Output(0, 500, PAY, event="s"), Output(1, 490, CHANGE, account="w", kind="self_custody"))
+    events: list[Event] = [
+        *LINKED_DRAWN,
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", BOTH, outs, spend),
+        opening(OpeningLot(490, D("4.90"), date(2023, 1, 1)), account="w"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert [(a.lot, a.sats, a.basis, a.carried_fee) for a in result.allocations] == [
+        ("A3", 500, D("5.10"), 10)
+    ]
+    assert [(lot.id, lot.sats, lot.basis) for lot in result.replaced] == [("A3", 490, D("4.90"))]
+    assert coins(result) == {("tx:1", "open@1", 490)}
+
+
+def test_a_traced_disposal_smaller_than_the_linked_part_keeps_the_rest_linked_on_the_change() -> None:
+    """The reverse: the spend pays only 300 with a 10-sat fee. Linked first, the payment and the fee take
+    310 of A3's linked 400, so the change (690) holds A3's other 90 linked sats and its 600 drawn ones:
+    the allocation replaces the 600 and keeps the 90 there. (Within one lot, a leaving output takes drawn
+    sats only once the lot's linked sats are used up, so it never leaves linked ones on the change.)"""
+    spend = Disposal("s", "w", date(2024, 4, 1), at(4, 1), "spend", 300, D("3.00"))
+    outs = (Output(0, 300, PAY, event="s"), Output(1, 690, CHANGE, account="w", kind="self_custody"))
+    events: list[Event] = [
+        *LINKED_DRAWN,
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", BOTH, outs, spend),
+        opening(OpeningLot(600, D("6.00"), date(2023, 1, 1)), account="w"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert [(lot.id, lot.sats, lot.basis) for lot in result.replaced] == [("A3", 600, D("6.00"))]
+    assert coins(result) == {("tx:1", "A3", 90), ("tx:1", "open@1", 600)}
+
+
+def test_a_transfer_s_fee_takes_a_lots_linked_sats_before_the_change_does() -> None:
+    """A self-transfer to v pays 200 with a 100-sat fee and keeps 700. Tracing fills the leaving output,
+    then the fee, then the change: the payment takes 200 linked, the fee 100 linked, and the change A3's
+    last 100 linked and its 600 drawn. Had the fee taken drawn sats, the change would keep 200 linked.
+    The moved A3@m carries its own fee's basis ($2 + $1)."""
+    move = Transfer("m", "w", "v", date(2024, 4, 1), at(4, 1), "self_transfer", 300, 100)
+    outs = (
+        Output(0, 200, PAY, account="v", event="m", kind="self_custody"),
+        Output(1, 700, CHANGE, account="w", kind="self_custody"),
+    )
+    events: list[Event] = [
+        *LINKED_DRAWN,
+        WalletTx("t", "w", date(2024, 4, 1), at(4, 1), "tx", BOTH, outs, move),
+        opening(OpeningLot(600, D("6.00"), date(2023, 1, 1)), account="w"),
+    ]
+    result = run(events, wallets=WALLETS)
+    assert result.blocking == ()
+    assert [(lot.id, lot.sats, lot.basis) for lot in result.replaced] == [("A3", 600, D("6.00"))]
+    assert coins(result) == {("tx:0", "A3@m", 200), ("tx:1", "A3", 100), ("tx:1", "open@1", 600)}
+    assert ("A3@m", "v", 200, D("3.00")) in {
+        (lot.id, lot.account, lot.sats, lot.basis) for lot in result.holdings
+    }
+
+
+def test_a_coin_received_after_an_allocation_that_left_pool_sats_unallocated_draws_the_placeholder() -> None:
+    """The allocation (700 sats, $20) replaces A2's 1,000 and re-allocates 700: the pool's 300 are its
+    placeholder of unknown basis (T-509). A coin received in 2025, still before the tracking start, draws
+    those 300 and, the pool then empty, a placeholder of its own for the other 200: both block, so the
+    replaced pool's basis never reaches a coin unflagged."""
+    later = Received("q", "w", date(2025, 3, 1), datetime(2025, 3, 1, 12, tzinfo=UTC), "q:0", 500)
+    lot = OpeningLot(700, D("20.00"), date(2023, 1, 1))
+    result = run([*LINKED, opening(lot, account="w"), later], wallets=WALLETS)
+    assert result.blocking == (UnknownBasis("open@@placeholder"), UnknownBasis("q@@placeholder"))
+    assert result.draws[-1] == Drawn("q", "q:0", "open@@placeholder", 300)
+    assert {c for c in coins(result) if c[0] == "q:0"} == {
+        ("q:0", "open@@placeholder", 300),
+        ("q:0", "q@@placeholder", 200),
+    }
+    assert result.pool == ()
+
+
+def test_uneven_twins_passed_on_by_a_self_transfer_block_the_other_wallet_s_allocation() -> None:
+    """tx:1 (the drawn twin) moves alone to v: v's coin u:0 holds A3@mv, all drawn, so v's allocation
+    replaces it. But which twin was drawn depends on position alone (ADR 0052), and u:0 carries that group:
+    v's allocation blocks, naming the original twins."""
+    move = Transfer("mv", "w", "v", date(2024, 5, 1), at(5, 1), "self_transfer", 350)
+    out = (Output(0, 350, PAY, account="v", event="mv", kind="self_custody"),)
+    spend = WalletTx("u", "w", date(2024, 5, 1), at(5, 1), "u", (Spent("tx:1", 350, "w"),), out, move)
+    events = _split_twins_then(spend, opening(OpeningLot(350, D("3.50"), date(2023, 1, 1)), account="v"))
+    result = run(events, wallets=WALLETS)
+    assert [(lot.id, lot.account, lot.sats) for lot in result.replaced] == [("A3@mv", "v", 350)]
+    (block,) = [b for b in result.blocking if isinstance(b, Untraced)]
+    assert (block.event, block.reason, block.outputs) == (
+        "open",
+        "opening_identical_outputs",
+        ("tx:0", "tx:1"),
+    )
+
+
+def test_a_one_twin_descendant_consolidated_with_an_unrelated_coin_still_blocks() -> None:
+    """tx:1 (the drawn twin) is consolidated with k:0, an unrelated linked coin (A1), into u:0, and tx:0
+    (the linked twin) is spent whole on its own. The wallet holds neither twin, but u:0 inherits their
+    group (the consolidation didn't spend tx:0): had the twins' order put the drawn sats on tx:0, u:0
+    would hold linked sats, so the allocation that replaces u:0's drawn 350 blocks."""
+    consolidate = WalletTx(
+        "u",
+        "w",
+        date(2024, 5, 1),
+        at(5, 1),
+        "u",
+        (Spent("tx:1", 350, "w"), Spent("k:0", 200, "w")),
+        (Output(0, 550, CHANGE, account="w", kind="self_custody"),),
+    )
+    sale = Disposal("s", "w", date(2024, 5, 2), at(5, 2), "spend", 350, D("4.00"))
+    pay = (Output(0, 350, PAY, event="s"),)
+    events = _split_twins_then(
+        Acquisition("A1", "w", date(2024, 4, 15), "buy", 200, D("2.00"), coins=(Coin("k:0", 200, 200),)),
+        received("rk", "k:0", 200, 4, 16),
+        consolidate,
+        WalletTx("sx", "w", date(2024, 5, 2), at(5, 2), "sx", (Spent("tx:0", 350, "w"),), pay, sale),
+        opening(OpeningLot(350, D("3.50"), date(2023, 1, 1)), account="w"),
+    )
+    result = run(events, wallets=WALLETS)
+    assert [(lot.id, lot.sats) for lot in result.replaced] == [("A3", 350)]
+    assert coins(result) == {("u:0", "A1", 200), ("u:0", "open@1", 350)}
+    (block,) = [b for b in result.blocking if isinstance(b, Untraced)]
+    assert (block.reason, block.outputs) == ("opening_identical_outputs", ("tx:0", "tx:1"))

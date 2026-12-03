@@ -5,14 +5,18 @@ lots it replaced and its warnings, or blocking the reports. Synthetic data only.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from coinacct.domain.chain import Outpoint, TxIn, TxOut
+from coinacct.storage import chain_cache, tracing
+
 from .asgi import call
-from .test_reports_api import EXCHANGE_SCRIPT, ROUTES, World
+from .test_reports_api import EXCHANGE_SCRIPT, KEYHASH, NOW, ROUTES, STRANGER, TIP, WALLET_SCRIPT, World
 
 LOTS: list[dict[str, Any]] = [
     {"sats": 600, "basis": "4.00", "acquired": "2020-06-01"},
@@ -240,3 +244,108 @@ def test_a_chain_event_at_its_attested_moment_doesn_t_cross_it_adr0046(world: Wo
     assert "blocked" not in out, out.get("blocked")
     (late,) = out["opening_late"]  # made at the deposit's moment, not before it (T-508)
     assert late["event"] == event
+
+
+def _received(world: World, at: str, *values: int) -> str:
+    """A transaction from outside paying the wallet `values`, as the chain sync records it: its txid."""
+    source = TxIn(
+        Outpoint(f"{997:064x}", world._txs), 0xFFFFFFFD, TxOut(sum(values) + 1_000, STRANGER, KEYHASH)
+    )
+    tx = world._tx(at, [source], [TxOut(v, WALLET_SCRIPT, KEYHASH) for v in values])
+    height = 100 + int(tx.txid, 16)
+    rows = [
+        chain_cache.Activity("receive", WALLET_SCRIPT, tx.txid, vout, v, tx.blockhash or "", height)
+        for vout, v in enumerate(values)
+    ]
+    chain_cache.put_activity(world.db, rows, TIP)
+    return tx.txid
+
+
+def traced_opening(world: World) -> tuple[int, int, int, str, str]:
+    """A coin-traced wallet tracked from 2025-06-01. Before 2025: a buy (1,000 sats, $10) with 400 sats
+    linked to its coin and 600 in the pool, then a second buy (300 sats, $9) with no link; a coin from
+    outside (600) arrives in March and draws the first buy's 600, oldest first. The 2025 opening
+    allocation (900 sats, $15) replaces the drawn 600 (a part of the first buy) and the second buy's 300
+    in the pool, keeps the linked 400, and fills the received coin with its older lot; its newer one
+    takes the pool's place. The two buys, the allocation, and the linked and received coins' outpoints."""
+    tracing.set_tracking_start(world.db, world.wallet, datetime(2025, 6, 1, tzinfo=UTC), at=NOW)
+    first = world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    linked = world.coin(first, "2024-01-02T12:00:00+00:00", 400)
+    second = world.add("buy", world.wallet, "2024-02-01T12:00:00Z", 300, usd="9.00")
+    received = _received(world, "2024-03-01T12:00:00+00:00", 600)
+    lots = [
+        {"sats": 300, "basis": "9.00", "acquired": "2023-01-01"},
+        {"sats": 600, "basis": "6.00", "acquired": "2022-01-01"},
+    ]
+    body = {"usd": "15.00", "method": "by the wallet's coins", "lots": lots}
+    event = world.add("opening_allocation_2025", world.wallet, "2025-01-03T12:00:00Z", 900, **body)
+    assert linked.prevout is not None
+    return first, second, event, f"{linked.prevout.txid}:0", f"{received}:0"
+
+
+def test_a_traced_allocation_replaces_the_drawn_fragment_and_the_pool_and_fills_the_coin_adr0041(
+    world: World,
+) -> None:
+    """The audit trail shows the lots it replaced (the first buy's drawn 600 of its 1,000, at their share
+    of its basis, and the second buy's 300 in the pool) and the lots it made; the reports aren't blocked,
+    and the holdings (the sell planner's coins) show the older allocated lot on the received coin, the
+    linked coin's lot kept, and the newer allocated lot in the pool (T-509)."""
+    first, second, event, linked, received = traced_opening(world)
+    for route in ROUTES:
+        reply = world.get(route)
+        assert reply.status == 200, (route, reply.body)
+        assert "blocked" not in reply.json(), (route, reply.json().get("blocked"))
+    out = world.get("/api/reports/audit-trail?year=2025").json()
+    (allocated,) = [m for m in out["movements"] if m["kind"] == "opening_allocation"]
+    assert allocated["event"] == event
+    assert [(p["lot"], p["sats"], p["basis"], p["acquired"]) for p in allocated["replaced"]] == [
+        (str(first), 600, "6.00", "2024-01-02"),  # a fragment: the linked 400 stay
+        (str(second), 300, "9.00", "2024-02-01"),
+    ]
+    assert [(p["lot"], p["sats"], p["basis"], p["acquired"]) for p in allocated["lots"]] == [
+        (f"{event}@1", 300, "9.00", "2023-01-01"),
+        (f"{event}@2", 600, "6.00", "2022-01-01"),
+    ]
+    assert out["pool"] == [{"account": world.wallet, "lot": f"{event}@1", "sats": 300}]
+    holdings = world.get("/api/reports/holdings?as_of=2025-12-31").json()
+    assert [(c["outpoint"], c["lot"], c["sats"], c["basis"]) for c in holdings["coins"]] == [
+        (linked, str(first), 400, "4.00"),
+        (received, f"{event}@2", 600, "6.00"),
+    ]
+    assert {(r["lot"], r["sats"]) for r in holdings["rows"]} == {
+        (str(first), 400),
+        (f"{event}@1", 300),
+        (f"{event}@2", 600),
+    }
+
+
+def test_an_allocation_that_would_split_identical_outputs_blocks_every_report_adr0052(world: World) -> None:
+    """A coin from outside (700) draws a 2024 buy's 700 from the pool; a 2024 consolidation splits it into
+    two identical outputs of 350. An allocation of two lots of 350 would give them different lots by
+    their position alone (ADR 0041 §2.3, §3): every report blocks, naming both outputs."""
+    tracing.set_tracking_start(world.db, world.wallet, datetime(2025, 6, 1, tzinfo=UTC), at=NOW)
+    world.add("buy", world.wallet, "2024-01-02T12:00:00Z", 700, usd="7.00")
+    received = _received(world, "2024-03-01T12:00:00+00:00", 700)
+    coin = TxIn(Outpoint(received, 0), 0xFFFFFFFD, TxOut(700, WALLET_SCRIPT, KEYHASH))
+    outs = [TxOut(350, WALLET_SCRIPT, KEYHASH), TxOut(350, WALLET_SCRIPT, KEYHASH)]
+    tx = world._tx("2024-04-01T12:00:00+00:00", [coin], outs)
+    spent = chain_cache.Activity(
+        "spend", WALLET_SCRIPT, tx.txid, 0, 700, tx.blockhash or "", 100 + int(tx.txid, 16), coin.prevout
+    )
+    chain_cache.put_activity(world.db, [spent], TIP)
+    lots = [
+        {"sats": 350, "basis": "3.00", "acquired": "2022-01-01"},
+        {"sats": 350, "basis": "4.00", "acquired": "2023-01-01"},
+    ]
+    body = {"usd": "7.00", "method": "by the wallet's coins", "lots": lots}
+    event = world.add("opening_allocation_2025", world.wallet, "2025-01-03T12:00:00Z", 700, **body)
+    block = {
+        "kind": "untraced",
+        "event": event,
+        "reason": "opening_identical_outputs",
+        "outputs": [f"{tx.txid}:0", f"{tx.txid}:1"],
+    }
+    for route in ROUTES:
+        reply = world.get(route)
+        assert reply.status == 200, (route, reply.body)
+        assert reply.json()["blocked"] == [block], route  # only this block

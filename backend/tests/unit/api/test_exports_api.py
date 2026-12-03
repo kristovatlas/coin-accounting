@@ -32,6 +32,7 @@ from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
 from coinacct.storage.exports import STOPPING
 from coinacct.tax.reports import NOT_RECORDED
+from tests.unit.api.test_opening_allocation_api import traced_opening
 from tests.unit.api.test_reports_api import (
     EXCHANGE_SCRIPT,
     KEYHASH,
@@ -611,6 +612,27 @@ def test_the_audit_trail_csv_lists_an_opening_allocation_s_lots_adr0008(w: Expor
             "5.00",
             "2023-01-01",
         ),
+    ]
+
+
+def test_the_audit_trail_csv_lists_a_traced_allocation_s_replaced_fragments_adr0041(w: Exporting) -> None:
+    """A coin-traced wallet's allocation (`traced_opening`): its replaced rows are the drawn fragment of
+    the first buy (600 of its 1,000, at their share of its basis) and the second buy's 300 in the pool,
+    then the lots it made, as the JSON trail shows them (T-503, T-509)."""
+    first, second, event, _linked, _received = traced_opening(w)
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
+    assert [
+        (r["kind"], r["part"], r["lot"], r["sats"], r["basis"], r["acquired"])
+        for r in rows
+        if r["event"] == str(event)
+    ] == [
+        ("opening_allocation", "replaced", str(first), "600", "6.00", "2024-01-02"),
+        ("opening_allocation", "replaced", str(second), "300", "9.00", "2024-02-01"),
+        ("opening_allocation", "allocated", f"{event}@1", "300", "9.00", "2023-01-01"),
+        ("opening_allocation", "allocated", f"{event}@2", "600", "6.00", "2022-01-01"),
     ]
 
 
