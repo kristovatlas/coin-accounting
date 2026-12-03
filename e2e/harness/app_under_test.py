@@ -7,9 +7,10 @@ one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `-
 `"deposit"`: a wallet's coin and its deposit to an exchange, on a chain with fixed block times, from
 `harness.deposit`; with `--with-cospend`, also `"cospend"`: a transaction spending a wallet's coin with two
 others, from `harness.cospend`; with `--with-payment`, also `"payment"`: a wallet's payment to an exchange
-with change, and the exchange's payment to the wallet, from `harness.payment`), then waits until the
-launcher exits (the spec quits it through the UI) and exits with the launcher's status. On SIGTERM it stops
-the launcher and the node.
+with change, and the exchange's payment to the wallet, from `harness.payment`; with `--with-cluster`, also
+`"cluster"`: a common-input cluster and a likely mix, from `harness.cluster`), then waits until the launcher
+exits (the spec quits it through the UI) and exits with the launcher's status. On SIGTERM it stops the
+launcher and the node.
 Synthetic regtest data only.
 """
 
@@ -23,6 +24,7 @@ import sys
 from pathlib import Path
 from types import FrameType
 
+from harness.cluster import mine_with_cluster
 from harness.cospend import mine_with_cospend
 from harness.deposit import mine_with_deposit
 from harness.payment import mine_with_payment
@@ -41,7 +43,12 @@ def announce(info: dict[str, object]) -> None:
     sys.stdout.flush()
 
 
-CHAINS = ("--with-deposit", "--with-cospend", "--with-payment")  # the optional chain, at most one
+CHAINS = (
+    "--with-deposit",
+    "--with-cospend",
+    "--with-payment",
+    "--with-cluster",
+)  # the optional chain, at most one
 
 
 def main(workdir: Path, *, chain: str | None = None) -> int:
@@ -54,6 +61,7 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
         deposit = mine_with_deposit(node) if chain == "--with-deposit" else None
         cospend = mine_with_cospend(node) if chain == "--with-cospend" else None
         payment = mine_with_payment(node) if chain == "--with-payment" else None
+        cluster = mine_with_cluster(node) if chain == "--with-cluster" else None
         if chain is None:
             node.mine(101)
         config = data / "config.toml"
@@ -126,6 +134,17 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
                 "change_address": payment.change_address,
                 "received_address": payment.received_address,
                 "exchange_address": payment.exchange_address,
+            }
+        if cluster is not None:
+            info["cluster"] = {
+                "funding_txid": cluster.funding_txid,
+                "payment_txid": cluster.payment_txid,
+                "cospend_txid": cluster.cospend_txid,
+                "mix_txid": cluster.mix_txid,
+                "a_address": cluster.a_address,
+                "b_address": cluster.b_address,
+                "d_address": cluster.d_address,
+                "exchange_address": cluster.exchange_address,
             }
         announce(info)
         return launcher.wait()
