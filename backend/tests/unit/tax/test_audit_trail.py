@@ -18,6 +18,7 @@ from coinacct.tax.engine import (
     Drawn,
     EngineError,
     Event,
+    FeeBasis,
     GiftGiven,
     Lot,
     Moved,
@@ -469,3 +470,43 @@ def test_records_of_several_events_merge_back_into_the_runs_order() -> None:
     assert _of(index, ["b", "a"]) == ("a1", "b1", "a2", "b2")
     assert _of(index, ["b"]) == ("b1", "b2")
     assert _of(index, ["c"]) == ()
+
+
+CHANGE = b"\x00\x14chg"
+
+
+def fee_events(gift: bool) -> list[Event]:
+    """Two linked buys whose coins one 2025 transaction spends with a 100-sat fee: a consolidation onto
+    one change output, or a gift of 1,900 sats."""
+    leaving = dispose("g", "w", date(2025, 3, 1), "gift_out", 1_900, "0.00") if gift else None
+    out = (
+        Output(0, 1_900, PAY, event="g")
+        if gift
+        else Output(0, 1_900, CHANGE, account="w", kind="self_custody")
+    )
+    tx = WalletTx(
+        "tx1", "w", date(2025, 3, 1), noon(date(2025, 3, 1)), "t1",
+        (Spent("a:0", 1_000, "w"), Spent("b:0", 1_000, "w")), (out,), leaving,
+    )  # fmt: skip
+    return [
+        buy("L1", "w", date(2025, 1, 10), 1_000, "10.00", coins=(Coin("a:0", 1_000, 1_000),)),
+        buy("L2", "w", date(2025, 1, 20), 1_000, "30.00", coins=(Coin("b:0", 1_000, 1_000),)),
+        tx,
+    ]
+
+
+def test_a_consolidations_and_a_wallet_gifts_fee_basis_are_on_their_movement_293() -> None:
+    # A consolidation's fee takes L1's first 100 sats ($1.00), which stay with L1 on the change; a gift's
+    # outputs take the oldest sats first, so its fee is L2's last 100 ($3.00), whose basis isn't
+    # recovered. Either way the trail says where it went (ADR 0043)
+    (_, _, kept) = built(fee_events(gift=False), wallets=WALLETS).movements
+    assert kept.kind == "wallet_tx"
+    assert kept.fees == (FeeBasis("tx1", "L1", 100, D("1.00"), None, "L1", kept=True),)
+    (_, _, given) = built(fee_events(gift=True), wallets=WALLETS).movements
+    assert given.fees == (FeeBasis("g", "L2", 100, D("3.00"), None, None),)
+    assert [g.lot for g in given.gifts] == ["L1", "L2"]
+    # so the trail no longer lists them among what the engine doesn't record: only, where a gift lot's fee
+    # joins another lot, the gift lot's other basis (ADR 0043)
+    named = [line for line in NOT_RECORDED if "consolidation" in line or "wallet gift" in line]
+    assert len(named) == 1
+    assert named[0].endswith("for a consolidation's fee that joins another lot, the gift lot's other basis")

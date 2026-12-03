@@ -24,6 +24,8 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   ledger passes no other method).
 - **Holdings** as of a date are the lots the engine's run up to that date left (`ledger.run_upto`),
   blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
+  `holdings_today` takes the date from the injected clock in the run's time zone (the sell planner's
+  "today", PLAN §7).
 - **Income** rows name no source yet.
 - **The audit trail** (`audit_trail`) is the tax year's events with the lot movements the engine
   recorded for each, and the events whose choice went stale marked as taking FIFO, with the choice
@@ -54,6 +56,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Final, Literal, Protocol
+from zoneinfo import ZoneInfo
 
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
@@ -79,6 +82,9 @@ from coinacct.tax.engine import (
     Disposal,
     Event,
     LateIdentification,
+    LateOpening,
+    OpeningAllocation,
+    OpeningDiffers,
     Pick,
     Received,
     Transfer,
@@ -117,7 +123,10 @@ __all__ = [
     "Holdings",
     "IncomeSummary",
     "LateIdentification",
+    "LateOpening",
     "Movement",
+    "OpeningAllocation",
+    "OpeningDiffers",
     "Received",
     "Reorged",
     "ReorgedTx",
@@ -325,12 +334,14 @@ def _canonical(value: object) -> object:
     Every `Decimal` in the engine's input is a USD amount (sats are ints; no BTC amount is a Decimal),
     and storage gives each one in exact cents at
     one exponent: an event's `usd`, `fmv` and `missing_basis` are written as `str(signed_usd(...))`,
-    which quantizes to the cent and maps -0.00 to 0.00 (`storage.events._row`), and a stored row is read
+    which quantizes to the cent and maps -0.00 to 0.00 (`storage.events._row`; an opening allocation's
+    lots' `basis` and `loss_basis` as `str(usd(...))`, `_lot_row`), and a stored row is read
     back only if writing it again gives the same text (`storage.events._event`, T-408), so "10" or
     "-0.00" is refused as damage; `Decimal("10.00")` keeps exponent -2. The ledger passes them to the
-    engine unchanged (`ledger.engine_events`), so `str` serializes equal amounts alike. A `Decimal` not
-    in that form, two fractional digits and no negative zero, is refused rather than hashed apart from
-    an equal one (no format change for this: every amount it took before it takes the same way).
+    engine unchanged (`ledger.engine_events`; an opening lot's through `usd` again, `ledger._arrival`),
+    so `str` serializes equal amounts alike. A `Decimal` not in that form, two fractional digits and no
+    negative zero, is refused rather than hashed apart from an equal one (no format change for this:
+    every amount it took before it takes the same way).
     Bytes (a traced output's script) are lowercase hex."""
     if value is None or isinstance(value, bool | int | str):
         return value
@@ -500,8 +511,9 @@ def _checked_year(tax_year: object) -> int:
 class Reports:
     """The reports over the ledger's run of everything stored, for the API's report routes."""
 
-    def __init__(self, ledger: Ledger) -> None:
+    def __init__(self, ledger: Ledger, now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self._ledger = ledger
+        self._now = now  # an aware datetime: the clock "today" is read from
 
     def form_8949(self, tax_year: int) -> Report[Form8949]:
         year = _checked_year(tax_year)
@@ -552,6 +564,18 @@ class Reports:
                 run.inputs, named(run.result), named(run_upto(run, as_of)), as_of, blocking=blocking
             )
         )
+
+    def holdings_today(self) -> Report[Holdings]:
+        """The holdings on today's date in the time zone the run takes tax dates in (PLAN §7), from the
+        same snapshot: what a sale now would fall on, for the sell planner. The report names the date."""
+
+        def build(run: Run, blocking: list[object]) -> Holdings | Blocked:
+            today = self._now().astimezone(ZoneInfo(run.time_zone)).date()
+            return builders.holdings(
+                run.inputs, named(run.result), named(run_upto(run, today)), today, blocking=blocking
+            )
+
+        return self._report(build)
 
     def _report[T: _Ruled](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()

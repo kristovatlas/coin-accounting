@@ -190,7 +190,8 @@ def test_the_audit_trail_exports_as_json_the_routes_reply_and_as_csv(w: Exportin
         == w.get("/api/reports/audit-trail?year=2025").json()
     )
     as_csv = w.post("/api/exports/audit-trail/download", {"year": "2025"})
-    parts, pool, unrecorded, _, _ = _parts(as_csv.body.decode("utf-8"))
+    parts, differs, pool, unrecorded, _, _ = _parts(as_csv.body.decode("utf-8"))
+    assert len(differs) == 1  # no opening allocation, so only the header
     assert pool == [["pool_account", "pool_lot", "sats"]]  # no coin-traced wallet's lot is left over
     assert unrecorded == [["not_recorded"], *([line] for line in NOT_RECORDED)]
     rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
@@ -283,7 +284,7 @@ def test_the_audit_trail_csv_carries_what_the_json_trail_shows_t503(w: Exporting
     w.identify(sale, (c, 500))
     reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
     assert reply.status == 200, reply.body
-    parts, _, _, late, envelope = _parts(reply.body.decode("utf-8"))
+    parts, _, _, _, late, envelope = _parts(reply.body.decode("utf-8"))
     rows = {(r["event"], r["part"]): r for r in (dict(zip(parts[0], v, strict=True)) for v in parts[1:])}
     moved = rows[(str(deposit), "moved")]
     assert (moved["account"], moved["kind"], moved["leaving_kind"], moved["into"]) == (
@@ -560,6 +561,86 @@ def test_a_withdrawals_created_lot_names_its_account_in_the_csv_adr0009(w: Expor
     )
     moved = rows[(str(withdrawal), "moved")]
     assert (moved["into"], moved["part_account"]) == (f"{lot}@{withdrawal}", str(w.wallet))
+
+
+def test_the_audit_trail_csv_lists_an_opening_allocation_s_lots_adr0008(w: Exporting) -> None:
+    """An opening allocation's rows: each lot it replaced and each it made (`<id>@<n>`), with no row
+    for its stated method, user text the events list shows (T-702)."""
+    bought = w.add("buy", w.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    lots = [
+        {"sats": 600, "basis": "4.00", "acquired": "2020-06-01"},
+        {
+            "sats": 400,
+            "basis": "6.00",
+            "acquired": "2022-06-01",
+            "received": "2023-01-01",
+            "loss_basis": "5.00",
+        },
+    ]
+    method = "=HYPERLINK(1)"  # escaped, were it exported; it isn't
+    body = {"usd": "10.00", "method": method, "lots": lots}
+    opening = w.add("opening_allocation_2025", w.exchange, "2025-01-03T12:00:00Z", 1_000, **body)
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    assert "HYPERLINK" not in reply.body.decode("utf-8")
+    parts, *_ = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
+    assert [
+        (
+            r["kind"],
+            r["part"],
+            r["lot"],
+            r["sats"],
+            r["basis"],
+            r["acquired"],
+            r["loss_basis"],
+            r["loss_from"],
+        )
+        for r in rows
+        if r["event"] == str(opening)
+    ] == [
+        ("opening_allocation", "replaced", str(bought), "1000", "10.00", "2024-01-02", "", ""),
+        ("opening_allocation", "allocated", f"{opening}@1", "600", "4.00", "2020-06-01", "", ""),
+        (
+            "opening_allocation",
+            "allocated",
+            f"{opening}@2",
+            "400",
+            "6.00",
+            "2022-06-01",
+            "5.00",
+            "2023-01-01",
+        ),
+    ]
+
+
+def test_the_audit_trail_csv_carries_a_late_and_differing_opening_allocation_t508(w: Exporting) -> None:
+    """The warnings the JSON trail shows: a late allocation in the envelope, with when it was recorded on
+    its row, and the dates whose sats and basis differ from those replaced; a gift without a loss basis
+    has no `loss_from`, as the engine's lot."""
+    w.add("buy", w.exchange, "2024-01-02T12:00:00Z", 1_000, usd="10.00")
+    sale = w.add("sell", w.exchange, "2025-03-01T12:00:00Z", 400, usd="30.00")
+    lots = [{"sats": 1_000, "basis": "10.00", "acquired": "2022-06-01", "received": "2023-01-01"}]
+    body = {"usd": "10.00", "method": "by account", "lots": lots}
+    opening = w.add("opening_allocation_2025", w.exchange, "2025-03-02T12:00:00Z", 1_000, **body)
+    reply = w.post("/api/exports/audit-trail/download", {"year": "2025"})
+    assert reply.status == 200, reply.body
+    parts, differs, _, _, _, envelope = _parts(reply.body.decode("utf-8"))
+    rows = [dict(zip(parts[0], r, strict=True)) for r in parts[1:]]
+    head = [r for r in rows if r["event"] == str(opening)]
+    assert {r["recorded_at"] for r in head} == {"2025-03-02T12:00:00+00:00"}
+    (allocated,) = [r for r in head if r["part"] == "allocated"]
+    # no loss basis, so no `loss_from`; when the gift was received is its own column (its FIFO place)
+    assert (allocated["loss_basis"], allocated["loss_from"], allocated["received"]) == ("", "", "2023-01-01")
+    fields = [tuple(r) for r in envelope[1:]]
+    (late,) = [v for f, v in fields if f == "opening_late"]
+    assert late.startswith(f"event {opening}: recorded 2025-03-02T12:00:00+00:00, deadline 2025-03-01")
+    assert late.endswith(f"(event {sale})")
+    table = [dict(zip(differs[0], r, strict=True)) for r in differs[1:]]
+    assert {(r["differs_acquired"], r["allocated_sats"], r["replaced_sats"], r["gift"]) for r in table} == {
+        ("2022-06-01", "1000", "0", "yes"),
+        ("2024-01-02", "0", "1000", "no"),
+    }
 
 
 def test_a_csv_export_names_each_coin_tracing_record_entered_after_the_fact_adr0041(

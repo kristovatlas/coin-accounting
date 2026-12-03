@@ -33,6 +33,7 @@ import {
   isBlocked,
   type Late,
   type Movement,
+  type OpeningDiffers,
   type Part,
   type Pick,
   type Report,
@@ -76,6 +77,10 @@ const alternatives = (p: Part[]) => p.map(figures).join("; ");
 
 // A traced spend that can't run in chain order names the other event and the remedy (ADR 0046 §1).
 function untraced(event: number, reason: string, other?: number, otherTxid?: string): string {
+  // links that over-fill an output with earlier events' links, the first of them `other` (#534): the
+  // wrong link may be any of them
+  if (reason === "bad_link" && other !== undefined)
+    return `Event ${event} can't be traced: its links, with those of earlier events (the first of them event ${other}), claim more of an output than the output holds. One of these events' links is wrong: under Coin tracing, check every event linked to that output against the transaction, and correct the wrong link by removing it and adding the right one.`;
   if (reason === "chain_order" && other !== undefined)
     return `Event ${event} can't run in chain order: its transaction would run after event ${other}, which is recorded at or after its block time (or your override of it), or brings a coin it spends. Correct one of their timestamps, or unlink or correct event ${other}.`;
   if (reason === "chain_date" && other !== undefined)
@@ -92,6 +97,8 @@ function untraced(event: number, reason: string, other?: number, otherTxid?: str
     return `Event ${event} is recorded after its coin's block time, so it must run just before the coin, but that would change its order with transaction ${otherTxid}, which touches one of its accounts. Correct its timestamp (or a block-time override), or unlink it.`;
   if (reason === "arrival_date")
     return `Event ${event} is recorded after its coin's block time, on a later date, so it can't run before the coin as a linked arrival must. Correct its timestamp to the date of the coin's block (or the block-time override), or unlink it.`;
+  if (reason === "opening_allocation")
+    return `Event ${event} is a 2025 opening allocation in a coin-traced wallet, which the app doesn't support yet (ADR 0041 §5). Your coins there already carry their own basis: remove the allocation, or record the wallet's purchases and links instead.`;
   if (reason === "no_txid")
     return `Event ${event} spends from a coin-traced wallet but names no transaction. Remove the event and add it again with its transaction ID (events can't be edited yet).`;
   return `Event ${event} can't be traced: ${reason}` + (other !== undefined ? ` (with event ${other})` : "");
@@ -187,11 +194,20 @@ function receivedCoin(outpoint: string, reason: string): string {
   return `Coin ${outpoint} can't be traced: ${reason}.`;
 }
 
-// A received coin's placeholder lot: the wallet's pool fell short of it (ADR 0041 §4).
+// Allocations can't be edited, and a removal is refused while a choice of lots names their lots (ADR 0008 §6).
+const REDO = (event: string) =>
+  `Allocations can't be edited yet: clear any choice of lots naming ${event === "each" ? "their" : `event ${event}'s`} lots (such as ${event === "each" ? "<id>" : event}@1), remove it under Events, enter it again, then choose its lots again by the new id.`;
+
+// A placeholder lot: a received coin's, the wallet's pool fell short of it (ADR 0041 §4), or an opening
+// allocation's, for the sats it left out.
 function placeholder(lot: string): string | null {
   const m = /^rx(.+)@@placeholder$/.exec(lot);
-  return m
-    ? `Coin ${m[1]}, received before its wallet's tracking start, holds more than the wallet's unlinked lots cover. Link a purchase to it, or enter one.`
+  if (m)
+    return `Coin ${m[1]}, received before its wallet's tracking start, holds more than the wallet's unlinked lots cover. Link a purchase to it, or enter one.`;
+  // a 2025 opening allocation of fewer sats than its account held: the rest is left with no basis (ADR 0008 §6)
+  const o = /^(\d+)@@placeholder(@.*)?$/.exec(lot); // also once moved to another account
+  return o
+    ? `Event ${o[1]}, the 2025 opening allocation, allocates fewer sats than its account held at the start of 2025, so the rest has no basis. ${REDO(o[1])}`
     : null;
 }
 
@@ -219,10 +235,18 @@ function blocking(b: Blocking): string {
       return "txid" in b
         ? `Transaction ${b.txid}, which paid or spent coins of your wallets or is linked to a purchase or transfer, was reorganized out of the chain. A review of what was built on it isn't available yet (issue #359).`
         : `Event ${b.event}'s transaction was reorganized out of the chain. Review it.`;
+    case "opening_mismatch":
+      return `Event ${b.event}, the 2025 opening allocation, allocates ${btc(b.allocated)} BTC, but its account held ${btc(b.held)} BTC at the start of 2025. Correct the account's earlier events, or the allocation: ${REDO(String(b.event))}`;
+    case "opening_basis_added":
+      return `The 2025 opening allocations add basis: leaving out the acquisition dates whose replaced lots have an unknown basis, they allocate ${b.allocated} of basis against ${b.replaced} replaced, and ${b.allocated_loss_side} against ${b.replaced_loss_side} counting each gift's loss basis in place of its basis. At least one of these exceeds what was replaced; an allocation moves basis you hadn't used and adds none (Rev. Proc. 2024-28). Correct the allocations: ${REDO("each")}`;
     default: // a kind this view doesn't know yet still names itself, never an empty entry (T-507)
       return `Blocked: ${(b as { kind: string }).kind}.`;
   }
 }
+
+/** Whether a differing date involves a gift's loss basis, which then is shown on both sides. */
+const lossSide = (d: OpeningDiffers) =>
+  d.loss_from !== null || d.allocated_loss_basis !== "0.00" || d.replaced_loss_basis !== "0.00";
 
 function lateText(l: Late): string {
   const basis = l.replayed
@@ -549,6 +573,18 @@ function MovementEntry({ m }: { m: Movement }) {
   if (m.gifts.length > 0) lines.push(["Lots given", parts(m.gifts)]);
   if (m.moves.length > 0) lines.push(["Lots moved", m.moves.map((p) => `${p.lot} → ${p.into ?? ""}: ${figures(p)}${fee(p)}`).join("; ")]);
   if (m.draws.length > 0) lines.push(["Lots drawn from the pool", m.draws.map((d) => `${d.lot}: ${btc(d.sats)} BTC`).join("; ")]);
+  if (m.recorded_at !== undefined) lines.push(["Allocation made", m.recorded_at]);
+  if (m.replaced !== undefined && m.replaced.length > 0)
+    lines.push(["Lots replaced", m.replaced.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}${c.loss_basis !== null ? `, loss basis ${c.loss_basis} from ${c.loss_from ?? ""}` : ""}${c.always_long ? ", inherited" : ""}`).join("; ")]);
+  if (m.lots !== undefined && m.lots.length > 0)
+    lines.push(["Lots allocated", m.lots.map((l) => `${l.lot}: ${btc(l.sats)} BTC acquired ${l.acquired}, basis ${l.basis}${l.received !== null ? `, a gift received ${l.received}` : ""}${l.loss_basis !== null ? `, loss basis ${l.loss_basis}` : ""}${l.always_long ? ", inherited" : ""}`).join("; ")]);
+  if (m.fees.length > 0)
+    lines.push([
+      "Fee basis",
+      m.fees
+        .map((f) => `${f.lot}, ${btc(f.sats)} BTC, basis ${f.basis}${f.loss_basis !== null ? ` (loss basis ${f.loss_basis})` : ""}: ${f.onto === null ? "not recovered" : f.kept ? (f.onto === f.lot ? "stays with the lot" : `stays with the lot, split off as ${f.onto}`) : `joined ${f.onto}`}`)
+        .join("; "),
+    ]);
   if (m.created.length > 0) lines.push(["Lots created", m.created.map((c) => `${c.lot}: ${btc(c.sats)} BTC acquired ${c.acquired}, ${c.unknown_basis ? "unknown basis" : `basis ${c.basis}`}`).join("; ")]);
   return (
     <li className="audit-entry" data-event={m.event ?? m.outpoint ?? m.transaction}>
@@ -781,6 +817,37 @@ export function Reports({ session }: { session: string }) {
                       {r.pool.map((p) => (
                         <li key={`${p.account}:${p.lot}`}>
                           Account #{p.account}: lot {p.lot}, {btc(p.sats)} BTC
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {r.opening_late.map((w) => (
+                  <p key={`late-${w.event}`} className="report-warning audit-opening-late">
+                    Event {w.event}, the 2025 opening allocation, was made {w.recorded_at}, not before{" "}
+                    {w.first === null
+                      ? `the 2025 return's due date, April 15, 2026 (counted from when that day begins anywhere, ${w.deadline})`
+                      : `your first 2025 sale, disposition or transfer (${typeof w.first === "number" ? `event ${w.first}` : "outpoint" in w.first ? `coin ${w.first.outpoint}` : `transaction ${w.first.transaction}`}, ${w.deadline})`}
+                    . It is used all the same, but the IRS may not accept it (Rev. Proc. 2024-28 §5.02).
+                  </p>
+                ))}
+                {r.opening_differs.length > 0 && (
+                  <div className="report-warning audit-opening-differs">
+                    <p>
+                      The 2025 opening allocations move the basis you hadn&apos;t used, each unit keeping its acquisition
+                      date, so for each date they should allocate the sats and basis they replaced. These differ; the
+                      allocations are used all the same:
+                    </p>
+                    <ul>
+                      {r.opening_differs.map((d, i) => (
+                        <li key={`${d.acquired}:${i}`}>
+                          Acquired {d.acquired}
+                          {d.gift ? `, a gift received ${d.fifo ?? ""}` : ""}
+                          {d.always_long ? ", inherited" : ""}: allocated {btc(d.allocated_sats)} BTC, basis{" "}
+                          {d.allocated_basis}
+                          {lossSide(d) ? `, loss basis ${d.allocated_loss_basis}` : ""}; replaced {btc(d.replaced_sats)}{" "}
+                          BTC, {d.unknown ? "some of unknown basis" : `basis ${d.replaced_basis}`}
+                          {lossSide(d) && !d.unknown ? `, loss basis ${d.replaced_loss_basis}` : ""}
                         </li>
                       ))}
                     </ul>

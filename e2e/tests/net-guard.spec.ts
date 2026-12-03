@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
 
-import { GUARD_WRITE_FAILED, guardProblems } from "./app";
+import { GUARD_WRITE_FAILED, guardProblems, netFindings, type Started } from "./app";
 
 function workdirWith(log: string | null): string {
   const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-guard-"));
@@ -30,6 +30,44 @@ for (const [name, log, exitCode, expected] of cases) {
     const workdir = workdirWith(log);
     try {
       expect(guardProblems(workdir, exitCode)).toEqual(expected);
+    } finally {
+      rmSync(workdir, { recursive: true, force: true });
+    }
+  });
+}
+
+// netFindings, the check a spec makes while the app still runs (#511): only the workdir is read.
+function running(workdir: string): Started {
+  return { workdir } as Started;
+}
+
+test("netFindings: lists the findings of an armed log", () => {
+  const workdir = workdirWith("net_guard: armed\nsocket.connect to '203.0.113.7'\n");
+  try {
+    expect(netFindings(running(workdir))).toEqual(["socket.connect to '203.0.113.7'"]);
+    writeFileSync(join(workdir, "net-guard.log"), "net_guard: armed\n", { mode: 0o600 });
+    expect(netFindings(running(workdir))).toEqual([]);
+  } finally {
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+const throwing = [
+  ["no log", null, "the network guard left no log"],
+  ["a log that never armed", "socket.connect to '203.0.113.7'\n", "the network guard didn't arm"],
+] as const;
+for (const [name, log, message] of throwing) {
+  test(`netFindings: throws on ${name}`, () => {
+    const workdir = workdirWith(log);
+    try {
+      let thrown: unknown = null;
+      try {
+        netFindings(running(workdir));
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toBe(message); // the whole message, not a part of it
     } finally {
       rmSync(workdir, { recursive: true, force: true });
     }
