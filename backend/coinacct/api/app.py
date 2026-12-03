@@ -1453,7 +1453,7 @@ def _event(e: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per kind of 
 def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
     """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044, T-507), or why it is
     blocked: either way with the envelope (the app version, rule set, settings, input hash and its
-    format, and unsupported list)."""
+    format, unsupported list, and the unsupported situations the data suggests may apply)."""
     shown: dict[str, Any] = {
         "stale": [
             {"event": s.event, "method": s.method, "standing_order": s.standing_order, "warning": s.warning}
@@ -1492,6 +1492,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         "input_hash": out.input_hash,
         "input_hash_format": out.input_hash_format,
         "unsupported": list(out.unsupported),
+        "suggested": list(out.suggested),  # the unsupported situations the data suggests may apply
     }
     report = out.report
     if isinstance(report, report_service.Blocked):

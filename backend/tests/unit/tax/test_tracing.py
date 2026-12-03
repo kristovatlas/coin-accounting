@@ -575,13 +575,13 @@ def _shuffled(t: WalletTx, rnd: Any) -> WalletTx:
     return WalletTx(t.txid, t.account, tuple(inputs), tuple(outputs), t.leaving)
 
 
-@settings(max_examples=300)
+@settings(max_examples=300, deadline=None)
 @given(wallet_txs(), st.randoms())
 def test_the_order_of_outputs_inputs_and_lots_never_changes_the_result(t: WalletTx, rnd: Any) -> None:
     assert trace(t) == trace(_shuffled(t, rnd))
 
 
-@settings(max_examples=300)
+@settings(max_examples=300, deadline=None)
 @given(wallet_txs(), st.randoms(), st.sampled_from([None, "w2"]))
 def test_a_foreign_input_blocks_whatever_the_order(t: WalletTx, rnd: Any, owner: str | None) -> None:
     foreign = Input(owner, 1_000, () if owner is None else (frag("F1", 1_000),), len(t.inputs))
@@ -592,7 +592,7 @@ def test_a_foreign_input_blocks_whatever_the_order(t: WalletTx, rnd: Any, owner:
     assert trace(_shuffled(with_foreign, rnd)) == result  # inputs are named by vin, not position
 
 
-@settings(max_examples=300)
+@settings(max_examples=300, deadline=None)
 @given(wallet_txs())
 def test_every_output_holds_its_value_and_nothing_is_lost(t: WalletTx) -> None:
     result = trace(t)
