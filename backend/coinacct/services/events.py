@@ -20,7 +20,7 @@ from coinacct.services.graph import NotFound
 from coinacct.services.imports import ImportRefused, db_errors
 from coinacct.storage import accounts, events
 from coinacct.storage.db import Connection, transaction
-from coinacct.storage.events import Choice, Event, EventError, EventNotFound, Stored
+from coinacct.storage.events import Choice, Event, EventError, EventNotFound, OpeningPart, Stored
 
 
 def _now() -> str:
@@ -34,7 +34,7 @@ def _second_up(moment: datetime.datetime) -> datetime.datetime:
     return whole if whole == moment else whole + datetime.timedelta(seconds=1)
 
 
-__all__ = ["Choice", "Event", "Events", "Stored"]  # the value types the API builds and reads
+__all__ = ["Choice", "Event", "Events", "OpeningPart", "Stored"]  # the value types the API builds and reads
 
 
 class Events:
