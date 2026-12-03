@@ -70,6 +70,38 @@ function checkedCoSpend(value: unknown): HarnessCoSpend {
   return c as HarnessCoSpend;
 }
 
+/** A payment and a receipt, which the harness made (e2e/harness/payment.py, #611): the funding pays
+ * `payer_address` and `exchange_address` at outputs 0 and 1; `payment_txid` spends the payer's coin to
+ * the exchange (output 0) and `change_address` (output 1); `receipt_txid` spends the exchange's funded
+ * coin to `received_address` (output 0). */
+export type HarnessPayment = {
+  funding_txid: string;
+  payment_txid: string;
+  receipt_txid: string;
+  payer_address: string;
+  change_address: string;
+  received_address: string;
+  exchange_address: string;
+};
+
+/** The harness's payment chain, checked before a spec types it into the UI or a selector. */
+function checkedPayment(value: unknown): HarnessPayment {
+  const p = value as Partial<Record<keyof HarnessPayment, unknown>> | null;
+  const txids = p === null || typeof p !== "object" ? [] : [p.funding_txid, p.payment_txid, p.receipt_txid];
+  const addresses =
+    p === null || typeof p !== "object"
+      ? []
+      : [p.payer_address, p.change_address, p.received_address, p.exchange_address];
+  const ok =
+    txids.length === 3 &&
+    txids.every((t) => typeof t === "string" && TXID.test(t)) &&
+    new Set(txids).size === 3 &&
+    addresses.every((a) => typeof a === "string" && ADDRESS.test(a)) &&
+    new Set(addresses).size === 4;
+  if (!ok) throw new Error(`unexpected harness payment: ${JSON.stringify(value)}`);
+  return p as HarnessPayment;
+}
+
 export type Started = {
   proc: ChildProcessWithoutNullStreams;
   launchFile: string;
@@ -77,21 +109,34 @@ export type Started = {
   workdir: string;
   deposit?: HarnessDeposit;
   cospend?: HarnessCoSpend;
+  payment?: HarnessPayment;
 };
 
 /** The harness's regtest node mines its first 101 blocks to this public test address
- * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. With `withDeposit` or
- * `withCoSpend`, only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
+ * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. With `withDeposit`,
+ * `withCoSpend` or `withPayment`, only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
 export const MINED_TO = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
 
 /** `withDeposit`: the chain also holds a wallet's coin and its deposit to an exchange, with fixed block
  * times (`Started.deposit`, e2e/harness/deposit.py). `withCoSpend`: it holds three coins spent together
- * (`Started.cospend`, e2e/harness/cospend.py). At most one of them. */
-export async function startApp(options: { withDeposit?: boolean; withCoSpend?: boolean } = {}): Promise<Started> {
+ * (`Started.cospend`, e2e/harness/cospend.py). `withPayment`: a wallet's payment to an exchange with
+ * change, and the exchange's payment to the wallet (`Started.payment`, e2e/harness/payment.py). At most
+ * one of them. */
+export async function startApp(
+  options: { withDeposit?: boolean; withCoSpend?: boolean; withPayment?: boolean } = {},
+): Promise<Started> {
   if (!python) throw new Error("COINACCT_E2E_PYTHON is not set: run the E2E tests with `make e2e`");
-  if (options.withDeposit && options.withCoSpend) throw new Error("the harness makes one chain: a deposit or a co-spend");
+  if ([options.withDeposit, options.withCoSpend, options.withPayment].filter(Boolean).length > 1) {
+    throw new Error("the harness makes one chain: a deposit, a co-spend or a payment");
+  }
   const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-"));
-  const chain = options.withDeposit ? ["--with-deposit"] : options.withCoSpend ? ["--with-cospend"] : [];
+  const chain = options.withDeposit
+    ? ["--with-deposit"]
+    : options.withCoSpend
+      ? ["--with-cospend"]
+      : options.withPayment
+        ? ["--with-payment"]
+        : [];
   const args = ["-m", "harness.app_under_test", workdir, ...chain];
   const proc = spawn(python, args, {
     cwd: join(root, "e2e"),
@@ -114,11 +159,13 @@ export async function startApp(options: { withDeposit?: boolean; withCoSpend?: b
       error?: string;
       deposit?: unknown;
       cospend?: unknown;
+      payment?: unknown;
     };
     if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
     const deposit = options.withDeposit ? checkedDeposit(info.deposit) : undefined;
     const cospend = options.withCoSpend ? checkedCoSpend(info.cospend) : undefined;
-    return { proc, launchFile: info.launch_file, port: info.port, workdir, deposit, cospend };
+    const payment = options.withPayment ? checkedPayment(info.payment) : undefined;
+    return { proc, launchFile: info.launch_file, port: info.port, workdir, deposit, cospend, payment };
   } catch (error) {
     await stop({ proc, launchFile: "", port: 0, workdir }, false);
     throw error;

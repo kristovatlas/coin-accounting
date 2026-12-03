@@ -2,12 +2,14 @@
 and the real launcher against it, exactly as a user starts it but with `--no-browser`, under the
 network guard (`harness.net_guard`), which logs any non-loopback traffic to `<workdir>/net-guard.log`.
 
-Run as `python -m harness.app_under_test <workdir>` (with `e2e/` and `backend/` on PYTHONPATH). It
-prints one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `--with-deposit`,
-also `"deposit"`: a wallet's coin and its deposit to an exchange, on a chain with fixed block times, from
-`harness.deposit`; with `--with-cospend`, also `"cospend"`: a transaction spending a wallet's coin with
-two others, from `harness.cospend`), then waits until the launcher exits (the spec quits it through the
-UI) and exits with the launcher's status. On SIGTERM it stops the launcher and the node.
+Run as `python -m harness.app_under_test <workdir>` (with `e2e/` and `backend/` on PYTHONPATH). It prints
+one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `--with-deposit`, also
+`"deposit"`: a wallet's coin and its deposit to an exchange, on a chain with fixed block times, from
+`harness.deposit`; with `--with-cospend`, also `"cospend"`: a transaction spending a wallet's coin with two
+others, from `harness.cospend`; with `--with-payment`, also `"payment"`: a wallet's payment to an exchange
+with change, and the exchange's payment to the wallet, from `harness.payment`), then waits until the
+launcher exits (the spec quits it through the UI) and exits with the launcher's status. On SIGTERM it stops
+the launcher and the node.
 Synthetic regtest data only.
 """
 
@@ -23,6 +25,7 @@ from types import FrameType
 
 from harness.cospend import mine_with_cospend
 from harness.deposit import mine_with_deposit
+from harness.payment import mine_with_payment
 from harness.regtest import regtest_node
 
 E2E = Path(__file__).resolve().parents[1]
@@ -38,7 +41,7 @@ def announce(info: dict[str, object]) -> None:
     sys.stdout.flush()
 
 
-CHAINS = ("--with-deposit", "--with-cospend")  # the optional chain, at most one
+CHAINS = ("--with-deposit", "--with-cospend", "--with-payment")  # the optional chain, at most one
 
 
 def main(workdir: Path, *, chain: str | None = None) -> int:
@@ -50,6 +53,7 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
     with regtest_node(workdir / "regtest") as node:
         deposit = mine_with_deposit(node) if chain == "--with-deposit" else None
         cospend = mine_with_cospend(node) if chain == "--with-cospend" else None
+        payment = mine_with_payment(node) if chain == "--with-payment" else None
         if chain is None:
             node.mine(101)
         config = data / "config.toml"
@@ -113,11 +117,21 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
                 "tagged_address": cospend.tagged_address,
                 "unknown_address": cospend.unknown_address,
             }
+        if payment is not None:
+            info["payment"] = {
+                "funding_txid": payment.funding_txid,
+                "payment_txid": payment.payment_txid,
+                "receipt_txid": payment.receipt_txid,
+                "payer_address": payment.payer_address,
+                "change_address": payment.change_address,
+                "received_address": payment.received_address,
+                "exchange_address": payment.exchange_address,
+            }
         announce(info)
         return launcher.wait()
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[2:] not in ([], *([c] for c in CHAINS)):
-        sys.exit("usage: python -m harness.app_under_test <workdir> [--with-deposit | --with-cospend]")
+        sys.exit(f"usage: python -m harness.app_under_test <workdir> [{' | '.join(CHAINS)}]")
     sys.exit(main(Path(sys.argv[1]), chain=sys.argv[2] if len(sys.argv) > 2 else None))
