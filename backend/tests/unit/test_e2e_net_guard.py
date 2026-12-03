@@ -172,6 +172,9 @@ def _run_guard(tmp_path: Path, log: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 - fixed argv; this interpreter
         [sys.executable, "-m", "harness.net_guard", str(log), "--data-dir", "x"],
         env={"PYTHONPATH": f"{e2e}:{tmp_path / 'fake'}", "PYTHONDONTWRITEBYTECODE": "1"},
+        # `-m` puts the working directory first on the path: run from one with no `coinacct` in it,
+        # so the fake launcher is the one imported (a mutation run works inside backend/mutants)
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         check=False,
