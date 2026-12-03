@@ -74,6 +74,7 @@ export type TaxAccount = {
   entity_id: number | null;
   standing_method: "fifo" | "specific" | null;
   automatic: boolean;
+  issues_1099da: boolean;
 };
 export type WalletClient = { id: number; name: string; kind: string };
 export type Accounts = { online: boolean; entities: Entity[]; tax_accounts: TaxAccount[]; clients: WalletClient[] };
@@ -135,7 +136,15 @@ export const addTaxAccount = (
   kind: TaxAccount["kind"],
   entityId?: number,
   automatic = true, // ADR 0021 §1: the standing method selects its lots; false: the user chooses them
-) => call<{ id: number }>(session, "POST", "/api/tax-accounts", { name, kind, entity_id: entityId ?? null, automatic });
+  issues1099da = false, // PLAN §2, ADR 0011: a custodial account whose exchange issues Form 1099-DA
+) =>
+  call<{ id: number }>(session, "POST", "/api/tax-accounts", {
+    name,
+    kind,
+    entity_id: entityId ?? null,
+    automatic,
+    issues_1099da: issues1099da,
+  });
 
 export const addClient = (session: string, name: string, kind: string) =>
   call<{ id: number }>(session, "POST", "/api/clients", { name, kind });
@@ -499,6 +508,8 @@ export type Envelope = {
   input_hash: string;
   input_hash_format: number;
   unsupported: string[];
+  /** The unsupported situations the data suggests may apply (T-507): fixed text from the app. */
+  suggested: string[];
   /** The stated tax positions (PLAN §8), ADR 0040's among them: on a blocked report too (PLAN M7). */
   positions: string[];
 };
