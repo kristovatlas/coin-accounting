@@ -9,12 +9,15 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
+import pytest
+
 from coinacct.tax.engine import (
     Acquisition,
     Coin,
     CoinLot,
     Disposal,
     Drawn,
+    EngineError,
     Event,
     OpeningLot,
     OpeningMismatch,
@@ -436,6 +439,40 @@ def _split_twins_then(*later: Event) -> list[Event]:
         ),
         *later,
     ]
+
+
+@pytest.mark.parametrize("txid", ["tx", "r"])
+def test_a_wallet_tx_reusing_the_txid_of_coins_that_arrived_is_refused(txid: str) -> None:
+    """A wallet transaction's txid commits to the coins it spends, so no other transaction makes its
+    outpoints: a second one naming tx:0 (made by t) or r:0 (received) is refused rather than overwriting
+    those coins' records, spent or not."""
+    again = WalletTx(
+        "t2",
+        "w",
+        date(2024, 6, 1),
+        at(6, 1),
+        txid,
+        (Spent("tx:1", 350, "w"),),
+        (Output(0, 350, CHANGE, account="w", kind="self_custody"),),
+    )
+    with pytest.raises(EngineError, match=f"wallet tx 't2': txid {txid} names outpoints known already"):
+        run(_split_twins_then(again), wallets=WALLETS)
+
+
+def test_a_wallet_tx_making_a_coin_a_link_named_first_is_refused() -> None:
+    """A coin only a link made (tx:0, wholly linked, so no receipt) is known too: the wallet transaction
+    making it again is refused rather than overwriting the linked lot's record."""
+    first = Acquisition("A0", "w", date(2023, 12, 1), "buy", 350, D("3.50"), coins=(Coin("tx:0", 350, 350),))
+    with pytest.raises(EngineError, match="wallet tx 't': txid tx names outpoints known already"):
+        run([first, *_split_twins_then()], wallets=WALLETS)
+
+
+def test_a_receipt_of_a_coin_a_wallet_tx_made_is_refused() -> None:
+    """The other order: a coin received from outside that a wallet transaction already made (tx:0, unspent)
+    is refused rather than reordering the coins the opening fills."""
+    again = received("r2", "tx:0", 350, 6, 1)
+    with pytest.raises(EngineError, match="received coin 'r2': tx:0 has arrived already"):
+        run(_split_twins_then(again), wallets=WALLETS)
 
 
 def test_a_split_twin_s_survivor_still_blocks_after_the_other_is_spent() -> None:

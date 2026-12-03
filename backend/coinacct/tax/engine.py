@@ -1433,8 +1433,9 @@ class _Engine:
             raise EngineError(f"received coin {r.id!r}: {r.account!r} isn't a coin-traced wallet")
         if not isinstance(r.outpoint, str) or ":" not in r.outpoint:
             raise EngineError(f"received coin {r.id!r}: it names its outpoint (txid:vout)")
-        if r.outpoint in self._received:
-            raise EngineError(f"received coin {r.id!r}: {r.outpoint} was received already")
+        if r.outpoint in self._received or r.outpoint in self._arrived:  # or a wallet tx made it (T-208)
+            how = "was received" if r.outpoint in self._received else "has arrived"
+            raise EngineError(f"received coin {r.id!r}: {r.outpoint} {how} already")
         self._received.add(r.outpoint)
         if self._values.setdefault(r.outpoint, r.value) != r.value:
             raise EngineError(f"received coin {r.id!r}: its links gave {r.outpoint} another value")
@@ -1650,6 +1651,10 @@ class _Engine:
             self._fees.append(FeeBasis(tx, pick.lot, pick.sats, moved, joined, rest.lot.id))
 
     def _apply_traced(self, c: WalletTx, leaving: Disposal | Transfer | None, traced: tracing.Traced) -> None:
+        # A wallet transaction is never a coinbase, and its txid commits to the coins it spends, which are
+        # spent once: no other transaction makes its outpoints, and no link or receipt named them (T-208)
+        if any(f"{c.txid}:{o.vout}" in self._values for o in c.outputs):
+            raise EngineError(f"wallet tx {c.id!r}: txid {c.txid} names outpoints known already")
         self._spent.update(i.outpoint for i in c.inputs)
         held = self._coins[c.account]
         drawn_in = self._spend_unlinked(c)
