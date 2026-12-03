@@ -1650,6 +1650,8 @@ class _Engine:
             self._fees.append(FeeBasis(tx, pick.lot, pick.sats, moved, joined, rest.lot.id))
 
     def _apply_traced(self, c: WalletTx, leaving: Disposal | Transfer | None, traced: tracing.Traced) -> None:
+        if any(f"{c.txid}:{o.vout}" in self._arrived for o in c.outputs):  # BIP30: a txid never repeats
+            raise EngineError(f"wallet tx {c.id!r}: txid {c.txid} names coins that have arrived already")
         self._spent.update(i.outpoint for i in c.inputs)
         held = self._coins[c.account]
         drawn_in = self._spend_unlinked(c)

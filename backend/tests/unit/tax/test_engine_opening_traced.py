@@ -9,12 +9,15 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
+import pytest
+
 from coinacct.tax.engine import (
     Acquisition,
     Coin,
     CoinLot,
     Disposal,
     Drawn,
+    EngineError,
     Event,
     OpeningLot,
     OpeningMismatch,
@@ -436,6 +439,23 @@ def _split_twins_then(*later: Event) -> list[Event]:
         ),
         *later,
     ]
+
+
+@pytest.mark.parametrize("txid", ["tx", "r"])
+def test_a_wallet_tx_reusing_the_txid_of_coins_that_arrived_is_refused(txid: str) -> None:
+    """BIP30: a txid never repeats, so a second transaction naming tx:0 (made by t) or r:0 (received) is
+    refused rather than overwriting those coins' records, spent or not."""
+    again = WalletTx(
+        "t2",
+        "w",
+        date(2024, 6, 1),
+        at(6, 1),
+        txid,
+        (Spent("tx:1", 350, "w"),),
+        (Output(0, 350, CHANGE, account="w", kind="self_custody"),),
+    )
+    with pytest.raises(EngineError, match=f"wallet tx 't2': txid {txid} names coins that have arrived"):
+        run(_split_twins_then(again), wallets=WALLETS)
 
 
 def test_a_split_twin_s_survivor_still_blocks_after_the_other_is_spent() -> None:
