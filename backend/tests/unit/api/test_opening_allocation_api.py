@@ -348,4 +348,4 @@ def test_an_allocation_that_would_split_identical_outputs_blocks_every_report_ad
     for route in ROUTES:
         reply = world.get(route)
         assert reply.status == 200, (route, reply.body)
-        assert reply.json()["blocked"] == [block], route  # only this: the chain data and the rest are read as meant
+        assert reply.json()["blocked"] == [block], route  # only this block
