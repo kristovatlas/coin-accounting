@@ -136,6 +136,30 @@ function checkedCluster(value: unknown): HarnessCluster {
   return c as HarnessCluster;
 }
 
+/** An unconfirmed co-spend, which the harness made (e2e/harness/unconfirmed.py, #611): the funding pays
+ * `wallet_address` (output 0) and `unknown_address` (1), confirmed; `cospend_txid` spends both and stays
+ * in the node's mempool. */
+export type HarnessUnconfirmed = {
+  funding_txid: string;
+  cospend_txid: string;
+  wallet_address: string;
+  unknown_address: string;
+};
+
+/** The harness's unconfirmed chain, checked before a spec types it into the UI or a selector. */
+function checkedUnconfirmed(value: unknown): HarnessUnconfirmed {
+  const u = value as Partial<Record<keyof HarnessUnconfirmed, unknown>> | null;
+  const ok =
+    u !== null &&
+    typeof u === "object" &&
+    [u.funding_txid, u.cospend_txid].every((t) => typeof t === "string" && TXID.test(t)) &&
+    u.funding_txid !== u.cospend_txid &&
+    [u.wallet_address, u.unknown_address].every((a) => typeof a === "string" && ADDRESS.test(a)) &&
+    u.wallet_address !== u.unknown_address;
+  if (!ok) throw new Error(`unexpected harness unconfirmed chain: ${JSON.stringify(value)}`);
+  return u as HarnessUnconfirmed;
+}
+
 export type Started = {
   proc: ChildProcessWithoutNullStreams;
   launchFile: string;
@@ -145,25 +169,42 @@ export type Started = {
   cospend?: HarnessCoSpend;
   payment?: HarnessPayment;
   cluster?: HarnessCluster;
+  unconfirmed?: HarnessUnconfirmed;
 };
 
 /** The harness's regtest node mines its first 101 blocks to this public test address
  * (P2WSH(OP_TRUE), e2e/harness/regtest.py): 101 coinbase outputs of 50 BTC each. With `withDeposit`,
- * `withCoSpend`, `withPayment` or `withCluster`, only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
+ * `withCoSpend`, `withPayment`, `withCluster` or `withUnconfirmed`, only blocks 2 to 101 (block 1 and every block after 101 pay a script no spec imports). */
 export const MINED_TO = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
 
 /** `withDeposit`: the chain also holds a wallet's coin and its deposit to an exchange, with fixed block
  * times (`Started.deposit`, e2e/harness/deposit.py). `withCoSpend`: it holds three coins spent together
  * (`Started.cospend`, e2e/harness/cospend.py). `withPayment`: a wallet's payment to an exchange with
  * change, and the exchange's payment to the wallet (`Started.payment`, e2e/harness/payment.py).
- * `withCluster`: a common-input cluster and a likely mix (`Started.cluster`, e2e/harness/cluster.py). At
- * most one of them. */
+ * `withCluster`: a common-input cluster and a likely mix (`Started.cluster`, e2e/harness/cluster.py).
+ * `withUnconfirmed`: a co-spend left in the mempool (`Started.unconfirmed`, e2e/harness/unconfirmed.py).
+ * At most one of them. */
 export async function startApp(
-  options: { withDeposit?: boolean; withCoSpend?: boolean; withPayment?: boolean; withCluster?: boolean } = {},
+  options: {
+    withDeposit?: boolean;
+    withCoSpend?: boolean;
+    withPayment?: boolean;
+    withCluster?: boolean;
+    withUnconfirmed?: boolean;
+  } = {},
 ): Promise<Started> {
   if (!python) throw new Error("COINACCT_E2E_PYTHON is not set: run the E2E tests with `make e2e`");
-  if ([options.withDeposit, options.withCoSpend, options.withPayment, options.withCluster].filter(Boolean).length > 1) {
-    throw new Error("the harness makes one chain: a deposit, a co-spend, a payment or a cluster");
+  const chains = [
+    options.withDeposit,
+    options.withCoSpend,
+    options.withPayment,
+    options.withCluster,
+    options.withUnconfirmed,
+  ];
+  if (chains.filter(Boolean).length > 1) {
+    throw new Error(
+      "the harness makes one chain: a deposit, a co-spend, a payment, a cluster or an unconfirmed co-spend",
+    );
   }
   const workdir = mkdtempSync(join(tmpdir(), "coinacct-e2e-"));
   const chain = options.withDeposit
@@ -174,7 +215,9 @@ export async function startApp(
         ? ["--with-payment"]
         : options.withCluster
           ? ["--with-cluster"]
-          : [];
+          : options.withUnconfirmed
+            ? ["--with-unconfirmed"]
+            : [];
   const args = ["-m", "harness.app_under_test", workdir, ...chain];
   const proc = spawn(python, args, {
     cwd: join(root, "e2e"),
@@ -199,13 +242,25 @@ export async function startApp(
       cospend?: unknown;
       payment?: unknown;
       cluster?: unknown;
+      unconfirmed?: unknown;
     };
     if (!info.launch_file || !info.port) throw new Error(info.error ?? `unexpected harness output: ${line}`);
     const deposit = options.withDeposit ? checkedDeposit(info.deposit) : undefined;
     const cospend = options.withCoSpend ? checkedCoSpend(info.cospend) : undefined;
     const payment = options.withPayment ? checkedPayment(info.payment) : undefined;
     const cluster = options.withCluster ? checkedCluster(info.cluster) : undefined;
-    return { proc, launchFile: info.launch_file, port: info.port, workdir, deposit, cospend, payment, cluster };
+    const unconfirmed = options.withUnconfirmed ? checkedUnconfirmed(info.unconfirmed) : undefined;
+    return {
+      proc,
+      launchFile: info.launch_file,
+      port: info.port,
+      workdir,
+      deposit,
+      cospend,
+      payment,
+      cluster,
+      unconfirmed,
+    };
   } catch (error) {
     await stop({ proc, launchFile: "", port: 0, workdir }, false);
     throw error;

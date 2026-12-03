@@ -8,9 +8,10 @@ one JSON line, `{"launch_file": "...", "port": N}`, once the app serves (with `-
 `harness.deposit`; with `--with-cospend`, also `"cospend"`: a transaction spending a wallet's coin with two
 others, from `harness.cospend`; with `--with-payment`, also `"payment"`: a wallet's payment to an exchange
 with change, and the exchange's payment to the wallet, from `harness.payment`; with `--with-cluster`, also
-`"cluster"`: a common-input cluster and a likely mix, from `harness.cluster`), then waits until the launcher
-exits (the spec quits it through the UI) and exits with the launcher's status. On SIGTERM it stops the
-launcher and the node.
+`"cluster"`: a common-input cluster and a likely mix, from `harness.cluster`; with `--with-unconfirmed`,
+also `"unconfirmed"`: a co-spend of a wallet's coin left in the mempool, from `harness.unconfirmed`), then
+waits until the launcher exits (the spec quits it through the UI) and exits with the launcher's status. On
+SIGTERM it stops the launcher and the node.
 Synthetic regtest data only.
 """
 
@@ -29,6 +30,7 @@ from harness.cospend import mine_with_cospend
 from harness.deposit import mine_with_deposit
 from harness.payment import mine_with_payment
 from harness.regtest import regtest_node
+from harness.unconfirmed import mine_with_unconfirmed
 
 E2E = Path(__file__).resolve().parents[1]
 BACKEND = E2E.parent / "backend"
@@ -48,6 +50,7 @@ CHAINS = (
     "--with-cospend",
     "--with-payment",
     "--with-cluster",
+    "--with-unconfirmed",
 )  # the optional chain, at most one
 
 
@@ -62,6 +65,7 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
         cospend = mine_with_cospend(node) if chain == "--with-cospend" else None
         payment = mine_with_payment(node) if chain == "--with-payment" else None
         cluster = mine_with_cluster(node) if chain == "--with-cluster" else None
+        unconfirmed = mine_with_unconfirmed(node) if chain == "--with-unconfirmed" else None
         if chain is None:
             node.mine(101)
         config = data / "config.toml"
@@ -145,6 +149,13 @@ def main(workdir: Path, *, chain: str | None = None) -> int:
                 "b_address": cluster.b_address,
                 "d_address": cluster.d_address,
                 "exchange_address": cluster.exchange_address,
+            }
+        if unconfirmed is not None:
+            info["unconfirmed"] = {
+                "funding_txid": unconfirmed.funding_txid,
+                "cospend_txid": unconfirmed.cospend_txid,
+                "wallet_address": unconfirmed.wallet_address,
+                "unknown_address": unconfirmed.unknown_address,
             }
         announce(info)
         return launcher.wait()
