@@ -34,7 +34,7 @@ async function api(page: Page, method: "GET" | "POST", path: string, body?: obje
 test("a coin-traced wallet's opening allocation replaces its drawn coins' lots and keeps the linked one", async ({
   page,
 }) => {
-  test.setTimeout(240_000); // the scans and the reports' waits below, on top of start-up
+  test.setTimeout(480_000); // above the four retry windows below (60 + 90 + 90 + 60 s), start-up and the UI steps
   const violations = await watchCsp(page);
   const app = await startApp({ withDeposit: true }); // blocks 2 to 101 at fixed times in December 2024
   try {
