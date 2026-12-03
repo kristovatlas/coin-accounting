@@ -345,7 +345,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
    - **M0.2 toolchain and dependencies:**
      - install the toolchain, and confirm each tool setting marked "verify at setup"
      - `make propose-*` for each approved dependency; Socket review; human approval; `make bootstrap`
-     - the lockfile policy check, `make audit`, zizmor/actionlint, and the signature checks for Node and `bitcoind`
+     - the lockfile policy check, `make audit`, zizmor/actionlint, and the signature checks for Node and `bitcoind` (deferred past v1: ADR 0051, #15)
    - **M0.3 app skeleton:**
      - the launcher (hardening, storage checks, bootstrap file) and the FastAPI app (Host check, bearer session, CSP)
      - the RPC client with node checks (pruned, chain, version, indexes, canary)
