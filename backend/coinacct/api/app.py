@@ -23,8 +23,10 @@ Routes:
   the security layer's body limit, before any of this runs.
 - Events (bearer; PLAN §2, §7, T-408, T-508), through `services.events.Events`: `GET /api/events`
   (every event with its choice of lots), `POST /api/events` (add), `/api/events/update`,
-  `/api/events/remove` and `/api/events/identify` (when, from the app's clock). An unknown event is
-  404, a refusal 422 with a fixed message, a busy DB 503.
+  `/api/events/remove` and `/api/events/identify` (when, from the app's clock). The 2025 opening
+  allocation (ADR 0008 §6) is an event of its own kind, with the method the user states and its lots,
+  each listed with its engine id (`<id>@<n>`) for a choice. An unknown event is 404, a refusal 422 with
+  a fixed message, a busy DB 503.
 - Coin tracing (bearer; ADR 0041 §1, §4, T-105, T-408), through `services.tracing.Tracing`:
   `GET /api/tracking-starts` (every self-custody account's), `POST /api/tracking-starts` (set or
   replace one) and `/api/tracking-starts/clear`; `GET /api/events/links?event_id=N` (an event's links
@@ -33,12 +35,12 @@ Routes:
   set or cleared, is a 422 refusal, as is any other, with a fixed message that never repeats the input
   (T-403); a busy DB 503. A SQLite error is never a 500: busy is 503, anything else a fixed 422.
 - Ledger (bearer; PLAN §7, ADR 0021 §1, T-507, T-508), through `services.ledger.Ledger`:
-  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and
-  each move's, the lots held, the late choices with the standing method's figures, what blocks a
-  report (the ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which
-  stored choices weren't used (automatic mode's, stale ones, to warn about, and wallet spends', whose
-  coins identify the lots). A refusal is a 422 with a fixed message naming at most the event's id, a
-  busy DB 503.
+  `GET /api/ledger`, the lot engine's run of every stored event: each disposal's lots, each gift's and each
+  move's, the lots held, the late choices with the standing method's figures, what blocks a report (the
+  ledger's own checks of coin-traced wallets' chain data included, ADR 0041), and which stored choices weren't
+  used (automatic mode's, stale ones, to warn about, and wallet spends', whose coins identify the lots, unless
+  the engine blocks the spend: then FIFO's, provisionally). A refusal is a 422 with a fixed message naming at
+  most the event's id, a busy DB 503.
 - Report exports (bearer; PLAN §8, M7, ADR 0045, T-702, T-108), through `services.exports`: `POST
   /api/exports/<report>` with `{"year": "YYYY"}` (or `{"as_of": "YYYY-MM-DD"}` for holdings) and
   `"format": "csv"` (any report) or `"json"` (the audit trail) writes the report under
@@ -51,7 +53,9 @@ Routes:
   `services.reports.Reports`, each from one ledger run: `GET /api/reports/8949?year=YYYY` (Form 8949's
   rows and box totals), `/api/reports/income?year=YYYY`, `/api/reports/summary?year=YYYY` (realized
   short- and long-term totals), `/api/reports/holdings?as_of=YYYY-MM-DD` (the lots held on that
-  date, without a price) and `/api/reports/audit-trail?year=YYYY` (the year's events in the engine's
+  date, or `as_of=today` in the time zone tax dates are taken in, without a price, and each traced
+  coin's lots with their share of the basis: `coins`) and `/api/reports/audit-trail?year=YYYY` (the
+  year's events in the engine's
   order, each with its lot movements: allocations and fee carries, gifts, moved parts, a created lot,
   how its lots were chosen (FIFO by the account's standing order or by default), whether late, stale
   (with the dropped choice) or set aside by automatic mode, and its txid; and what the engine doesn't
@@ -98,9 +102,10 @@ Routes:
   like a CoinJoin, which count as mixing (`detected_mixes`); the owned scripts not scanned through `as_of`
   (`incomplete`) and whether the whole plan is (`complete`); withdrawals that match no output, and
   those naming no transaction; the user's holding overrides (`overrides`) and the links their removals
-  kept off (`suppressed`, T-511); and the fields it doesn't have yet (`not_yet`: basis and holding
-  period, #293). `POST /api/tags/doxx-override` stores the user's answer whether an identity-knowing
-  owner can link one of their coins (`present`), withdrawing a holding one with the other answer;
+  kept off (`suppressed`, T-511). Each coin's basis and holding period come from the holdings report's
+  `coins`, which the sell planner view joins by outpoint. `POST /api/tags/doxx-override` stores the
+  user's answer whether an identity-knowing owner can link one of their coins (`present`), withdrawing a
+  holding one with the other answer;
   `POST /api/tags/doxx-override/withdraw` undoes one (ADR 0010: manual overrides persist; T-408: each
   is logged).
   `GET /api/block-times` lists the user's block time overrides that hold; `POST /api/block-times` sets
@@ -709,6 +714,25 @@ def _iso_moment(value: object) -> object:
     return value
 
 
+class OpeningLotBody(Strict):
+    """A lot of a 2025 opening allocation: its sats, basis and date; an inheritance's `always_long`; a
+    gift's `received` date, and its `loss_basis` where the FMV at the gift was below the donor's basis."""
+
+    sats: int = Field(strict=True, ge=1, le=MAX_SATS)
+    basis: USD
+    acquired: Annotated[date, BeforeValidator(_iso_date)]
+    always_long: bool = Field(default=False, strict=True)
+    received: Annotated[date, BeforeValidator(_iso_date)] | None = None
+    loss_basis: USD | None = None
+
+    def part(self) -> event_service.OpeningPart:
+        loss = None if self.loss_basis is None else Decimal(self.loss_basis)
+        basis = Decimal(self.basis)
+        return event_service.OpeningPart(
+            self.sats, basis, self.acquired, self.always_long, self.received, loss
+        )
+
+
 class EventBody(Strict):
     kind: Literal[
         "buy",
@@ -722,6 +746,7 @@ class EventBody(Strict):
         "sell",
         "spend",
         "gift_out",
+        "opening_allocation_2025",
     ]
     account: RowId
     to: RowId | None = None
@@ -737,6 +762,9 @@ class EventBody(Strict):
     missing_basis: USD | None = None
     missing_acquired: Annotated[date, BeforeValidator(_iso_date)] | None = None
     note: str | None = Field(default=None, min_length=1, max_length=2000)
+    # the 2025 opening allocation's (ADR 0008 §6): the method the user states, and its lots
+    method: str | None = Field(default=None, min_length=1, max_length=500)
+    lots: list[OpeningLotBody] = Field(default_factory=list, max_length=1000)
 
     def event(self) -> event_service.Event:
         def money(v: str | None) -> Decimal | None:
@@ -758,6 +786,8 @@ class EventBody(Strict):
             money(self.missing_basis),
             self.missing_acquired,
             self.note,
+            self.method,
+            tuple(p.part() for p in self.lots),
         )
 
 
@@ -804,6 +834,19 @@ def _event_json(
         "missing_basis": None if e.missing_basis is None else str(e.missing_basis),
         "missing_acquired": None if e.missing_acquired is None else e.missing_acquired.isoformat(),
         "note": e.note,
+        "method": e.method,  # an opening allocation's stated method: user text, shown as text (T-403)
+        "lots": [
+            {
+                "lot": f"{stored.id}@{n}",  # its engine id, for a choice
+                "sats": p.sats,
+                "basis": str(p.basis),
+                "acquired": p.acquired.isoformat(),
+                "always_long": p.always_long,
+                "received": None if p.received is None else p.received.isoformat(),
+                "loss_basis": None if p.loss_basis is None else str(p.loss_basis),
+            }
+            for n, p in enumerate(e.lots, start=1)
+        ],
         "choices": [{"lot": c.lot, "sats": c.sats} for c in choices],
         "identified_at": None if chosen_at is None else chosen_at.isoformat(),
     }
@@ -997,7 +1040,8 @@ def _untraced(item: Any) -> dict[str, Any]:
     """A coin-tracing block (ADR 0041, ADR 0046): the ledger's own checks', or the engine's."""
     if isinstance(item, ledger_service.Unchecked):  # the ledger's own checks of the chain data (ADR 0041)
         found: dict[str, object] = {"kind": "untraced", "event": item.event, "reason": item.reason}
-        if item.other is not None:  # a chain-order block names the other stored event (ADR 0046 §1)
+        # the other stored event a chain-order block (ADR 0046 §1) or an over-filling `bad_link` (#534) names
+        if item.other is not None:
             found["other"] = item.other
         if item.other_txid is not None:  # or a date block the received transaction that pushed it
             found["other_txid"] = item.other_txid
@@ -1028,10 +1072,13 @@ def _untraced(item: Any) -> dict[str, Any]:
             "reason": item.reason,
         }
     named = "account" if item.reason == "no_tracking_start" else "event"
-    return {"kind": "untraced", named: int(item.event), "reason": item.reason}
+    found = {"kind": "untraced", named: int(item.event), "reason": item.reason}
+    if item.outputs:  # an allocation's identical outputs, by outpoint (stored chain data, not free text)
+        found["outputs"] = list(item.outputs)
+    return found
 
 
-def _blocking(item: Any) -> dict[str, Any]:
+def _blocking(item: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per kind of item
     if isinstance(item, ledger_service.MissingLots):
         return {
             "kind": "missing_lots",
@@ -1049,8 +1096,23 @@ def _blocking(item: Any) -> dict[str, Any]:
         return {"kind": "reorged", "event": item.event}
     if isinstance(item, report_service.ReorgedTx):  # one no stored event names: its txid (T-506)
         return {"kind": "reorged", "txid": item.txid}
-    # the ledger passes no opening allocations, so the engine makes no other kind
-    raise TypeError("an unknown kind of blocking item")  # pragma: no cover
+    if isinstance(item, ledger_service.OpeningMismatch):  # more sats allocated than the account held
+        return {
+            "kind": "opening_mismatch",
+            "event": int(item.event),
+            "held": item.held,  # in a coin-traced wallet: the sats it could replace, the linked ones aside
+            "allocated": item.allocated,
+            "linked": item.linked,  # a coin-traced wallet's sats on linked coins, which it can't replace
+        }
+    if isinstance(item, ledger_service.OpeningBasisAdded):  # more basis allocated than replaced
+        return {
+            "kind": "opening_basis_added",
+            "allocated": _usd(item.allocated),
+            "replaced": _usd(item.replaced),
+            "allocated_loss_side": _usd(item.allocated_loss_side),
+            "replaced_loss_side": _usd(item.replaced_loss_side),
+        }
+    raise TypeError("an unknown kind of blocking item")  # pragma: no cover - the engine makes no other
 
 
 def _maybe_usd(amount: Decimal | None) -> str | None:
@@ -1085,7 +1147,11 @@ def _ledger_json(run: ledger_service.Run) -> dict[str, Any]:
     return {
         "automatic": list(run.automatic),
         "stale": list(run.stale),
-        "traced": list(run.traced),  # wallet spends whose stored choice wasn't used: the coins decide
+        # wallet spends whose stored choice wasn't used: the coins decide, unless the engine blocked the
+        # transaction (then it is in `blocking` too, and figured by FIFO provisionally); one the ledger's
+        # `unconfirmed` check, or `other_method` on a self-transfer into an untraced wallet, blocks is in
+        # `blocking` too, its lots still the coins' unless the engine blocks it as well (`Run.traced`)
+        "traced": list(run.traced),
         "allocations": [_part(a) for a in r.allocations],
         "gifts": [_part(g) for g in r.gifts],
         "moves": [_part(m) for m in r.moves],
@@ -1186,15 +1252,30 @@ def _report_body(report: Any) -> dict[str, Any]:
                 }
                 for h in report.rows
             ],
+            # each lot's part on each coin a coin-traced wallet holds: what a sale of the coin would take
+            # (ADR 0041), for the sell planner
+            "coins": [
+                {
+                    "outpoint": c.outpoint,
+                    "lot": c.lot,
+                    "sats": c.sats,
+                    "basis": _usd(c.basis),
+                    "loss_basis": _maybe_usd(c.loss_basis),
+                    "acquired": c.acquired.isoformat(),
+                    "long_term": c.long_term,
+                    "loss_long_term": c.loss_long_term,
+                }
+                for c in report.coins
+            ],
         }
     if isinstance(report, report_service.AuditTrail):
-        # the ledger passes no opening allocations yet (#293), so the engine makes no replaced lots or
-        # late or differing openings: fail closed if it does
-        if report.opening_late or report.opening_differs:
-            raise TypeError("an audit trail the API can't show yet")  # pragma: no cover
         return {
             "tax_year": report.tax_year,
             "movements": [_movement(m) for m in report.movements],
+            # the 2025 opening allocations' warnings (ADR 0008 §6): recorded after the deadline (T-508),
+            # and allocated sats and basis by date unlike the lots replaced
+            "opening_late": [_late_opening(w) for w in report.opening_late],
+            "opening_differs": [_opening_differs(d) for d in report.opening_differs],
             # a coin-traced wallet's lots on no coin at the end: probably a duplicate buy or an
             # unrecorded sale (ADR 0041 §4)
             "pool": [{"account": int(p.account), "lot": p.lot, "sats": p.sats} for p in report.pool],
@@ -1217,10 +1298,36 @@ def _stopped(stopped: str | None) -> int | dict[str, str] | None:
     )
 
 
+def _late_opening(w: report_service.LateOpening) -> dict[str, Any]:
+    """An opening allocation recorded late: when, its deadline, and the event that set it (None: the
+    2025 return's due date came first)."""
+    return {
+        "event": int(w.event),
+        "recorded_at": w.recorded_at.isoformat(),
+        "deadline": w.deadline.isoformat(),
+        "first": _stopped(w.first),
+    }
+
+
+def _opening_differs(d: report_service.OpeningDiffers) -> dict[str, Any]:
+    return {
+        "acquired": d.acquired.isoformat(),
+        "always_long": d.always_long,
+        "loss_from": None if d.loss_from is None else d.loss_from.isoformat(),
+        "allocated_sats": d.allocated_sats,
+        "allocated_basis": _usd(d.allocated_basis),
+        "allocated_loss_basis": _usd(d.allocated_loss_basis),
+        "replaced_sats": d.replaced_sats,
+        "replaced_basis": _usd(d.replaced_basis),
+        "replaced_loss_basis": _usd(d.replaced_loss_basis),
+        "unknown": d.unknown,  # a replaced lot's basis was unknown: only the sats are compared
+        "fifo": None if d.fifo is None else d.fifo.isoformat(),  # the date the lots reached the user
+        "gift": d.gift,
+    }
+
+
 def _movement(m: Any) -> dict[str, Any]:
     """An audit trail's event with its lot movements (PLAN §8, T-503)."""
-    if m.replaced:
-        raise TypeError("an audit trail the API can't show yet")  # pragma: no cover - as above
     return {
         "kind": m.kind,
         **_event(m.event),
@@ -1228,8 +1335,22 @@ def _movement(m: Any) -> dict[str, Any]:
         "gifts": [_part(g) for g in m.gifts],
         "moves": [_part(p) for p in m.moves],
         "created": [_lot(lot) for lot in m.created],  # a lot made for a withdrawal's unrecorded sats
+        "replaced": [_lot(lot) for lot in m.replaced],  # the lots an opening allocation replaced
         # a received coin's draws from its wallet's pool, onto that coin (ADR 0041 §4)
         "draws": [{"lot": d.lot, "sats": d.sats, "outpoint": d.outpoint} for d in m.draws],
+        # where a consolidation's or a wallet gift's fee basis went (ADR 0043): onto a lot (the fee's
+        # own where it stays with it), or null where it isn't recovered (a gift's, `FeeBasis`)
+        "fees": [
+            {
+                "lot": f.lot,
+                "sats": f.sats,
+                "basis": str(f.basis),
+                "loss_basis": None if f.loss_basis is None else str(f.loss_basis),
+                "onto": f.onto,
+                "kept": f.kept,
+            }
+            for f in m.fees
+        ],
         "method": m.method,
         "late": None if m.late is None else _late(m.late),
         "stale": m.stale,  # the user's choice went stale and FIFO was taken (ADR 0044)
@@ -1270,7 +1391,7 @@ def _pick(p: Any) -> dict[str, Any]:
     return {"lot": p.lot, "sats": p.sats}
 
 
-def _event(e: Any) -> dict[str, Any]:
+def _event(e: Any) -> dict[str, Any]:  # noqa: PLR0911 - one return per kind of event
     """An event as the engine took it: the ledger passes acquisitions, disposals and transfers, and a
     coin-traced wallet's spend as the transaction its txid names, shown as its leaving event with that
     txid and its kind (`leaving_kind`: a sale, spend, gift, deposit or self-transfer; ADR 0041 §2):
@@ -1297,9 +1418,25 @@ def _event(e: Any) -> dict[str, Any]:
             "donor_acquired": donor,
             "donor_always_long": e.donor_always_long,  # an inherited donor lot: always long-term (#241)
         }
+    if isinstance(e, report_service.OpeningAllocation):
+        # its lots as allocated (the engine's `<id>@<n>`), and when the user attests they made it; its
+        # stated method is user text the events list shows, not the trail (T-403, T-702)
+        return out | {
+            "recorded_at": e.recorded_at.isoformat(),
+            "lots": [
+                {
+                    "lot": f"{e.id}@{n}",
+                    "sats": p.sats,
+                    "basis": _usd(p.basis),
+                    "acquired": p.acquired.isoformat(),
+                    "always_long": p.always_long,
+                    "received": None if p.received is None else p.received.isoformat(),
+                    "loss_basis": _maybe_usd(p.loss_basis),
+                }
+                for n, p in enumerate(e.lots, start=1)
+            ],
+        }
     if not isinstance(e, report_service.Disposal | report_service.Transfer):
-        # fail closed on anything else: an opening allocation's stated method is user text the API
-        # doesn't promise to show (T-403), and an export must escape it (T-702)
         raise TypeError("an event the ledger doesn't pass")  # pragma: no cover
     out |= {
         "at": e.at.isoformat(),
@@ -1320,7 +1457,7 @@ def _event(e: Any) -> dict[str, Any]:
 def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
     """A report with what every report shows (PLAN §8, ADR 0040, ADR 0044, T-507), or why it is
     blocked: either way with the envelope (the app version, rule set, settings, input hash and its
-    format, and unsupported list)."""
+    format, unsupported list, and the unsupported situations the data suggests may apply)."""
     shown: dict[str, Any] = {
         "stale": [
             {"event": s.event, "method": s.method, "standing_order": s.standing_order, "warning": s.warning}
@@ -1359,6 +1496,7 @@ def _report_json(out: report_service.Report[Any]) -> dict[str, Any]:
         "input_hash": out.input_hash,
         "input_hash_format": out.input_hash_format,
         "unsupported": list(out.unsupported),
+        "suggested": list(out.suggested),  # the unsupported situations the data suggests may apply
     }
     report = out.report
     if isinstance(report, report_service.Blocked):
@@ -1397,6 +1535,9 @@ def _report_routes(app: FastAPI, reports: report_service.Reports, authenticated:
 
     @app.get("/api/reports/holdings", dependencies=authenticated)
     def holdings(as_of: Annotated[str, Query(max_length=16)]) -> dict[str, Any]:
+        # "today": the date in the time zone tax dates are taken in, which the report names (the planner)
+        if as_of == "today":
+            return _report_json(reports.holdings_today())
         return _report_json(reports.holdings(_as_of(as_of)))
 
 
@@ -1648,7 +1789,6 @@ def _plan_json(plan: doxx_service.Plan) -> dict[str, Any]:
         "incomplete": list(plan.incomplete),  # script hex, as the history routes name addresses
         "unmatched_events": list(plan.unmatched),
         "withdrawals_without_txid": list(plan.withdrawals_without_txid),
-        "not_yet": [{"field": name, "issue": 293} for name in doxx_service.NOT_YET],
     }
 
 

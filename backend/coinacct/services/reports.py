@@ -24,6 +24,8 @@ T-510): `tax.reports`' builders over one ledger run (`services.ledger.Ledger`) p
   ledger passes no other method).
 - **Holdings** as of a date are the lots the engine's run up to that date left (`ledger.run_upto`),
   blocked by anything that blocks the whole run, and without a price (no value or unrealized gain).
+  `holdings_today` takes the date from the injected clock in the run's time zone (the sell planner's
+  "today", PLAN §7).
 - **Income** rows name no source yet.
 - **The audit trail** (`audit_trail`) is the tax year's events with the lot movements the engine
   recorded for each, and the events whose choice went stale marked as taking FIFO, with the choice
@@ -54,6 +56,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Final, Literal, Protocol
+from zoneinfo import ZoneInfo
 
 from coinacct.domain.version import APP_VERSION
 from coinacct.services.imports import ImportRefused
@@ -79,6 +82,9 @@ from coinacct.tax.engine import (
     Disposal,
     Event,
     LateIdentification,
+    LateOpening,
+    OpeningAllocation,
+    OpeningDiffers,
     Pick,
     Received,
     Transfer,
@@ -117,7 +123,10 @@ __all__ = [
     "Holdings",
     "IncomeSummary",
     "LateIdentification",
+    "LateOpening",
     "Movement",
+    "OpeningAllocation",
+    "OpeningDiffers",
     "Received",
     "Reorged",
     "ReorgedTx",
@@ -189,6 +198,51 @@ UNSUPPORTED: Final[tuple[str, ...]] = (
     f"tax years outside {FIRST_YEAR} to {LAST_YEAR}, which have no rule set (tax/rules)",
 )
 
+# The forks and airdrops of bitcoin came in a wave: Bitcoin Cash split on 2017-08-01 (block 478558), Bitcoin
+# Gold on 2017-10-24 (block 491407), Bitcoin Diamond in November 2017, and others into early 2018, the last
+# widely credited being Bitcoin Private's snapshot (block 511346, 2018-02-28 17:57 UTC; a position: later
+# ones are left out). Bitcoin SV split from Bitcoin Cash in 2018, so its holders were Bitcoin Cash's. A tax
+# date is in the user's zone, where that moment can be 2018-03-01, so the window takes in that day too.
+LAST_FORK_DAY: Final = date(2018, 3, 1)
+FORK_SUGGESTED: Final = (
+    "Some of your bitcoin was acquired on or before 2018-03-01. If you still held it during the forks of "
+    "2017 and early 2018 (Bitcoin Cash on 2017-08-01, Bitcoin Gold on 2017-10-24, and others), you may have "
+    "received forked or airdropped coins, Bitcoin SV among them through Bitcoin Cash. They aren't "
+    "supported: any income from receiving them, and their sales, aren't in these reports."
+)
+GIFT_SUGGESTED: Final = (
+    "You received bitcoin as a gift that may have been worth more than the donor's basis. If the donor paid "
+    "gift tax on it, part of that tax may increase your basis under §1015(d), which isn't supported: these "
+    "reports add no gift-tax increase to any basis."
+)
+
+
+def suggested(run: Run) -> tuple[str, ...]:
+    """The unsupported situations the stored data suggests may apply (PLAN §7: "the UI warns if they seem to
+    apply"; T-507), as fixed text. Forked coins: when anything reached the user on or before
+    `LAST_FORK_DAY` (a purchase or other acquisition, a gift by the day it was received, a coin
+    received from outside, a 2025 opening lot by the day it reached the user, or a withdrawal's sats
+    with no lots, by the date the user gave them); whether it was still held then isn't checked, so
+    the text says "if". A gift-tax basis adjustment: when a gift was received that may have been worth
+    more than the donor's basis, the only case §1015(d)(6) gives an increase (a `gift_in` whose basis
+    or value is unknown, or whose value is above its basis; an opening lot received as a gift with no
+    loss basis, which it has only when the value was below the donor's basis). The opening-lot signals
+    take effect once opening allocations reach the run (#293). Lost or stolen coins and state taxes
+    leave nothing in the data to go by: a coin-traced wallet's coins leaving with no event block the
+    reports already (`unclassified_output`), and the unsupported list names both on every report."""
+    acquired = [e.on for e in run.inputs if isinstance(e, engine.Acquisition | engine.Received)]
+    lots = [lot for e in run.inputs if isinstance(e, engine.OpeningAllocation) for lot in e.lots]
+    acquired += [lot.received or lot.acquired for lot in lots]  # a gift's: when the user got it
+    acquired += [
+        e.missing_acquired for e in run.inputs if isinstance(e, engine.Transfer) and e.missing_acquired
+    ]
+    gift = any(
+        e.basis is None or e.fmv is None or e.fmv > e.basis
+        for e in run.inputs
+        if isinstance(e, engine.Acquisition) and e.kind == "gift_in"
+    ) or any(lot.received is not None and lot.loss_basis is None for lot in lots)
+    return (FORK_SUGGESTED,) * any(d <= LAST_FORK_DAY for d in acquired) + (GIFT_SUGGESTED,) * gift
+
 
 @dataclass(frozen=True, slots=True)
 class AccountSettings:
@@ -239,6 +293,8 @@ class Report[T]:
     unsupported: tuple[str, ...] = UNSUPPORTED
     # coin tracing records entered after the chain had settled what they change (ADR 0041 §5): marked
     after_the_fact: tuple[AfterTheFact, ...] = ()
+    # the unsupported situations the data suggests may apply (`suggested`; T-507)
+    suggested: tuple[str, ...] = ()
 
 
 class _Ruled(Protocol):
@@ -278,12 +334,14 @@ def _canonical(value: object) -> object:
     Every `Decimal` in the engine's input is a USD amount (sats are ints; no BTC amount is a Decimal),
     and storage gives each one in exact cents at
     one exponent: an event's `usd`, `fmv` and `missing_basis` are written as `str(signed_usd(...))`,
-    which quantizes to the cent and maps -0.00 to 0.00 (`storage.events._row`), and a stored row is read
+    which quantizes to the cent and maps -0.00 to 0.00 (`storage.events._row`; an opening allocation's
+    lots' `basis` and `loss_basis` as `str(usd(...))`, `_lot_row`), and a stored row is read
     back only if writing it again gives the same text (`storage.events._event`, T-408), so "10" or
     "-0.00" is refused as damage; `Decimal("10.00")` keeps exponent -2. The ledger passes them to the
-    engine unchanged (`ledger.engine_events`), so `str` serializes equal amounts alike. A `Decimal` not
-    in that form, two fractional digits and no negative zero, is refused rather than hashed apart from
-    an equal one (no format change for this: every amount it took before it takes the same way).
+    engine unchanged (`ledger.engine_events`; an opening lot's through `usd` again, `ledger._arrival`),
+    so `str` serializes equal amounts alike. A `Decimal` not in that form, two fractional digits and no
+    negative zero, is refused rather than hashed apart from an equal one (no format change for this:
+    every amount it took before it takes the same way).
     Bytes (a traced output's script) are lowercase hex."""
     if value is None or isinstance(value, bool | int | str):
         return value
@@ -453,8 +511,9 @@ def _checked_year(tax_year: object) -> int:
 class Reports:
     """The reports over the ledger's run of everything stored, for the API's report routes."""
 
-    def __init__(self, ledger: Ledger) -> None:
+    def __init__(self, ledger: Ledger, now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self._ledger = ledger
+        self._now = now  # an aware datetime: the clock "today" is read from
 
     def form_8949(self, tax_year: int) -> Report[Form8949]:
         year = _checked_year(tax_year)
@@ -506,6 +565,18 @@ class Reports:
             )
         )
 
+    def holdings_today(self) -> Report[Holdings]:
+        """The holdings on today's date in the time zone the run takes tax dates in (PLAN §7), from the
+        same snapshot: what a sale now would fall on, for the sell planner. The report names the date."""
+
+        def build(run: Run, blocking: list[object]) -> Holdings | Blocked:
+            today = self._now().astimezone(ZoneInfo(run.time_zone)).date()
+            return builders.holdings(
+                run.inputs, named(run.result), named(run_upto(run, today)), today, blocking=blocking
+            )
+
+        return self._report(build)
+
     def _report[T: _Ruled](self, build: Callable[[Run, list[object]], T | Blocked]) -> Report[T]:
         run = self._ledger.run()
         blocking: list[object] = [
@@ -533,4 +604,5 @@ class Reports:
             digest,
             ruleset=ruleset,
             after_the_fact=run.after_the_fact,
+            suggested=suggested(run),
         )

@@ -14,12 +14,13 @@ trail, and sent to one of architecture §6's two destinations (ADR 0045 §2):
 **A blocked report isn't exported** (`Blocked`): the caller shows what blocks it, as the JSON route does.
 
 **Every CSV export embeds the envelope** (PLAN §8, T-503, T-507). After the report's rows (for Form
-8949, its box totals; for the audit trail, the pool lots no coin holds and what the engine doesn't
-record yet) come a `late` part, every late choice with the standing method's figures it is judged
-against (ADR 0040), and a part of `field,value` rows: the report's parameter, the app version, the
-rule set, the input hash and its format, the time zone, the confirmation threshold and each
-account's settings, every stated position, every stale choice's warning, a stopped late-choice
-replay, each choice automatic mode set aside, and the situations the app doesn't handle. Each part
+8949, its box totals; for the audit trail, the opening allocations' differing dates, the pool lots no
+coin holds and what the engine doesn't record yet) come a `late` part, every late choice with the
+standing method's figures it is judged against (ADR 0040), and a part of `field,value` rows: the
+report's parameter, the app version, the rule set, the input hash and its format, the time zone, the
+confirmation threshold and each account's settings, every stated position, every stale choice's
+warning, a stopped late-choice replay, each late opening allocation (`opening_late`), each choice
+automatic mode set aside, and the situations the app doesn't handle. Each part
 has its own header, and a blank line before it (`storage.exports.join`). The audit trail's JSON
 export is the JSON route's reply, which carries the envelope too.
 
@@ -248,6 +249,8 @@ _PARTS: Final = [
     Column("ignored_by_automatic", T),  # automatic mode set the stored choice aside (ADR 0021 §1)
     Column("picks", T, optional=True),  # the user's choice of lots the engine applied: lot:sats;...
     Column("identified_at", T, optional=True),  # and when it was made
+    # an opening allocation's: when the user attests they made it, judged against its deadline (T-508)
+    Column("recorded_at", T, optional=True),
     Column("late_choice", T),  # the choice was late: the `late` part has the standing method's figures
     Column("dropped_picks", T, optional=True),  # a stale choice, which wasn't used
     Column("dropped_at", T, optional=True),
@@ -262,7 +265,8 @@ _PARTS: Final = [
     Column("donor_always_long", T, optional=True),
     Column("part", T),
     Column("lot", T),
-    Column("into", T, optional=True),
+    Column("into", T, optional=True),  # a moved part's lot, a draw's coin, or the lot a fee's basis joined
+    Column("kept", T, optional=True),  # a `fee` row's: the basis stayed with the fee's own lot (`FeeBasis`)
     Column("sats", INT),
     Column("basis", D, optional=True),
     Column("acquired", DAY, optional=True),  # the lot's date (a received gift's: the donor's)
@@ -279,11 +283,14 @@ _PARTS: Final = [
     Column("inherited", T, optional=True),
     Column("bought", T, optional=True),
     # a lot's: the account it is in (a moved part's or a created lot's may differ from the event's),
-    # whether it counts as long-term whatever its dates, and a received gift's FMV basis for a loss
+    # whether it counts as long-term whatever its dates, and a received gift's FMV basis for a loss (on a
+    # `fee` row: the loss basis that went to `into`, empty where that lot has none, or with no `into`,
+    # the fee lot's own)
     Column("part_account", T, optional=True),
     Column("always_long", T, optional=True),
     Column("loss_basis", D, optional=True),
     Column("loss_from", DAY, optional=True),
+    Column("received", DAY, optional=True),  # an opening allocation's gift lot: when it was received
 ]
 
 
@@ -358,6 +365,7 @@ def _head(m: Any) -> dict[str, object]:
         "ignored_by_automatic": _yes(m.ignored_by_automatic),
         "picks": _picks(getattr(shown, "picks", None)),
         "identified_at": _at(getattr(shown, "identified_at", None)),
+        "recorded_at": _at(getattr(shown, "recorded_at", None)),
         "late_choice": _yes(m.late is not None),
         "dropped_picks": _picks(m.dropped_picks),
         "dropped_at": _at(m.dropped_at),
@@ -373,8 +381,13 @@ def _head(m: Any) -> dict[str, object]:
 
 def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
     """One row per lot part an event moved: a disposal's allocation, a gift's lot, a transfer's moved
-    part, a lot it created, a received coin's draw or a replaced lot; and one row for an acquisition,
-    whose lot is the event itself. Each row carries what the JSON trail shows of its event and part."""
+    part, a lot it created, a received coin's draw, a replaced lot or a lot an opening allocation made
+    (`allocated`; its stated method, user text, is the events list's, not the trail's), or a
+    consolidation's or wallet gift's fee sats (`fee`: the basis that went to `into`, kept where `into` is
+    the fee's own lot, the lower of a gift lot's two where it joins another lot, with the loss basis that
+    went with it, and `into` the lot that took it, empty where it isn't recovered, as a gift's isn't:
+    ADR 0043, `FeeBasis`); and one row for an acquisition, whose lot is the event itself. Each row carries
+    what the JSON trail shows of its event and part."""
     names = [c.name for c in _PARTS]
     for m in trail.movements:
         e = m.event
@@ -399,8 +412,22 @@ def _parts(trail: AuditTrail) -> Iterable[Sequence[object]]:
             for lot in lots:
                 basis = None if lot.unknown_basis else lot.basis
                 rows.append(_part(kind, lot.id, lot.sats, basis, lot.acquired) | _created(lot))
+        for i, p in enumerate(getattr(e, "lots", ()), start=1):  # an opening allocation's (ADR 0008 §6)
+            allocated = {
+                "always_long": _yes(p.always_long),
+                "loss_basis": p.loss_basis,
+                # a gift's loss basis runs from when it was received, as the engine's lot's `loss_from`
+                "loss_from": None if p.loss_basis is None else p.received,
+                "received": p.received,  # a gift's: when it reached the user, its FIFO place
+            }
+            rows.append(_part("allocated", f"{e.id}@{i}", p.sats, p.basis, p.acquired) | allocated)
         for d in m.draws:  # onto that coin
             rows.append(_part("drawn", d.lot, d.sats, None, None) | {"into": d.outpoint})
+        for f in m.fees:  # a consolidation's or wallet gift's fee basis: onto a lot, or none (a gift's)
+            rows.append(
+                _part("fee", f.lot, f.sats, f.basis, None)
+                | {"into": f.onto, "kept": _yes(f.kept), "loss_basis": f.loss_basis}
+            )
         if not rows:
             basis = getattr(e, "basis", None)
             kind = "acquired" if hasattr(e, "basis") else "none"
@@ -419,7 +446,46 @@ def _rows_audit(r: AuditTrail) -> list[Rendered]:
         ([p.account, p.lot, p.sats] for p in r.pool),
     )
     unrecorded = render([Column("not_recorded", T)], ([line] for line in r.not_recorded))
-    return [render(_PARTS, _parts(r)), pool, unrecorded]
+    return [render(_PARTS, _parts(r)), _opening_differs(r), pool, unrecorded]
+
+
+def _opening_differs(r: AuditTrail) -> Rendered:
+    """The opening allocations' warning (ADR 0008 §6): for each acquisition date (and inheritance, a
+    gift's dates), the sats and basis allocated against those replaced, where they differ, as the JSON
+    route's `opening_differs`. Its late warning is the envelope's (`opening_late`)."""
+    return render(
+        [
+            Column("differs_acquired", DAY),
+            Column("always_long", T),
+            Column("loss_from", DAY, optional=True),
+            Column("fifo_place", DAY, optional=True),
+            Column("gift", T),
+            Column("unknown_basis_replaced", T),
+            Column("allocated_sats", INT),
+            Column("allocated_basis", D),
+            Column("allocated_loss_basis", D),
+            Column("replaced_sats", INT),
+            Column("replaced_basis", D),
+            Column("replaced_loss_basis", D),
+        ],
+        (
+            [
+                d.acquired,
+                _yes(d.always_long),
+                d.loss_from,
+                d.fifo,
+                _yes(d.gift),
+                _yes(d.unknown),
+                d.allocated_sats,
+                d.allocated_basis,
+                d.allocated_loss_basis,
+                d.replaced_sats,
+                d.replaced_basis,
+                d.replaced_loss_basis,
+            ]
+            for d in r.opening_differs
+        ),
+    )
 
 
 def _late(report: Any) -> Rendered:
@@ -507,9 +573,18 @@ def _envelope(out: Report[Any], report: Any, param: int | date) -> Rendered:
     if report.replay_stopped is not None:
         fields.append(("late_choice_replay_stopped_at", _stopped_at(report.replay_stopped)))
     fields += [("late_choice", f"event {late.disposal}") for late in report.late]
+    for w in getattr(report, "opening_late", ()):  # an opening allocation recorded late (T-508)
+        first = "the 2025 return's due date" if w.first is None else _stopped_at(w.first)
+        fields.append(
+            (
+                "opening_late",
+                f"event {w.event}: recorded {_at(w.recorded_at)}, deadline {_at(w.deadline)} ({first})",
+            )
+        )
     fields += [("automatic_unused_choice", f"event {i}") for i in out.automatic]
     fields += _marks(out.after_the_fact, isinstance(report, AuditTrail))
     fields += [("unsupported", u) for u in out.unsupported]
+    fields += [("may_apply", u) for u in out.suggested]
     return render([Column("field", T), Column("value", T)], fields)
 
 

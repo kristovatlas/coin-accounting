@@ -25,7 +25,7 @@ from coinacct.domain.version import APP_VERSION
 from coinacct.services import reports as service
 from coinacct.services.imports import ImportRefused
 from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet, run_upto
-from coinacct.services.reports import Reports, Sale, Stale, sales
+from coinacct.services.reports import Holdings, Reports, Sale, Stale, sales
 from coinacct.storage import accounts as ac
 from coinacct.storage import events as ev
 from coinacct.storage import tracing
@@ -112,6 +112,29 @@ def test_a_year_without_a_rule_set_is_refused(db: tuple[sqlite3.Connection, Ledg
 def test_holdings_are_as_of_a_date(db: tuple[sqlite3.Connection, Ledger]) -> None:
     with pytest.raises(ImportRefused, match=r"^holdings are as of a date$"):
         Reports(db[1]).holdings(datetime(2025, 1, 1, tzinfo=UTC))  # a datetime is a date, but not a tax date
+
+
+@pytest.mark.parametrize(
+    ("zone", "today", "long_term"),
+    [("UTC", date(2025, 1, 2), False), ("Pacific/Kiritimati", date(2025, 1, 3), True)],
+)
+def test_holdings_today_take_the_date_in_the_tax_time_zone(
+    db: tuple[sqlite3.Connection, Ledger], zone: str, today: date, long_term: bool
+) -> None:
+    """The sell planner's "today" is the clock's date in the zone tax dates are taken in, not UTC's or
+    the browser's: at 20:00 UTC it is already the next day at UTC+14, a year and a day after the buy
+    (dated 2024-01-02 in both zones), so long-term there and only exactly a year in UTC (PLAN §7)."""
+    conn, ledger = db
+    entity = ac.add_entity(conn, "Some exchange", "exchange")
+    exchange = ac.add_tax_account(conn, "Exchange", "custodial", entity_id=entity)
+    bought = datetime(2024, 1, 2, 1, tzinfo=UTC)
+    ev.add_event(conn, ev.Event("buy", exchange, bought, 1_000, D("10.00")), at=AT)
+    set_time_zone(conn, zone)
+    clock = datetime(2025, 1, 2, 20, tzinfo=UTC)
+    out = Reports(ledger, now=lambda: clock).holdings_today()
+    assert isinstance(out.report, Holdings), out.report
+    assert out.report.as_of == today
+    assert [(r.acquired, r.long_term) for r in out.report.rows] == [(date(2024, 1, 2), long_term)]
 
 
 def test_a_builders_refusal_names_only_the_event_t403(
@@ -827,3 +850,68 @@ def test_the_input_hash_covers_the_after_the_fact_marks_adr0041() -> None:
         dataclasses.replace(mark, coin_at=NOON.replace(hour=11)),
     ):
         assert service.input_hash(_run(after_the_fact=(changed,))) != base
+
+
+def _opening(lot: engine.OpeningLot) -> list[engine.Event]:
+    return [engine.OpeningAllocation("9", "1", date(2025, 1, 1), (lot,), NOON, "fifo")]
+
+
+def _received(on: date) -> list[engine.Event]:
+    return [engine.Received("9", "1", on, NOON, "cd" * 32 + ":0", 1_000)]
+
+
+_GIFT = {"kind": "gift_in", "fmv": D("12.00"), "donor_acquired": date(2014, 1, 1)}  # basis 10.00
+
+
+@pytest.mark.parametrize(
+    ("inputs", "expected"),
+    [
+        (_inputs(), ()),  # bought in 2025; the withdrawal's unrecorded sats from 2023
+        (_event(0, on=date(2017, 8, 1)), (service.FORK_SUGGESTED,)),  # held at the Bitcoin Cash fork
+        (_event(0, on=date(2017, 9, 1)), (service.FORK_SUGGESTED,)),  # after it, before Bitcoin Gold's
+        (_event(0, on=date(2018, 3, 1)), (service.FORK_SUGGESTED,)),  # the snapshot's day east of UTC
+        (_event(0, on=date(2018, 3, 2)), ()),  # the day after
+        (_event(0, on=date(2016, 1, 1), kind="inherit"), (service.FORK_SUGGESTED,)),  # no gift: inherited
+        (_event(2, missing_acquired=date(2016, 5, 1)), (service.FORK_SUGGESTED,)),
+        (_event(2, missing_acquired=date(2018, 3, 2)), ()),
+        (_received(date(2017, 1, 1)), (service.FORK_SUGGESTED,)),  # a coin from outside into a wallet
+        (_received(date(2018, 3, 2)), ()),
+        (
+            _event(0, **_GIFT),
+            (service.GIFT_SUGGESTED,),
+        ),  # received in 2025; the donor's 2014 date isn't the user's
+        (_event(0, on=date(2015, 1, 1), **_GIFT), (service.FORK_SUGGESTED, service.GIFT_SUGGESTED)),
+        (_opening(engine.OpeningLot(1, D("1"), date(2017, 7, 1))), (service.FORK_SUGGESTED,)),
+        (_opening(engine.OpeningLot(1, D("1"), date(2018, 3, 2))), ()),
+        # a gift's opening lot: the donor bought it in 2016, the user got it in 2021
+        (
+            _opening(engine.OpeningLot(1, D("1"), date(2016, 1, 1), received=date(2021, 1, 1))),
+            (service.GIFT_SUGGESTED,),
+        ),
+        # worth less than the donor's basis at the gift: §1015(d)(6) gives no increase
+        (_event(0, **{**_GIFT, "fmv": D("10.00")}), ()),
+        (_event(0, **{**_GIFT, "basis": None}), (service.GIFT_SUGGESTED,)),  # unknown basis: may apply
+        (
+            _opening(
+                engine.OpeningLot(
+                    1, D("1"), date(2020, 1, 1), loss_basis=D("0.50"), received=date(2021, 1, 1)
+                )
+            ),
+            (),
+        ),
+    ],
+)
+def test_the_data_suggests_which_unsupported_situations_may_apply_t507(
+    inputs: list[engine.Event], expected: tuple[str, ...]
+) -> None:
+    assert service.suggested(_run(inputs=inputs)) == expected
+
+
+def test_every_report_carries_what_the_data_suggests_t507(db: tuple[sqlite3.Connection, Ledger]) -> None:
+    conn, ledger = db
+    exchange = _exchange(conn)
+    ev.add_event(
+        conn, ev.Event("buy", exchange, datetime(2017, 3, 1, 12, tzinfo=UTC), 1_000, D("10.00")), at=AT
+    )
+    for build in _five(Reports(ledger)):
+        assert build().suggested == (service.FORK_SUGGESTED,)
