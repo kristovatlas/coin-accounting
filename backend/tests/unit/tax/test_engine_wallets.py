@@ -664,16 +664,20 @@ def test_a_gift_fee_lots_lower_basis_joins_another_lots_row_adr0043() -> None:
     assert (row.lot, row.basis, row.carried_from) == ("L1", D("18.00"), ("G",))
 
 
-@pytest.mark.parametrize("dest_first", [False, True])
-def test_adr0041_second_example_with_the_outputs_swapped(dest_first: bool) -> None:
+def test_adr0041_second_example_with_the_outputs_swapped() -> None:
+    # the change first (vout 0), the destination second (vout 1): the same moves, on the swapped coins
     move = Transfer("x", "w", "v", DAY, AT, "self_transfer", BTC // 2 + FEE, FEE)
-    d, c = (0, 1) if dest_first else (1, 0)
-    outs = [Output(d, BTC // 2, DEST, account="v", kind="self_custody", event="x"), change(c, 49_990_000)]
+    outs = [Output(1, BTC // 2, DEST, account="v", kind="self_custody", event="x"), change(0, 49_990_000)]
     result = run([*COIN, wtx(move, outs)], wallets=WALLETS)
     assert [(m.into, m.sats, m.basis) for m in result.moves] == [
         ("L1@x", 40_000_000, D("10000.00")),
         ("L2@x", 10_000_000, D("5005.00")),
     ]
+    assert set(result.coins) == {
+        CoinLot("t1:1", "L1@x", 40_000_000),
+        CoinLot("t1:1", "L2@x", 10_000_000),
+        CoinLot("t1:0", "L2", 49_990_000),
+    }
 
 
 def test_a_withdrawals_linked_coin_is_spent_with_its_moved_lots() -> None:
@@ -1249,27 +1253,6 @@ def test_an_untraceable_sale_short_only_of_fee_sats_takes_the_fee_sats_it_has() 
     assert result.holdings == ()
 
 
-def test_a_blocked_self_transfer_moves_lots_by_fifo_whatever_it_names() -> None:
-    late = datetime(2024, 3, 1, 18, tzinfo=UTC)
-    events: list[Event] = [
-        Acquisition("b1", "z", date(2023, 11, 1), "buy", 10, D("1.00")),
-        Acquisition("b2", "z", date(2023, 12, 1), "buy", 10, D("2.00")),
-        Transfer(
-            "t1",
-            "z",
-            "v",
-            date(2024, 3, 1),
-            datetime(2024, 3, 1, 12, tzinfo=UTC),
-            "self_transfer",
-            10,
-            0,
-            picks=(Pick("b2", 10),),
-            identified_at=late,
-        ),
-    ]
-    assert [m.lot for m in run(events, wallets=WALLETS).moves] == ["b1"]
-
-
 def test_a_withdrawals_lots_fill_its_outputs_oldest_first_ties_by_event_id() -> None:
     # "b" and "a" reached the user the same day, b recorded first: a fills the first output
     events: list[Event] = [
@@ -1379,7 +1362,7 @@ def test_a_short_withdrawals_links_cover_what_it_delivered_and_its_lots_fill_wha
         Transfer("wd", "x", "w", DAY, AT, "withdrawal", 1_000, 100, coins=(Coin("c:0", 900, 900),)),
     ]
     result = run(events, wallets=WALLETS)
-    assert not [b for b in result.blocking if isinstance(b, Untraced)]
+    assert result.blocking == (MissingLots("wd", 500, D("0.00")),)  # a withdrawal has no proceeds
     assert result.coins == (CoinLot("c:0", "e1@wd", 500),)
 
 

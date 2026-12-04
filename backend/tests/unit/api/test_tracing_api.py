@@ -252,19 +252,38 @@ def test_a_link_storage_refuses_gets_its_fixed_message(world: World) -> None:
     event = world.bought()
     world.post("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 600})
     before = world.log_size()
-    for path, body in (
-        ("/api/events/links", {"id": event, "txid": OTHER, "vout": 0, "sats": 1}),  # another transaction
-        ("/api/events/links", {"id": event, "txid": TXID, "vout": 1, "sats": 401}),  # more than arrived
-        ("/api/events/links", {"id": event, "txid": TXID, "vout": 0, "sats": 1}),  # linked already
-        ("/api/events/links/remove", {"id": event, "txid": TXID, "vout": 7}),  # not linked
+    links = "/api/events/links"
+    for path, body, message in (
+        (
+            links,
+            {"id": event, "txid": OTHER, "vout": 0, "sats": 1},
+            "an event's links name the outputs of one transaction",
+        ),
+        (
+            links,
+            {"id": event, "txid": TXID, "vout": 1, "sats": 401},
+            "an event's links hold no more sats than arrived",
+        ),
+        (
+            links,
+            {"id": event, "txid": TXID, "vout": 0, "sats": 1},
+            "an event links an output once: remove the link first",
+        ),
+        (
+            "/api/events/links/remove",
+            {"id": event, "txid": TXID, "vout": 7},
+            "the event doesn't link that output",
+        ),
     ):
         reply = world.post(path, body)
         assert reply.status == 422
+        assert reply.json() == {"error": message}
         assert TXID.encode() not in reply.body and OTHER.encode() not in reply.body
     sale = {"kind": "sell", "account": world.exchange, "at": "2025-03-01T12:00:00Z", "sats": 1, "usd": "1.00"}
     sold = world.post("/api/events", sale).json()["id"]
-    reply = world.post("/api/events/links", {"id": sold, "txid": TXID, "vout": 0, "sats": 1})
-    assert reply.status == 422 and b"arrival into a self-custody account" in reply.body
+    reply = world.post(links, {"id": sold, "txid": TXID, "vout": 0, "sats": 1})
+    assert reply.status == 422
+    assert reply.json() == {"error": "only an arrival into a self-custody account links an output"}
     assert world.log_size() == before + 1  # only the sale
 
 

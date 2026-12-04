@@ -8,8 +8,8 @@ from typing import Any
 
 import pytest
 
-from coinacct.domain.money import share
 from coinacct.tax.engine import (
+    ZERO,
     Acquisition,
     Coin,
     Disposal,
@@ -107,8 +107,10 @@ def test_an_inherited_allocated_lot_is_long_term_whatever_its_date() -> None:
 
 def test_allocating_fewer_sats_than_held_leaves_a_placeholder_t509() -> None:
     result = run([*HELD, opening(OpeningLot(900, D("12.00"), date(2023, 1, 1)))])
-    (placeholder,) = result.placeholders
-    assert (placeholder.id, placeholder.sats, placeholder.unknown_basis) == ("open@@placeholder", 100, True)
+    # the account's own lot of unknown basis, on the allocation's date, for the 100 sats not allocated
+    placeholder = Lot("open@@placeholder", "x", DAY, 100, ZERO, False, None, None, True)
+    assert result.placeholders == (placeholder,)
+    assert [lot for lot in result.holdings if lot.id == "open@@placeholder"] == [placeholder]
     assert UnknownBasis("open@@placeholder") in result.blocking
 
 
@@ -361,7 +363,7 @@ def test_the_replay_judges_a_late_choice_against_the_allocated_lots() -> None:
     )
     (warning,) = run([*HELD, SPLIT, late]).late
     assert [a.lot for a in warning.standing] == ["open@1"]
-    assert warning.standing[0].basis == share(D("5.00"), 100, 700)
+    assert warning.standing[0].basis == D("0.71")  # 100/700 of $5.00 is $0.714..., to the cent
 
 
 def test_an_allocation_that_inflates_basis_on_the_same_units_warns() -> None:
@@ -545,7 +547,10 @@ def test_an_unknown_basis_elsewhere_doesnt_hide_basis_added_in_another_group() -
     ]
     blocking = run(events).blocking
     assert UnknownBasis("u") in blocking
-    assert any(isinstance(b, OpeningBasisAdded) for b in blocking)
+    # x's group alone: $999 allocated for the $6 + $8 replaced, on both sides (no loss bases)
+    assert [b for b in blocking if isinstance(b, OpeningBasisAdded)] == [
+        OpeningBasisAdded(D("999.00"), D("14.00"), D("999.00"), D("14.00"))
+    ]
 
 
 def test_an_allocation_into_an_empty_account_and_a_refused_one_are_still_judged_late() -> None:

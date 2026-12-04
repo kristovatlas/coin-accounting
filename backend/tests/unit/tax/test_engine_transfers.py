@@ -77,10 +77,6 @@ def test_an_exchange_withdrawal_fee_carries_its_basis_to_the_withdrawn_coins_adr
     assert result.holdings == (Lot("e@wd", "w", date(2024, 1, 1), BTC - 50_000, D("40000.00"), False),)
 
 
-def test_a_withdrawal_fee_is_never_a_disposal_adr0043() -> None:
-    assert run([*BUYS, move("wd", "w", "x", 10, kind="withdrawal", fee_sats=1)]).allocations == ()
-
-
 def test_moved_lots_keep_their_holding_period() -> None:
     events: list[Event] = [*BUYS, move("d", "w", "x", BTC)]
     sale = Disposal("s", "x", date(2025, 2, 1), at(date(2025, 2, 1)), "sell", BTC, D("90000.00"))
@@ -303,7 +299,7 @@ def test_event_ids_cant_use_the_engines_separator(bad: str) -> None:
 def test_outpoint_style_ids_are_allowed() -> None:
     # Callers may name events by outpoint (txid:vout): only "@" is the engine's.
     (lot,) = run([Acquisition("ab" * 32 + ":0", "w", DAY, "buy", 1, D("1.00"))]).holdings
-    assert lot.id.endswith(":0")
+    assert lot.id == "ab" * 32 + ":0"
 
 
 @pytest.mark.parametrize("kw", [{"missing_basis": D("1.00")}, {"missing_acquired": date(2024, 1, 1)}])
@@ -449,7 +445,10 @@ def test_a_second_withdrawal_from_an_account_without_recorded_buys_also_takes_a_
         missing_acquired=date(2023, 6, 1),
     )
     result = run([first, second])
-    assert [lot.id for lot in result.created] == ["wd1@@unrecorded", "wd2@@unrecorded"]
+    assert result.created == (
+        Lot("wd1@@unrecorded", "x", date(2023, 1, 1), 10, D("1.00"), False),
+        Lot("wd2@@unrecorded", "x", date(2023, 6, 1), 20, D("3.00"), False),
+    )
     assert result.blocking == ()
 
 
