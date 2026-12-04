@@ -1,0 +1,401 @@
+"""The price proxy's setting and the refresh route (PLAN §6, ADR 0039; architecture §3; THREAT_MODEL
+T-301, T-302, T-403, T-408). The cache is a fake: nothing here downloads anything. Synthetic data
+only."""
+
+from __future__ import annotations
+
+import functools
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from coinacct.api import runtime
+from coinacct.api.app import create_app
+from coinacct.api.session import Sessions
+from coinacct.domain.secret import Secret
+from coinacct.prices.fetch import FetchError, Proxy
+from coinacct.services import jobs, price_cache
+from coinacct.services import settings as settings_service
+from coinacct.services.jobs import JobWorker
+from coinacct.services.price_cache import PriceReader
+from coinacct.services.price_jobs import PriceRefresh
+from coinacct.services.settings import NotChosen, Settings
+from coinacct.services.startup import NodeStatus
+from coinacct.storage import settings
+from coinacct.storage.chain_state import record_chain
+from coinacct.storage.datadir import open_data_dir
+from coinacct.storage.db import open_db, open_reader
+
+from .asgi import PORT, Reply, call
+
+TOKEN = "launch-token-for-tests"
+OFFLINE = NodeStatus(online=False, chain="regtest", reasons=("the node didn't answer",))
+
+
+def wait_for(pred: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not pred():
+        assert time.monotonic() < deadline, "timed out"
+        threading.Event().wait(0.005)
+
+
+class Cache:
+    """A fake `PriceCache`: waits for `go`, then does what `then` says."""
+
+    def __init__(self) -> None:
+        self.go = threading.Event()
+        self.started = threading.Event()
+        self.then: Callable[[threading.Event], int | None] = lambda cancelled: 1
+        self.calls: list[Proxy | None] = []
+
+    def refresh(self, proxy: Proxy | None, cancelled: threading.Event) -> int | None:
+        self.calls.append(proxy)
+        self.started.set()
+        assert self.go.wait(5)
+        return self.then(cancelled)
+
+
+class World:
+    def __init__(self, tmp_path: Path) -> None:
+        d = tmp_path / "data"
+        d.mkdir(mode=0o700)
+        data = open_data_dir(str(d))
+        self.db = open_db(data)
+        record_chain(self.db, "regtest")
+        reader = functools.partial(open_reader, data)
+        self.settings = Settings(self.db, reader)
+        self.cache = Cache()
+        self.stopping = False
+        self.worker = JobWorker()
+        self.worker.start()
+        self.refresher = PriceRefresh(
+            self.cache, self.settings.refresh_proxy, lambda: self.stopping, NotChosen
+        )
+        self.refresher.attach(self.worker)
+        self.app = create_app(
+            port=PORT,
+            sessions=Sessions(TOKEN),
+            status=lambda: OFFLINE,
+            on_quit=lambda: None,
+            settings=self.settings,
+            prices=PriceReader(reader),
+            price_refresh=self.refresher,
+        )
+        session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
+        self.auth = {"Authorization": f"Bearer {session}"}
+
+    def choose(self, body: Any) -> Reply:
+        return call(self.app, "POST", "/api/settings/price-proxy", headers=self.auth, json_body=body)
+
+    def chosen(self) -> Any:
+        reply = call(self.app, "GET", "/api/settings", headers=self.auth)
+        assert reply.status == 200
+        return reply.json()["price_proxy"]
+
+    def refresh(self) -> Reply:
+        return call(self.app, "POST", "/api/prices/refresh", headers=self.auth, json_body={})
+
+    def job(self) -> Any:
+        reply = call(self.app, "GET", "/api/prices/status", headers=self.auth)
+        assert reply.status == 200
+        return reply.json()["refresh_job"]
+
+    def finished(self) -> Any:
+        wait_for(lambda: (j := self.job()) is not None and j["state"] not in ("queued", "running"))
+        return self.job()
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[World]:
+    w = World(tmp_path)
+    yield w
+    w.cache.go.set()
+    w.worker.stop()
+    w.db.close()
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/api/prices/refresh"), ("POST", "/api/settings/price-proxy")],
+)
+def test_the_new_routes_need_a_session_t104(world: World, method: str, path: str) -> None:
+    assert call(world.app, method, path, json_body={"mode": "direct"}).status == 401
+    assert world.cache.calls == [] and world.chosen() is None
+
+
+def test_the_proxy_is_unchosen_until_the_user_chooses_adr0039(world: World) -> None:
+    assert world.chosen() is None
+
+
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        ({"mode": "direct"}, {"mode": "direct"}),
+        (
+            {"mode": "socks5", "host": "127.0.0.1", "port": 9050},
+            {"mode": "socks5", "host": "127.0.0.1", "port": 9050},
+        ),
+        ({"mode": "socks5", "host": "::1", "port": 9150}, {"mode": "socks5", "host": "::1", "port": 9150}),
+    ],
+)
+def test_choosing_how_to_reach_the_sources_t302(world: World, body: Any, shown: Any) -> None:
+    reply = world.choose(body)
+    assert (reply.status, reply.json()) == (200, {"price_proxy": shown})
+    assert world.chosen() == shown
+    assert world.choose({"mode": "direct"}).status == 200  # and it can be changed
+    assert world.chosen() == {"mode": "direct"}
+
+
+@pytest.mark.parametrize("host", ["10.0.0.5", "192.0.2.1", "localhost", "tor.example", "0.0.0.0"])
+def test_a_proxy_off_this_machine_is_a_422_that_never_repeats_it_t302_t403(world: World, host: str) -> None:
+    world.choose({"mode": "direct"})
+    reply = world.choose({"mode": "socks5", "host": host, "port": 9050})
+    assert reply.status == 422
+    assert reply.json() == {"error": settings.PROXY_RULE}
+    assert host not in reply.json()["error"]
+    assert world.chosen() == {"mode": "direct"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"mode": "socks5", "host": "127.0.0.1"},
+        {"mode": "socks5", "port": 9050},
+        {"mode": "socks5", "host": "127.0.0.1", "port": "9050"},
+        {"mode": "socks5", "host": "127.0.0.1", "port": 9050.0},
+        {"mode": "socks5", "host": "127.0.0.1", "port": True},
+        {"mode": "direct", "host": "127.0.0.1", "port": 9050},
+        {"mode": "direct", "port": 9050},
+        {"mode": "http", "host": "127.0.0.1", "port": 9050},
+        {"mode": "socks5", "host": "", "port": 9050},
+        {"mode": "socks5", "host": "1" * 46, "port": 9050},
+        {"mode": "direct", "extra": 1},
+        {},
+        ["direct"],
+    ],
+)
+def test_a_malformed_choice_is_refused_t403(world: World, body: Any) -> None:
+    reply = world.choose(body)
+    assert (reply.status, reply.json()) == (422, {"error": "invalid request"})
+    assert world.chosen() is None
+
+
+@pytest.mark.parametrize("port", [0, 65536, -1])
+def test_a_port_out_of_range_is_refused_with_the_rule(world: World, port: int) -> None:
+    reply = world.choose({"mode": "socks5", "host": "127.0.0.1", "port": port})
+    assert (reply.status, reply.json()) == (422, {"error": settings.PROXY_RULE})
+    assert world.chosen() is None
+
+
+def test_the_downloaders_own_rule_checks_a_choice_too_t302(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service checks a proxy with `prices.fetch.Proxy`, the rule the downloader enforces, as well
+    as storage's; neither alone decides."""
+
+    def refuse(host: str, port: int) -> Proxy:
+        raise FetchError("the SOCKS5 proxy must be a loopback address, such as 127.0.0.1")
+
+    monkeypatch.setattr(settings_service, "Proxy", refuse)
+    reply = world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050})
+    assert (reply.status, reply.json()) == (422, {"error": settings.PROXY_RULE})
+    assert world.chosen() is None
+    assert world.choose({"mode": "direct"}).status == 200  # direct needs no proxy
+    settings.set_price_proxy(world.db, settings.PriceProxy("socks5", "127.0.0.1", 9050))
+    reply = world.refresh()  # and again when a refresh reads it
+    assert (reply.status, reply.json()) == (422, {"error": settings.DAMAGED_PROXY})
+
+
+def test_a_damaged_stored_choice_is_a_422_with_its_remedy_t408(world: World) -> None:
+    world.db.execute("INSERT INTO setting (key, value) VALUES ('price_proxy', 'socks5://10.0.0.5:9050')")
+    for reply in (call(world.app, "GET", "/api/settings", headers=world.auth), world.refresh()):
+        assert reply.status == 422
+        assert reply.json() == {"error": settings.DAMAGED_PROXY}
+        assert "10.0.0.5" not in reply.json()["error"]
+    assert world.cache.calls == []
+    assert world.choose({"mode": "direct"}).status == 200  # the remedy
+    assert world.chosen() == {"mode": "direct"}
+
+
+def test_no_refresh_until_the_user_chooses_adr0039(world: World) -> None:
+    reply = world.refresh()
+    assert (reply.status, reply.json()) == (409, {"error": "Choose how to reach the price sources first"})
+    assert world.job() is None and world.cache.calls == []
+
+
+def test_a_refresh_is_a_job_that_reports_its_batch(world: World) -> None:
+    world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050})
+    reply = world.refresh()
+    assert reply.status == 202
+    job = reply.json()["job"]
+    assert isinstance(job, int)
+    world.cache.started.wait(5)
+    assert world.job() == {"id": job, "state": "running", "error": None, "batch": None}
+    world.cache.go.set()
+    assert world.finished() == {"id": job, "state": "done", "error": None, "batch": 1}
+    assert world.cache.calls == [Proxy("127.0.0.1", 9050)]
+
+
+def test_direct_refreshes_with_no_proxy(world: World) -> None:
+    world.choose({"mode": "direct"})
+    world.cache.go.set()
+    assert world.refresh().status == 202
+    assert world.finished()["state"] == "done"
+    assert world.cache.calls == [None]
+
+
+def test_one_refresh_at_a_time(world: World) -> None:
+    world.choose({"mode": "direct"})
+    first = world.refresh().json()["job"]
+    world.cache.started.wait(5)
+    reply = world.refresh()
+    assert (reply.status, reply.json()) == (409, {"error": "A price refresh is already queued or running"})
+    world.cache.go.set()
+    assert world.finished()["id"] == first
+    assert world.refresh().status == 202
+
+
+def test_no_refresh_once_shutdown_has_begun(world: World) -> None:
+    world.choose({"mode": "direct"})
+    world.stopping = True
+    reply = world.refresh()
+    assert (reply.status, reply.json()) == (503, {"error": "The app is shutting down"})
+    assert world.cache.calls == []
+
+
+def test_a_failed_refresh_shows_its_fixed_message(world: World) -> None:
+    def fail(cancelled: threading.Event) -> int | None:
+        raise FetchError("www.bitstamp.net: the download failed (ConnectionRefusedError)")
+
+    world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050})
+    world.cache.then = fail
+    world.cache.go.set()
+    job = world.refresh().json()["job"]
+    out = world.finished()
+    assert out["id"] == job and out["state"] == "failed" and out["batch"] is None
+    assert out["error"] == (
+        "A price source couldn't be used: www.bitstamp.net: the download failed (ConnectionRefusedError)."
+        " Nothing was stored, and the cached prices are unchanged"
+    )
+
+
+def test_a_cancelled_refresh_is_reported_cancelled(world: World) -> None:
+    world.choose({"mode": "direct"})
+    world.cache.then = lambda cancelled: None
+    job = world.refresh().json()["job"]
+    world.cache.started.wait(5)
+    world.worker.cancel(job)
+    world.cache.go.set()
+    assert world.finished() == {"id": job, "state": "cancelled", "error": None, "batch": None}
+
+
+class FakeCache:
+    """Stands in for `PriceCache` in the runtime, so nothing is downloaded."""
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+
+    def refresh(self, proxy: Proxy | None, cancelled: threading.Event) -> int | None:
+        return 5
+
+
+def test_offline_the_runtime_starts_a_worker_for_price_refreshes_and_stops_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Architecture §3: no chain jobs run offline, but a refresh still runs on the job worker, which
+    the launcher starts and stops like the chain jobs (before the DB closes)."""
+    monkeypatch.setattr(price_cache, "PriceCache", FakeCache)
+    d = tmp_path / "data"
+    d.mkdir(mode=0o700)
+    data = open_data_dir(str(d))
+    db = open_db(data)
+    record_chain(db, "regtest")
+    started: list[str] = []
+    rpc = type("Rpc", (), {"host": "127.0.0.1", "port": 1, "user": "ro-client", "password": Secret("x")})()
+    rt = runtime.build(
+        port=PORT,
+        bootstrap_token=TOKEN,
+        rpc=rpc,
+        volume=None,
+        db=db,
+        allow_unencrypted=True,
+        on_claimed=lambda: None,
+        check=lambda *a, **k: OFFLINE,
+        start_jobs=lambda *a, **k: started.append("chain jobs"),
+        open_reader=functools.partial(open_reader, data),
+    )
+    session = call(rt.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
+    auth = {"Authorization": f"Bearer {session}"}
+    call(rt.app, "POST", "/api/settings/price-proxy", headers=auth, json_body={"mode": "direct"})
+    before = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={})
+    assert before.status == 503  # the launcher hasn't started the worker yet
+    assert rt.start_chain_jobs is not None
+    worker = rt.start_chain_jobs()
+    try:
+        assert isinstance(worker, jobs.WorkerJobs) and not worker.stopped
+        assert started == []  # no chain jobs offline
+        job = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={}).json()["job"]
+
+        def status() -> Any:
+            return call(rt.app, "GET", "/api/prices/status", headers=auth).json()["refresh_job"]
+
+        wait_for(lambda: status()["state"] == "done")
+        assert status() == {"id": job, "state": "done", "error": None, "batch": 5}
+        rt.shutdown.request("test")
+        refused = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={})
+        assert (refused.status, refused.json()) == (503, {"error": "The app is shutting down"})
+    finally:
+        worker.stop()
+        db.close()
+    assert worker.stopped
+
+
+def test_online_a_refresh_runs_on_the_chain_jobs_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker for every job (§3), so a refresh never runs beside a scan."""
+    monkeypatch.setattr(price_cache, "PriceCache", FakeCache)
+    d = tmp_path / "data"
+    d.mkdir(mode=0o700)
+    data = open_data_dir(str(d))
+    db = open_db(data)
+    record_chain(db, "regtest")
+    worker = JobWorker()
+
+    class ChainJobs:
+        def __init__(self) -> None:
+            self.worker = worker
+
+        def request_sync(self) -> None:
+            pass
+
+    rpc = type("Rpc", (), {"host": "127.0.0.1", "port": 1, "user": "ro-client", "password": Secret("x")})()
+    rt = runtime.build(
+        port=PORT,
+        bootstrap_token=TOKEN,
+        rpc=rpc,
+        volume=None,
+        db=db,
+        allow_unencrypted=True,
+        on_claimed=lambda: None,
+        check=lambda *a, **k: NodeStatus(online=True, chain="regtest", reasons=()),
+        start_jobs=lambda *a, **k: ChainJobs(),
+        open_reader=functools.partial(open_reader, data),
+    )
+    session = call(rt.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
+    auth = {"Authorization": f"Bearer {session}"}
+    call(rt.app, "POST", "/api/settings/price-proxy", headers=auth, json_body={"mode": "direct"})
+    assert rt.start_chain_jobs is not None
+    rt.start_chain_jobs()
+    worker.start()
+    try:
+        job = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={}).json()["job"]
+        wait_for(lambda: (j := worker.job(job)) is not None and j.state is jobs.State.DONE)
+        assert worker.job(job).name == "prices"  # type: ignore[union-attr]
+    finally:
+        worker.stop()
+        db.close()

@@ -797,3 +797,33 @@ export const setBlockTime = (session: string, txid: string, at: string) =>
   call<{ id: number }>(session, "POST", "/api/block-times", { txid, at });
 export const withdrawBlockTime = (session: string, id: number) =>
   call<{ id: number }>(session, "POST", "/api/block-times/withdraw", { id });
+
+// --- Prices (PLAN §6, ADR 0039; the routes in backend/coinacct/api/app.py) ------------------------
+
+/** How a price refresh reaches the price sources; null until the user has chosen (ADR 0039). */
+export type PriceProxy = { mode: "direct" } | { mode: "socks5"; host: string; port: number };
+export type Settings = { time_zone: string; confirmations: number; price_proxy: PriceProxy | null };
+export type RefreshJob = {
+  id: number;
+  state: "queued" | "running" | "done" | "failed" | "cancelled";
+  error: string | null;
+  batch: number | null;
+};
+export type PriceStatus = {
+  last_refresh: {
+    batch: number;
+    at: string;
+    usd_through: string | null;
+    usd_stale: boolean;
+    hashes: Record<string, string>;
+    flags: Record<string, number>;
+  } | null;
+  reference_through: string | null;
+  refresh_job: RefreshJob | null;
+};
+
+export const getSettings = (session: string) => call<Settings>(session, "GET", "/api/settings");
+export const setPriceProxy = (session: string, proxy: PriceProxy) =>
+  call<{ price_proxy: PriceProxy }>(session, "POST", "/api/settings/price-proxy", proxy);
+export const getPriceStatus = (session: string) => call<PriceStatus>(session, "GET", "/api/prices/status");
+export const refreshPrices = (session: string) => call<{ job: number }>(session, "POST", "/api/prices/refresh", {});

@@ -98,7 +98,11 @@ def test_the_price_routes_need_a_session_t104(world: World, path: str) -> None:
 
 def test_an_empty_cache_has_no_prices_and_no_refresh(world: World) -> None:
     assert world.get("/api/prices").json() == {"currency": "USD", "prices": []}
-    assert world.get("/api/prices/status").json() == {"last_refresh": None, "reference_through": None}
+    assert world.get("/api/prices/status").json() == {
+        "last_refresh": None,
+        "reference_through": None,
+        "refresh_job": None,
+    }
 
 
 def test_the_cached_prices_are_listed_by_currency_with_their_batch(world: World) -> None:

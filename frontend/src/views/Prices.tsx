@@ -1,0 +1,256 @@
+// Prices (PLAN §6, ADR 0039): how a refresh reaches the price sources (the first-run choice, direct or a
+// local SOCKS5 proxy such as Tor, T-302), the Refresh button, and the latest refresh. Prices are fetched
+// only when the user clicks Refresh, and the requests are the same for every user (T-301). A refresh runs
+// as a job on the app's job worker; this view polls its status while it runs. The attribution is always
+// shown (ADR 0039: the app credits Coin Metrics wherever it shows these prices). React renders every value
+// as text (T-104); the CSP allows no external links, so the sources are named in plain text.
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import {
+  getPriceStatus,
+  getSettings,
+  type PriceProxy,
+  type PriceStatus,
+  refreshPrices,
+  setPriceProxy,
+} from "../api/client";
+
+const POLL_MS = 1000;
+const DIGITS = /^[0-9]{1,5}$/;
+
+export const ATTRIBUTION =
+  "USD prices: Coin Metrics reference rate (CC BY-NC 4.0, non-commercial use). Cross-check and EUR/GBP: Bitstamp. FX: European Central Bank.";
+
+const FLAG_NAMES: Record<string, string> = {
+  mismatches: "days Coin Metrics and Bitstamp disagree",
+  reference_gaps: "gaps in the reference rate",
+  reference_outliers: "jumps in the reference rate",
+  gaps: "gaps in a currency's series",
+  outliers: "jumps in a currency's series",
+};
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : "Something went wrong.";
+}
+
+function describe(proxy: PriceProxy): string {
+  return proxy.mode === "direct"
+    ? "Directly: the price sources see your IP address."
+    : `Through the SOCKS5 proxy at ${proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host}:${proxy.port}: the price sources see the proxy's exit (Tor's, through Tor).`;
+}
+
+/** The first-run choice, and the form to change it later. */
+function ProxyChoice({
+  current,
+  busy,
+  onSave,
+  onCancel,
+}: {
+  current: PriceProxy | null;
+  busy: boolean;
+  onSave: (proxy: PriceProxy) => void;
+  onCancel: (() => void) | null;
+}) {
+  const [mode, setMode] = useState<"direct" | "socks5">(current?.mode ?? "socks5");
+  const [host, setHost] = useState(current?.mode === "socks5" ? current.host : "127.0.0.1");
+  const [port, setPort] = useState(current?.mode === "socks5" ? String(current.port) : "9050");
+  const [problem, setProblem] = useState<string | null>(null);
+
+  function save() {
+    if (mode === "direct") return onSave({ mode: "direct" });
+    const n = Number(port);
+    if (!DIGITS.test(port) || n < 1 || n > 65535) return setProblem("Enter the proxy's port, from 1 to 65535.");
+    if (host.trim() === "") return setProblem("Enter the proxy's address on this machine, such as 127.0.0.1.");
+    setProblem(null);
+    onSave({ mode: "socks5", host: host.trim(), port: n });
+  }
+
+  return (
+    <fieldset id="price-proxy-choice" disabled={busy}>
+      <legend>How should the app reach the price sources?</legend>
+      <p>
+        The price sources see the app's requests: directly, from your IP address; through Tor, from a Tor exit. The
+        requests are the same for everyone and never depend on your records.
+      </p>
+      <label>
+        <input
+          type="radio"
+          name="price-proxy-mode"
+          id="price-proxy-socks5"
+          checked={mode === "socks5"}
+          onChange={() => setMode("socks5")}
+        />
+        Through a SOCKS5 proxy on this machine, such as Tor
+      </label>
+      {mode === "socks5" && (
+        <span>
+          <input autoComplete="off" spellCheck={false} id="price-proxy-host" aria-label="Proxy address" value={host} onChange={(e) => setHost(e.target.value)} />
+          <input autoComplete="off" spellCheck={false} id="price-proxy-port" inputMode="numeric" aria-label="Proxy port" value={port} onChange={(e) => setPort(e.target.value)} />
+        </span>
+      )}
+      <label>
+        <input
+          type="radio"
+          name="price-proxy-mode"
+          id="price-proxy-direct"
+          checked={mode === "direct"}
+          onChange={() => setMode("direct")}
+        />
+        Directly
+      </label>
+      <button id="price-proxy-save" type="button" onClick={save}>
+        Save
+      </button>
+      {onCancel && (
+        <button id="price-proxy-cancel" type="button" onClick={onCancel}>
+          Cancel
+        </button>
+      )}
+      {problem && <p id="price-proxy-problem">{problem}</p>}
+    </fieldset>
+  );
+}
+
+export function Prices({ session }: { session: string }) {
+  const [proxy, setProxy] = useState<PriceProxy | null | undefined>(undefined); // undefined: loading
+  const [status, setStatus] = useState<PriceStatus | null>(null);
+  const [changing, setChanging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const latest = useRef(0);
+
+  const load = useCallback(async () => {
+    const mine = ++latest.current;
+    try {
+      const [s, p] = await Promise.all([getSettings(session), getPriceStatus(session)]);
+      if (mine !== latest.current) return;
+      setProxy(s.price_proxy);
+      setStatus(p);
+      setError(null);
+    } catch (e) {
+      if (mine === latest.current) setError(message(e));
+    }
+  }, [session]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const job = status?.refresh_job ?? null;
+  const running = job !== null && (job.state === "queued" || job.state === "running");
+
+  // While a refresh is queued or running, poll its status.
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const p = await getPriceStatus(session);
+        setStatus(p);
+      } catch (e) {
+        setError(message(e));
+      }
+    }, POLL_MS);
+    return () => window.clearTimeout(timer);
+  }, [running, status, session]);
+
+  async function onSave(choice: PriceProxy) {
+    setBusy(true);
+    setError(null);
+    try {
+      const reply = await setPriceProxy(session, choice);
+      setProxy(reply.price_proxy);
+      setChanging(false);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onRefresh() {
+    setBusy(true);
+    setError(null);
+    try {
+      await refreshPrices(session);
+      setStatus(await getPriceStatus(session));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const last = status?.last_refresh ?? null;
+
+  return (
+    <section id="prices">
+      <h2>Prices</h2>
+      <p id="price-attribution">{ATTRIBUTION}</p>
+      {error && <p id="prices-error">{error}</p>}
+      {proxy === undefined ? (
+        !error && <p>Loading…</p>
+      ) : proxy === null || changing ? (
+        <ProxyChoice
+          key={proxy === null ? "first" : "change"}
+          current={proxy}
+          busy={busy}
+          onSave={(p) => void onSave(p)}
+          onCancel={proxy === null ? null : () => setChanging(false)}
+        />
+      ) : (
+        <p id="price-proxy">
+          {describe(proxy)}{" "}
+          <button id="price-proxy-change" type="button" disabled={busy} onClick={() => setChanging(true)}>
+            Change
+          </button>
+        </p>
+      )}
+
+      <button
+        id="prices-refresh"
+        type="button"
+        disabled={busy || running || proxy === null || proxy === undefined}
+        onClick={() => void onRefresh()}
+      >
+        Refresh prices
+      </button>
+      {proxy === null && <p>Choose how to reach the price sources first.</p>}
+
+      {job && (
+        <p id="price-refresh-job" data-state={job.state}>
+          {job.state === "queued" && "Refresh queued…"}
+          {job.state === "running" && "Refreshing prices…"}
+          {job.state === "done" && "The refresh finished."}
+          {job.state === "cancelled" && "The refresh was cancelled; nothing was stored."}
+          {job.state === "failed" && (job.error ?? "The refresh failed; nothing was stored.")}
+        </p>
+      )}
+
+      <h3>Latest refresh</h3>
+      {status === null ? null : last === null ? (
+        <p id="prices-none">No prices yet. Refresh to download them.</p>
+      ) : (
+        <dl id="prices-last">
+          <dt>When (UTC)</dt>
+          <dd id="prices-last-at">{last.at}</dd>
+          <dt>Reference rate's last day</dt>
+          <dd id="prices-usd-through">{last.usd_through ?? "none"}</dd>
+          <dt>Up to date</dt>
+          <dd id="prices-stale">
+            {last.usd_stale ? "No: the reference rate's last day is more than a week old. Review before relying on it." : "Yes"}
+          </dd>
+          <dt>To review</dt>
+          <dd>
+            <ul id="prices-flags">
+              {Object.entries(last.flags).map(([kind, count]) => (
+                <li key={kind}>
+                  {FLAG_NAMES[kind] ?? kind}: {count}
+                </li>
+              ))}
+            </ul>
+          </dd>
+        </dl>
+      )}
+    </section>
+  );
+}

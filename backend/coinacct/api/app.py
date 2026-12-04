@@ -70,17 +70,25 @@ Routes:
   sets, or a malformed date, is a 422 with a fixed message; the CSV export is still to come (T-702).
 - Settings (bearer; PLAN §2, T-207, T-403, T-503), through `services.settings.Settings`:
   `GET /api/settings`, the time zone and the confirmation threshold, with their defaults where unset,
-  from one snapshot; `POST /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a
-  whole number from 1 to 100 (T-207). A refusal, or a damaged stored setting, is a 422 with a fixed
-  message that never repeats the value (T-403, T-408); a busy DB 503.
+  and how a price refresh reaches the sources (`price_proxy`: null until the user chooses, then
+  `{"mode": "direct"}` or `{"mode": "socks5", "host": …, "port": …}`), from one snapshot;
+  `POST /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a whole number from 1
+  to 100 (T-207); `POST /api/settings/price-proxy` with `price_proxy`'s shape, set it: a SOCKS5 proxy
+  only on a loopback address (ADR 0039, T-302). A refusal, or a damaged stored setting, is a 422 with a
+  fixed message that never repeats the value (T-403, T-408); a busy DB 503.
 - Prices (bearer; PLAN §6, ADR 0039), through `services.price_cache.PriceReader`, from the cache only
   (no download): `GET /api/prices?currency=USD|EUR|GBP`, every cached price in that currency by day,
   each with its method, source and the batch that wrote it; `GET /api/prices/status`, the last
   refresh (when, the reference rate's last day and staleness, each source's SHA-256, how many review
   flags of each kind) and the reference rate's last day any refresh priced (`reference_through`;
-  later days may be Bitstamp's fill, ADR 0039). A damaged price is a 422 with the backup
-  remedy, a busy DB 503, any other
-  DB failure (a full disk, an I/O error) a 422 with "see the log".
+  later days may be Bitstamp's fill, ADR 0039), and the latest refresh job this run (`refresh_job`:
+  its id, state, a failure's fixed message and the batch it stored). A damaged price is a 422 with
+  the backup remedy, a busy DB 503, any other
+  DB failure (a full disk, an I/O error) a 422 with "see the log". `POST /api/prices/refresh`, through
+  `services.price_jobs.PriceRefresh`, queues a refresh on the job worker (§3) and replies 202 with its
+  job id; refused with a fixed message as a 409 while the user hasn't chosen how to reach the sources
+  or while a refresh is queued or running, and as a 503 once shutdown has begun (ADR 0039: only when
+  the user asks).
 - History (bearer; PLAN §3), through `services.history.History`, from the chain cache only, as of the
   last finished sync (`as_of`; each address's `scanned_to` says how far its own history is scanned):
   - `GET /api/addresses[?tax_account_id=N]`: every address, with its owner, balance, UTXO count and
@@ -119,6 +127,7 @@ third-party assets (T-106), and the default error body echoes the request input.
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from collections.abc import Callable, Mapping
@@ -141,7 +150,7 @@ from coinacct.services import events as event_service
 from coinacct.services import exports as export_service
 from coinacct.services import imports as import_service
 from coinacct.services import ledger as ledger_service
-from coinacct.services import price_cache
+from coinacct.services import price_cache, price_jobs
 from coinacct.services import reports as report_service
 from coinacct.services import settings as settings_service
 from coinacct.services import tracing as tracing_service
@@ -266,6 +275,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     events: event_service.Events | None = None,
     ledger: ledger_service.Ledger | None = None,
     prices: price_cache.PriceReader | None = None,
+    price_refresh: price_jobs.PriceRefresh | None = None,
     tracing: tracing_service.Tracing | None = None,
     settings: settings_service.Settings | None = None,
     planner: doxx_service.Planner | None = None,
@@ -370,7 +380,7 @@ def create_app(  # noqa: PLR0913 - each is a value or callback the launcher hand
     later: list[tuple[Any, Callable[[FastAPI, Any, list[Any]], None]]] = [
         (events, _event_routes),
         (ledger, _ledger_routes),
-        (prices, _price_routes),
+        (prices, functools.partial(_price_routes, refresher=price_refresh)),
         (reports, _report_routes),
         (tracing, _tracing_routes),
         (settings, _settings_routes),
@@ -983,11 +993,49 @@ class ConfirmationsBody(Strict):
     confirmations: Annotated[int, Field(strict=True)]
 
 
+class PriceProxyBody(Strict):
+    """How a price refresh reaches the sources: direct, or a SOCKS5 proxy on loopback (ADR 0039)."""
+
+    mode: Literal["direct", "socks5"]
+    host: str | None = Field(default=None, min_length=1, max_length=45)
+    port: Annotated[int, Field(strict=True)] | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> PriceProxyBody:
+        given = (self.host is not None, self.port is not None)
+        if given != ((False, False) if self.mode == "direct" else (True, True)):
+            raise ValueError("direct has no host or port; a SOCKS5 proxy needs both")
+        return self
+
+    def choice(self) -> settings_service.PriceProxy:
+        if self.mode == "direct":
+            return settings_service.DIRECT
+        return settings_service.PriceProxy("socks5", self.host, self.port)
+
+
+def _proxy_json(proxy: settings_service.PriceProxy | None) -> dict[str, Any] | None:
+    if proxy is None:
+        return None
+    if proxy.mode == "direct":
+        return {"mode": "direct"}
+    return {"mode": "socks5", "host": proxy.host, "port": proxy.port}
+
+
 def _settings_routes(app: FastAPI, service: settings_service.Settings, authenticated: list[Any]) -> None:
     @app.get("/api/settings", dependencies=authenticated)
     def read_settings() -> dict[str, Any]:
         values = service.values()
-        return {"time_zone": values.time_zone, "confirmations": values.confirmations}
+        return {
+            "time_zone": values.time_zone,
+            "confirmations": values.confirmations,
+            "price_proxy": _proxy_json(values.price_proxy),
+        }
+
+    @app.post("/api/settings/price-proxy", dependencies=authenticated)
+    def set_price_proxy(body: PriceProxyBody) -> dict[str, Any]:
+        choice = body.choice()
+        service.set_price_proxy(choice)
+        return {"price_proxy": _proxy_json(choice)}
 
     @app.post("/api/settings/confirmations", dependencies=authenticated)
     def set_confirmations(body: ConfirmationsBody) -> dict[str, int]:
@@ -1594,7 +1642,12 @@ def _export_routes(
         )
 
 
-def _price_routes(app: FastAPI, reader: price_cache.PriceReader, authenticated: list[Any]) -> None:
+def _price_routes(
+    app: FastAPI,
+    reader: price_cache.PriceReader,
+    authenticated: list[Any],
+    refresher: price_jobs.PriceRefresh | None = None,
+) -> None:
     @app.get("/api/prices", dependencies=authenticated)
     def list_prices(currency: Annotated[Literal["USD", "EUR", "GBP"], Query()] = "USD") -> dict[str, Any]:
         return {
@@ -1624,10 +1677,25 @@ def _price_routes(app: FastAPI, reader: price_cache.PriceReader, authenticated: 
                 "hashes": dict(sorted(last.hashes.items())),
                 "flags": {k: _flag_count(v) for k, v in sorted(last.flags.items())},
             }
+        job = None if refresher is None else refresher.latest()
         return {
             "last_refresh": refresh,
             "reference_through": None if through is None else through.isoformat(),
+            "refresh_job": None
+            if job is None
+            else {"id": job.id, "state": job.state, "error": job.error, "batch": job.batch},
         }
+
+    if refresher is None:
+        return
+
+    @app.post("/api/prices/refresh", status_code=202, dependencies=authenticated)
+    def refresh_prices() -> Response:
+        try:
+            job_id = refresher.start()
+        except price_jobs.RefreshRefused as e:  # a fixed message (T-403)
+            return JSONResponse({"error": str(e)}, status_code=e.status)
+        return JSONResponse({"job": job_id}, status_code=202)
 
 
 def _flag_count(value: object) -> int:

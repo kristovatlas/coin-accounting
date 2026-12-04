@@ -1,0 +1,182 @@
+"""A price refresh as a job on the job worker (PLAN §6, ADR 0039; architecture §3; THREAT_MODEL T-301,
+T-302, T-304, T-403, T-408).
+
+- **Started only by the user** (`start`, from the refresh route): never on a timer, and never from user
+  records (T-301). It is refused, with a fixed message, while the user hasn't chosen how to reach the
+  sources (`NotChosen`: ADR 0039's first-run choice), while a refresh is queued or running (one at a
+  time), and once shutdown has begun or before the worker runs.
+- **Runs on the job worker** (§3): the same one thread as the chain jobs when the node is online, so
+  jobs stay sequential, or a worker of its own when offline (`jobs.start_worker`). The job calls
+  `PriceCache.refresh` with the proxy read when the refresh was asked for.
+- **Its outcome is kept in memory** for the status route, this run only: queued, running, done (with
+  the batch's id), failed (with a fixed message) or cancelled. The worker keeps only an error's class
+  name, so the job records the message itself: a refusal's own fixed message (`ImportRefused`, whose
+  stored-data refusals name their remedy, T-408), a download failure's (`FetchError`: its message is
+  composed of fixed text, the F3 host and an exception's class name, never a user value; one that
+  doesn't look like that is replaced), and a fixed generic message for anything else: never `str()`
+  of an arbitrary exception, which could carry a path (T-403). A cancel that arrives after the batch
+  committed loses to it: such a job is reported done, with its batch (`price_cache`).
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Final, Literal, Protocol
+
+from coinacct.prices import PriceError
+from coinacct.prices.fetch import HOSTS, FetchError, Proxy
+from coinacct.services.imports import Busy, ImportRefused
+from coinacct.services.jobs import JobWorker, State
+
+__all__ = ["JOB_NAME", "Outcome", "PriceRefresh", "RefreshRefused"]
+
+JOB_NAME: Final = "prices"
+
+NOT_CHOSEN: Final = "Choose how to reach the price sources first"
+ALREADY: Final = "A price refresh is already queued or running"
+STOPPING: Final = "The app is shutting down"
+NOT_READY: Final = "Price refreshes aren't available yet; try again in a moment"
+NOTHING_STORED: Final = "nothing was stored, and the cached prices are unchanged"
+FAILED: Final = f"The price refresh failed; {NOTHING_STORED}. See the log"
+BAD_DATA: Final = (
+    f"A price source sent data that fails the app's checks (T-304); {NOTHING_STORED}."
+    " Try again later, or import a price file"
+)
+# A download failure's own message: fixed text, maybe after an F3 host, maybe naming an exception's
+# class in brackets. A message with a slash (a path or a URL), a dot after the host (an address or a
+# host name), a leading quote, or more than 160 characters isn't passed on.
+_HOST: Final = "|".join(re.escape(h) for h in sorted(HOSTS))
+_FETCH_TEXT: Final = re.compile(rf"(?:(?:{_HOST}): )?[A-Za-z][A-Za-z0-9 ,;:()'-]{{0,160}}")
+
+
+class RefreshRefused(Exception):
+    """A refresh that can't start now, with a fixed message and the HTTP status the API answers with."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class Cache(Protocol):
+    def refresh(self, proxy: Proxy | None, cancelled: threading.Event) -> int | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """The latest refresh job this run: its id, state, the fixed message of a failure, the batch it
+    stored."""
+
+    id: int
+    state: Literal["queued", "running", "done", "failed", "cancelled"]
+    error: str | None = None
+    batch: int | None = None
+
+
+def failure_message(error: BaseException) -> str:
+    """The fixed message the user sees for a failed refresh (T-403)."""
+    if isinstance(error, (ImportRefused, Busy)):
+        return str(error)  # the services' fixed messages; a stored-data refusal names its remedy (T-408)
+    if isinstance(error, FetchError):
+        text = str(error)
+        if _FETCH_TEXT.fullmatch(text):
+            return f"A price source couldn't be used: {text}. {NOTHING_STORED[0].upper()}{NOTHING_STORED[1:]}"
+        return FAILED
+    if isinstance(error, PriceError):
+        return BAD_DATA  # its message can repeat a value a source sent
+    return FAILED
+
+
+class PriceRefresh:
+    """Starts price refreshes on the job worker and remembers the latest's outcome."""
+
+    def __init__(
+        self,
+        cache: Cache,
+        proxy: Callable[[], Proxy | None],
+        stopping: Callable[[], bool],
+        not_chosen: type[Exception],
+    ) -> None:
+        """`proxy` reads the user's choice (raising `not_chosen` while there is none), `stopping` says
+        whether shutdown has begun."""
+        self._cache, self._proxy, self._stopping, self._not_chosen = cache, proxy, stopping, not_chosen
+        self._lock = threading.Lock()
+        self._worker: JobWorker | None = None
+        self._latest: int | None = None
+        self._finished: dict[int, Outcome] = {}
+
+    def attach(self, worker: JobWorker | None) -> None:
+        """The started job worker, once the launcher has started it (§3)."""
+        with self._lock:
+            self._worker = worker
+
+    def start(self) -> int:
+        """Queue a refresh: its job id. `RefreshRefused` if one can't start now; a damaged stored proxy
+        choice is the settings' T-408 refusal."""
+        if self._stopping():
+            raise RefreshRefused(STOPPING, 503)
+        try:
+            proxy = self._proxy()
+        except self._not_chosen:
+            raise RefreshRefused(NOT_CHOSEN, 409) from None
+        with self._lock:
+            worker = self._worker
+            if worker is None:
+                raise RefreshRefused(NOT_READY, 503)
+            if worker.pending(JOB_NAME):  # queued or running
+                raise RefreshRefused(ALREADY, 409)
+            if self._stopping():
+                raise RefreshRefused(STOPPING, 503)
+            ids: list[int] = []  # the job's id, set before `_record` can read it (it takes the lock)
+            try:
+                job_id = worker.submit(JOB_NAME, lambda cancelled: self._run(ids, proxy, cancelled))
+            except RuntimeError:  # the worker is stopping
+                raise RefreshRefused(STOPPING, 503) from None
+            ids.append(job_id)
+            self._latest = job_id
+            self._finished.clear()  # only the latest is reported
+            return job_id
+
+    def latest(self) -> Outcome | None:
+        """The latest refresh job this run, or None if none was started."""
+        with self._lock:
+            if self._latest is None or self._worker is None:
+                return None
+            return self._state(self._worker, self._latest)
+
+    def _state(self, worker: JobWorker, job_id: int) -> Outcome:
+        finished = self._finished.get(job_id)
+        if finished is not None:
+            return finished
+        job = worker.job(job_id)
+        if job is None or job.state in (State.CANCELLED, State.DONE, State.FAILED):
+            # cancelled while queued (the job never ran, so recorded nothing), or forgotten by the worker
+            return Outcome(job_id, "cancelled")
+        return Outcome(job_id, "running" if job.state is State.RUNNING else "queued")
+
+    def _run(self, ids: list[int], proxy: Proxy | None, cancelled: threading.Event) -> int | None:
+        try:
+            batch = self._cache.refresh(proxy, cancelled)
+        except Exception as e:
+            self._record(ids, "failed", error=failure_message(e))
+            raise  # the worker logs its class name only
+        # A batch that committed is done, even if a cancel came after the commit (price_cache).
+        if batch is None:
+            self._record(ids, "cancelled")
+        else:
+            self._record(ids, "done", batch=batch)
+        return batch
+
+    def _record(
+        self,
+        ids: list[int],
+        state: Literal["done", "failed", "cancelled"],
+        error: str | None = None,
+        batch: int | None = None,
+    ) -> None:
+        with self._lock:  # `start` holds it until the id is in `ids`
+            job_id = ids[0]
+            if self._latest == job_id:
+                self._finished[job_id] = Outcome(job_id, state, error, batch)
