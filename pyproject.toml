@@ -6,18 +6,18 @@ requires-python = "==3.13.*"
 # Dependencies are added only after human approval (ENGINEERING §2.4, docs/DEPENDENCIES.md).
 dependencies = [
     "fastapi==0.141.1",
-    "uvicorn==0.53.0",
+    "uvicorn==0.54.0",
 ]
 
 [dependency-groups]
 dev = [
-    "coverage==7.16.1",
-    "hypothesis==6.168.1",
-    "libcst==1.8.6",
-    "mutmut==3.7.0",
-    "mypy==2.3.1",
-    "pytest==9.1.1",
-    "ruff==0.16.8",
+    "coverage==7.17.5",
+    "hypothesis==6.170.17",
+    "libcst==1.9.0",
+    "mutmut==3.8.1",
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "ruff==0.17.6",
 ]
 
 [tool.uv]
