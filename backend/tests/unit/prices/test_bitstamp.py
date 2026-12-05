@@ -40,8 +40,11 @@ def test_each_daily_candle_gets_its_typical_price() -> None:
 
 
 def test_other_fiat_pairs_are_parsed_for_display() -> None:
-    (p,) = typical_by_day(page(candle(), pair="BTC/EUR"), "EUR", LATER)
-    assert (p.currency, p.source) == ("EUR", "bitstamp:ohlc:btceur")
+    got = typical_by_day(page(candle(), pair="BTC/EUR"), "EUR", LATER)
+    # (43000 + 41000 + 42500) / 3 = 42166.666… → 42166.67, as for USD
+    assert got == [
+        DailyPrice(date(2024, 1, 1), "EUR", Decimal("42166.67"), "typical", "bitstamp:ohlc:btceur")
+    ]
 
 
 def test_a_candle_without_volume_and_partial_days_get_no_price() -> None:

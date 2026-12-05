@@ -189,7 +189,7 @@ The doxx set of a coin is the set of **identity-knowing entities** (`knows_ident
 - **USD:** each UTC day's price is **Coin Metrics' daily reference rate** (`PriceUSD`, ADR 0039): a volume-weighted price across vetted exchanges, published for every day since July 2010 and downloaded in bulk from its free community API.
   - Bitstamp's paginated daily OHLCV is the second source. Its typical price, (H+L+C)/3, is compared with the reference rate every day (a review flag), and fills any day the rate lacks. The `method` column records which was used.
   - The bitcoincharts trade archive is no longer used: it was unreachable in October 2026 (ADR 0039).
-  - The refresh flags a reference rate that has stopped updating, and M5 checks that every source is still reachable.
+  - The refresh flags a reference rate that has stopped updating, and M5 checks that every source is still reachable (the owner's live check during the v1 release-candidate test, #648; see M5 below).
   - Coin Metrics' data is CC BY-NC 4.0: non-commercial use only, and the app credits Coin Metrics wherever it shows or exports these prices.
 - **Other fiat (display only):** Bitstamp EUR/GBP pairs, or USD × ECB historical FX. **All supported pairs are fetched every time**, so the download doesn't reveal the user's currency or residency.
 - **Requests:** made only when the user clicks refresh. They don't depend on user records (events, addresses, tags); only the start of the incremental range depends on what is already cached. An httpx client with an optional SOCKS5/Tor proxy (remote DNS) sends a common browser User-Agent and nothing else.
@@ -424,6 +424,32 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
 
    What M4 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-504, T-505, T-511) and the `review-panel` issues #300, #303, #348, #402, #403, #405, #406, #409, #411–#413, #415, #416, #429–#434, #447, #448, #450, #451, #453–#455, #493, #498 and #499 (what's left of it: the per-PR mutation runs in CI).
 6. **M5 prices:** USD from Coin Metrics' daily reference rate with Bitstamp as the cross-check (ADR 0039), display FX for all pairs, proxy support.
+
+   M5 is done (2026-12-04) except one item: the live check that every price source is still reachable (§6, ADR 0039), which the owner does during the v1 release-candidate test (#648; agents don't run live checks against external services). USD prices come from Coin Metrics' daily reference rate, with Bitstamp's typical price as the day-by-day cross-check and the fill for days the rate lacks; EUR and GBP come from Bitstamp's own pairs, or USD at the ECB's rate, for display (ADR 0039). Every refresh fetches every source and pair, the same requests for every user (T-301), optionally through a SOCKS5 proxy on loopback, such as Tor (T-302). The downloads are checked (gaps, outliers, the cross-check, a stale reference rate) and stored in one batch with each source's SHA-256, or not at all (T-303, T-304). The user starts a refresh from the Prices view (`frontend/src/views/Prices.tsx`), which first asks how to reach the sources, direct or a local SOCKS5 proxy (`POST /api/settings/price-proxy`, m0022), then runs it as a job (`services/price_jobs.py`, `POST /api/prices/refresh`, `GET /api/jobs/{id}`) and shows the last refresh, its staleness and its review flags' counts (`GET /api/prices/status`), with Coin Metrics' credit (CC BY-NC 4.0, ADR 0039; #272 stays open for any later view or export that shows prices). A refresh runs only on the route the view shows, and a queued one checks it again before any download (T-302). `e2e/tests/prices.spec.ts` covers the first-run choice, a refresh through a loopback proxy that fails and stores nothing, a refresh naming another route refused, and switching to direct. The merged PRs:
+   - the downloaders and checks: Bitstamp's daily prices (#245), the ECB's rates for EUR and GBP (#247), cents, rate checks and bounds (#249, #251), the download layer for flow F3 (#253, #255), the refresh over every source (#257), the cross-check and the stale flag (#261, #263, #265)
+   - the CSV fallback parser (#258, #260, #264)
+   - Coin Metrics' reference rate as the USD source (ADR 0039: #268; #269, re-landed as #277), and the sources' terms left to the user (ADR 0042: #282)
+   - the price storage and its batches (#326, #333, #336, #339), the price cache service (#329) and the read routes (#331)
+   - the proxy choice, the refresh as a job and the Prices view (#640)
+
+   As built, it differs from this plan in these ways:
+   - **Requests:** every refresh downloads each source's whole history. There is no incremental range, so not even its start depends on the cache (T-301).
+   - **Prices and events:** no report reads a price, and prices don't fill events' USD values; the user enters them (owner, 2026-12-04: not part of M5). So the per-event overrides above are the user's own entries, and holdings still show no value (M7's exception).
+   - **Proxy:** only a proxy on a loopback address is accepted, and the app trusts whatever listens there. A refresh already running keeps the route it started with (T-302).
+   - **Scheduling:** online, a refresh runs on the chain jobs' worker (architecture §3), so chain syncs and mempool passes wait behind it; one longer than the mempool limit (150 s) blocks traced wallets' reports until the next pass. The Prices view says so while one is queued or running.
+   - **Client:** not httpx (§6 above) but Python's `http.client` with the project's own SOCKS5 client (`prices/fetch.py`), so no new dependency. Besides the browser User-Agent and a generic Accept, `http.client` sends `Host` and `Accept-Encoding: identity`; nothing names the app or a library, but the header set and the TLS handshake differ from a browser's (T-302).
+   - **Reachability:** no test reaches the real sources (the network guard forbids it), so M5's check that every source is still reachable (§6 above, ADR 0039) is the one item left open: the owner's release-candidate pass for v1 runs a real price refresh, which reaches every F3 host (`community-api.coinmetrics.io`, `www.bitstamp.net`, `www.ecb.europa.eu`; `prices/fetch.py` `HOSTS`), and records it on #648.
+
+   Left open, by the owner's scope for v1 (2026-12-04: M5 is exactly the pieces above):
+   - **Reachability:** the owner's live check of every price source, during the v1 release-candidate test (#648, T-304).
+   - **CSV price upload:** the parser, service and storage are built, but there is no route or UI, so the fallback isn't reachable from the app; its body limit needs an ADR (#352, T-304).
+   - **E2E:** no E2E test covers a successful refresh (#642).
+   - **Cancel:** nothing cancels a running refresh after the user switches to a proxy (#644).
+   - **Wording:** some of the Prices view's refresh messages can mislead (#645).
+
+   **Test audit** (ENGINEERING §3.5; first pass by AI, recorded on the milestone-closing PR for the owner's approval): weak tests strengthened (43 strengthened with exact expected values, messages and refusals, one of them, `test_a_fetched_price_names_a_hashed_source_t303`, now reaching the hash rule it names; 3 deleted as duplicates of tests that assert more). It isn't approved yet. `prices/` and the price services aren't in `tax/`, `doxx/` or `chain/`, so no full `mutmut` run applies.
+
+   What M5 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-302, T-303, T-304, and T-408 for the price store's write and read checks) and the issues #246, #254, #256, #262, #270, #272 (Coin Metrics' credit in any later view or export that shows prices; no threat row), #281, #283, #327, #328, #330, #337, #338, #340, #352, #642, #644, #645 and #648.
 7. **M6 lot engine:**
    - events, per-account basis
    - identification timing

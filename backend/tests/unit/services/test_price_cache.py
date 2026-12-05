@@ -111,7 +111,8 @@ def test_a_cancelled_refresh_stores_nothing(conn: sqlite3.Connection) -> None:
 def test_a_refresh_storage_refuses_is_a_fixed_refusal_t304(conn: sqlite3.Connection) -> None:
     with pytest.raises(ImportRefused) as refused:
         cache(conn, result(hashes={REF: H})).refresh(None, threading.Event())  # a source left unhashed
-    assert "SHA-256" in str(refused.value)
+    # the fill's source, bitstamp:ohlc:btcusd, has no hash
+    assert str(refused.value) == "each fetched price's source has its SHA-256 in the refresh"
     assert conn.execute("SELECT count(*) FROM price").fetchone() == (0,)
 
 
@@ -169,8 +170,12 @@ def test_the_complete_days_end_at_the_moments_utc_date(conn: sqlite3.Connection)
     assert seen == [date(2025, 1, 11)]
     imports = PriceCache(conn, now=lambda: EAST)
     imports.import_csv(b"date,currency,price\n2025-01-10,USD,1.00\n")  # over in UTC
-    with pytest.raises(ImportRefused):
+    assert [(p.day, p.price) for p in store.prices(conn, "USD")] == [(date(2025, 1, 10), Decimal("1.00"))]
+    with pytest.raises(ImportRefused) as refused:
         imports.import_csv(b"date,currency,price\n2025-01-11,USD,1.00\n")  # not over yet
+    assert str(refused.value) == "the price file can't be used: check it against the documented format"
+    # the refused file stored nothing: the USD prices are still the earlier day's alone
+    assert [(p.day, p.price) for p in store.prices(conn, "USD")] == [(date(2025, 1, 10), Decimal("1.00"))]
 
 
 def test_a_moment_without_a_zone_is_refused_before_any_download(conn: sqlite3.Connection) -> None:
@@ -180,9 +185,9 @@ def test_a_moment_without_a_zone_is_refused_before_any_download(conn: sqlite3.Co
         calls.append(args)
 
     naive = PriceCache(conn, now=lambda: datetime(2025, 1, 10, 12), refresh=counting)
-    with pytest.raises(ImportRefused):
+    with pytest.raises(ImportRefused, match=r"^the price cache needs a timezone-aware time$"):
         naive.refresh(None, threading.Event())
-    with pytest.raises(ImportRefused):
+    with pytest.raises(ImportRefused, match=r"^the price cache needs a timezone-aware time$"):
         naive.import_csv(CSV)
     assert calls == []
 
@@ -191,7 +196,7 @@ def test_a_failed_download_stores_nothing_and_reaches_the_caller_t304(conn: sqli
     def failing(*args: object) -> None:
         raise PriceError("a source came back damaged")
 
-    with pytest.raises(PriceError):
+    with pytest.raises(PriceError, match=r"^a source came back damaged$"):
         PriceCache(conn, now=lambda: NOW, refresh=failing).refresh(None, threading.Event())
     assert conn.execute(
         "SELECT (SELECT count(*) FROM price), (SELECT count(*) FROM price_batch)"
@@ -203,7 +208,7 @@ def test_a_busy_db_is_busy(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyP
         raise DbBusy("the user DB is busy; try again in a moment")
 
     monkeypatch.setattr(store, "store_refresh", busy)
-    with pytest.raises(Busy):
+    with pytest.raises(Busy, match=r"^the user DB is busy; try again in a moment$"):
         cache(conn, result()).refresh(None, threading.Event())
 
 
