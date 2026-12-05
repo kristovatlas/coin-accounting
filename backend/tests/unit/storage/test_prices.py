@@ -214,9 +214,9 @@ def test_a_refresh_with_a_bad_record_stores_nothing(conn: sqlite3.Connection, kw
 
 
 def test_an_import_stores_only_the_users_own_prices(conn: sqlite3.Connection) -> None:
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^an import stores the user's own prices$"):
         pr.store_import(conn, [p("2025-01-01", "1.00")], file_hash=HASH, at=AT)
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^an import stores the user's own prices$"):
         pr.store_import(conn, [], file_hash=HASH, at=AT)
 
 
@@ -290,14 +290,14 @@ def test_an_import_records_its_files_hash_t303(conn: sqlite3.Connection) -> None
     assert conn.execute("SELECT kind, hashes FROM price_batch").fetchall() == [
         ("import", f'{{"upload": "{HASH}"}}')
     ]
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^an import records its file's SHA-256$"):
         pr.store_import(
             conn, [p("2025-01-02", "1.00", method="import", source="csv-import")], file_hash="x", at=AT
         )
 
 
 def test_an_empty_refresh_is_refused_t304(conn: sqlite3.Connection) -> None:
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^a refresh stores the prices it fetched$"):
         refresh(conn)
     assert conn.execute("SELECT count(*) FROM price_batch").fetchone() == (0,)
 
@@ -313,7 +313,7 @@ def test_clearing_an_import_lets_the_next_refresh_fill_the_day_again(conn: sqlit
     assert pr.price_on(conn, date(2025, 1, 2), "USD") == p("2025-01-02", "94000.50")
     kinds = [k for (k,) in conn.execute("SELECT kind FROM price_batch ORDER BY id")]
     assert kinds == ["refresh", "import", "clear", "refresh"]
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^clearing names the days$"):
         pr.clear_import(conn, [], "USD", at=AT)
 
 
@@ -439,14 +439,14 @@ def test_clearing_one_currency_leaves_the_others(conn: sqlite3.Connection) -> No
     "days", [[datetime(2025, 1, 1, tzinfo=UTC)], [date(2025, 1, 1), "2025-01-02"], "2025-01-01"]
 )
 def test_clearing_refuses_anything_but_days(conn: sqlite3.Connection, days: Any) -> None:
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^clearing names the days$"):
         pr.clear_import(conn, days, "USD", at=AT)
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^a price's currency is USD, EUR or GBP$"):
         pr.clear_import(conn, [date(2025, 1, 1)], "JPY", at=AT)
 
 
 def test_a_price_is_asked_for_by_a_day_not_a_moment(conn: sqlite3.Connection) -> None:
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^a price is asked for by day and a supported currency$"):
         pr.price_on(conn, datetime(2025, 1, 1, tzinfo=UTC), "USD")
 
 
@@ -504,16 +504,20 @@ def test_a_price_whose_batch_is_gone_is_refused_not_hidden_t408(conn: sqlite3.Co
         pr.prices(conn, "USD")
 
 
-def test_a_fetched_price_names_a_hashed_source_t303(conn: sqlite3.Connection) -> None:
-    with pytest.raises(pr.PriceStoreError):
-        refresh(conn, p("2025-01-01", "93000.12", source="unhashed"))
+@pytest.mark.parametrize(
+    "unhashed",
+    [
+        p("2025-01-01", "93000.12", source="coinmetrics:other"),  # Coin Metrics' family, not a hashed name
+        p("2025-01-01", "90000.10", "EUR", "fx", "ecb*coinmetrics:other"),  # a conversion's second part
+    ],
+)
+def test_a_fetched_price_names_a_hashed_source_t303(conn: sqlite3.Connection, unhashed: pr.Price) -> None:
+    with pytest.raises(
+        pr.PriceStoreError, match=r"^each fetched price's source has its SHA-256 in the refresh$"
+    ):
+        refresh(conn, unhashed)
     refresh(conn, p("2025-01-01", "90000.10", "EUR", "fx", "ecb*coinmetrics"))  # a conversion's parts
-    assert len(pr.prices(conn, "EUR")) == 1
-
-
-def test_a_reference_day_after_the_refresh_is_refused(conn: sqlite3.Connection) -> None:
-    with pytest.raises(pr.PriceStoreError):
-        refresh(conn, p("2025-01-01", "93000.12"), usd_through=date(2026, 10, 15))
+    assert pr.prices(conn, "EUR") == [p("2025-01-01", "90000.10", "EUR", "fx", "ecb*coinmetrics")]
 
 
 @pytest.mark.parametrize(
@@ -562,7 +566,7 @@ def test_each_batch_is_checked_once_per_read(
 
 def test_a_clear_that_matches_nothing_is_refused(conn: sqlite3.Connection) -> None:
     refresh(conn, p("2025-01-01", "93000.12"))
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^none of those days has an imported price$"):
         pr.clear_import(conn, [date(2025, 1, 1)], "USD", at=AT)
     assert conn.execute("SELECT count(*) FROM price_batch").fetchone() == (1,)
 
@@ -593,10 +597,13 @@ def test_a_price_changes_only_with_a_new_batch_and_batches_stay(conn: sqlite3.Co
         conn.execute("DELETE FROM price_batch")
 
 
+_LAST_REFERENCE = "^the reference rate's last day is the last reference price the refresh stores$"
+
+
 def test_the_reference_day_is_the_last_reference_price_stored(conn: sqlite3.Connection) -> None:
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=_LAST_REFERENCE):
         refresh(conn, p("2025-01-01", "93000.12"), usd_through=date(2025, 1, 5))  # past the cached days
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=_LAST_REFERENCE):
         refresh(conn, p("2025-01-01", "93000.12"), usd_through=None, usd_stale=True)
 
 
@@ -634,12 +641,12 @@ def test_a_day_refilled_after_a_clear_is_compared_with_its_last_fetch_t303(conn:
 
 @pytest.mark.parametrize("flags", [{"revised": []}, {"kept_import": []}])
 def test_a_caller_cant_write_the_modules_own_record(conn: sqlite3.Connection, flags: dict[str, Any]) -> None:
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^a refresh's revisions are the module's own record$"):
         refresh(conn, p("2025-01-01", "93000.12"), flags=flags)
 
 
 def test_a_source_name_has_no_star(conn: sqlite3.Connection) -> None:
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(pr.PriceStoreError, match=r"^a source's name has no '\*'$"):
         refresh(conn, p("2025-01-01", "93000.12"), hashes={"coinmetrics": HASH, "ecb*x": HASH})
 
 
@@ -684,7 +691,9 @@ def test_a_display_price_is_updated_and_recorded(conn: sqlite3.Connection) -> No
 def test_a_fetched_price_comes_from_the_source_its_method_names_adr0039(
     conn: sqlite3.Connection, method: str, source: str
 ) -> None:
-    with pytest.raises(pr.PriceStoreError):
+    with pytest.raises(
+        pr.PriceStoreError, match=r"^a fetched price's source is the one its method names \(ADR 0039\)$"
+    ):
         refresh(conn, p("2025-01-01", "93000.12", method=method, source=source))
 
 

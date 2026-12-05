@@ -136,10 +136,6 @@ def test_the_new_routes_need_a_session_t104(world: World, method: str, path: str
     assert world.cache.calls == [] and world.chosen() is None
 
 
-def test_the_proxy_is_unchosen_until_the_user_chooses_adr0039(world: World) -> None:
-    assert world.chosen() is None
-
-
 @pytest.mark.parametrize(
     ("body", "shown"),
     [
@@ -265,8 +261,9 @@ def test_a_refresh_is_a_job_that_reports_its_batch(world: World) -> None:
 def test_direct_refreshes_with_no_proxy(world: World) -> None:
     world.choose({"mode": "direct"})
     world.cache.go.set()
-    assert world.refresh().status == 202
-    assert world.finished()["state"] == "done"
+    reply = world.refresh()
+    assert reply.status == 202
+    assert world.finished() == {"id": reply.json()["job"], "state": "done", "error": None, "batch": 1}
     assert world.cache.calls == [None]
 
 
@@ -277,7 +274,7 @@ def test_one_refresh_at_a_time(world: World) -> None:
     reply = world.refresh()
     assert (reply.status, reply.json()) == (409, {"error": "A price refresh is already queued or running"})
     world.cache.go.set()
-    assert world.finished()["id"] == first
+    assert world.finished() == {"id": first, "state": "done", "error": None, "batch": 1}
     assert world.refresh().status == 202
 
 
@@ -606,7 +603,10 @@ def test_a_damaged_batch_never_hides_the_jobs_outcome_t408(world: World) -> None
     world.db.execute("DROP TRIGGER price_batch_is_append_only_update")  # damage that bypasses the module
     world.db.execute("UPDATE price_batch SET flags = '{}'")
     status = call(world.app, "GET", "/api/prices/status", headers=world.auth)
-    assert status.status == 422 and "backup" in status.json()["error"]
+    assert (status.status, status.json()) == (
+        422,
+        {"error": "a stored price is damaged (T-408): restore the user DB from a backup"},
+    )
     reply = _job(world, job)
     assert (reply.status, reply.json()) == (
         200,
@@ -653,7 +653,8 @@ def test_offline_the_runtime_starts_a_worker_for_price_refreshes_and_stops_it(
     auth = {"Authorization": f"Bearer {session}"}
     call(rt.app, "POST", "/api/settings/price-proxy", headers=auth, json_body={"mode": "direct"})
     before = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body=DIRECT_BODY)
-    assert before.status == 503  # the launcher hasn't started the worker yet
+    # the launcher hasn't started the worker yet
+    assert (before.status, before.json()) == (503, {"error": price_jobs.NOT_READY})
     assert rt.start_chain_jobs is not None
     worker = rt.start_chain_jobs()
     try:
@@ -717,6 +718,8 @@ def test_online_a_refresh_runs_on_the_chain_jobs_worker(
         job = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body=DIRECT_BODY).json()["job"]
         wait_for(lambda: (j := worker.job(job)) is not None and j.state is jobs.State.DONE)
         assert worker.job(job).name == "prices"  # type: ignore[union-attr]
+        status = call(rt.app, "GET", "/api/prices/status", headers=auth).json()["refresh_job"]
+        assert status == {"id": job, "state": "done", "error": None, "batch": 5}  # FakeCache's batch
     finally:
         worker.stop()
         db.close()

@@ -6,7 +6,8 @@ Core's `scanblocks` skips a filter range it can't read without saying so: `compl
 
 1. **The stop height** S is at most the filter index's height and at most the tip minus `TIP_WINDOW`,
    and `getblockhash(S)` is recorded once, before the first range.
-2. **Bounded ranges** of at most `RANGE_BLOCKS`, each processed and committed on its own.
+2. **Bounded ranges** of at most `RANGE_BLOCKS`, each processed and committed on its own. Each
+   `scanblocks start` may take up to `SCAN_SECONDS` on the chain jobs' client.
 3. **After each range** the filter index must still reach S and `getblockhash(S)` must be unchanged;
    otherwise the range's results are discarded (`StaleScanError`). Every range is checked against the
    same S, and against the block the subject's coverage continues from (its *anchor*), which must
@@ -70,8 +71,15 @@ from coinacct.storage.chain_state import Tip
 from coinacct.storage.db import Connection, transaction
 
 FILTER_INDEX: Final = "basic block filter index"
-# PLAN §1: sized from the M1 mainnet perf check (run by the human); these are the planned defaults.
-RANGE_BLOCKS: Final = 50_000
+# PLAN §1, sized by M1's mainnet perf check (the owner's, 2026-12-04): `scanblocks` reads about one
+# block per disk seek, 7-10 ms a block on a hard drive whatever the scripts, so a range of 10,000
+# blocks takes about 70 s there (50,000 took 376-412 s, past the client's default 120 s timeout).
+RANGE_BLOCKS: Final = 10_000
+# How long the chain jobs' client waits for one `scanblocks start` (`rpc.RpcClient`'s `scan_timeout`);
+# every other call keeps the default 120 s. 15 minutes: over ten times M1's 70 s per range, for a
+# cold cache or a busy disk. A running scan doesn't hold up shutdown: the abort client asks the node
+# to end it, and the worker is a daemon.
+SCAN_SECONDS: Final = 900.0
 TIP_WINDOW: Final = 100
 ACTIVITY_BLOCKS: Final = 200
 ACTIVITY_BUDGET: Final = 1_000

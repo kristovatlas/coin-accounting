@@ -11,7 +11,9 @@
 - **Offline,** with no node to poll, the worker runs alone (`start_worker`), for price refreshes.
 - **At shutdown** (§3 step 2): the poller stops, every job is cancelled (a running sync starts no
   further range), and if the app's in-flight scan marker is set, `scanblocks abort` is sent on a
-  client with a short timeout, so the node isn't left scanning for a client that's gone. Then the
+  client with a short timeout, so the node isn't left scanning for a client that's gone (the
+  scan's own call may wait `chain.scans.SCAN_SECONDS` or more; the abort is a bounded attempt, and
+  if it fails the kept marker lets the next start recover the scan). Then the
   worker gets a short join, and the marker is read once more for a range that started just as
   the cancel was set. Each wait is bounded (each abort runs on its own thread, joined for
   `ABORT_SECONDS`), so the step ends within `SHUTDOWN_STEP_SECONDS`, well inside the shutdown
@@ -35,7 +37,7 @@ from typing import Final
 
 from coinacct.chain import node_checks
 from coinacct.chain.mempool import UNKNOWN, MempoolView
-from coinacct.chain.scans import Scan
+from coinacct.chain.scans import SCAN_SECONDS, Scan
 from coinacct.chain.txs import ChainRpc
 from coinacct.domain.secret import Secret
 from coinacct.services import chain_sync, imports
@@ -462,7 +464,9 @@ def start_chain_jobs(  # noqa: PLR0913 - the endpoint, its credentials, the DB, 
     mempool: LastMempool | None = None,
 ) -> ChainJobs:
     """Start the job worker and the tip poller against the configured node (online mode only)."""
-    rpc = node_checks.connect(host, port, user, password)
+    # A range's `scanblocks start` may take minutes on a hard drive (M1); every other call keeps
+    # the default timeout, and the abort client its short one.
+    rpc = node_checks.connect(host, port, user, password, scan_timeout=SCAN_SECONDS)
     abort_rpc = node_checks.connect(host, port, user, password, timeout=ABORT_SECONDS)
     worker = JobWorker()
     poller = TipPoller(rpc, db, worker, subjects, discover=discover, mempool=mempool)

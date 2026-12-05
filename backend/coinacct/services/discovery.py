@@ -13,7 +13,7 @@ transaction costs nothing to broadcast and replace, so mempool use would let a t
 window, and force a full rescan, at will (T-205, T-207). Confirmed use costs them a fee (though one
 transaction paying successive window edges can drive several steps, #202), and `AUTO_RANGE_END`
 bounds the steps: beyond it the window is reported as full for the user to decide
-(the schema allows up to 100,000). The cap is provisional until the M1 perf check sizes it (PLAN §1).
+(the schema allows up to 100,000). M1's perf check kept the cap (PLAN §1, 2026-12-04).
 
 Each wider window is a new scan subject, scanned from the descriptor's start over the whole window
 (`services.imports`): simple, and correct whatever the earlier coverage, at the cost of rescanning

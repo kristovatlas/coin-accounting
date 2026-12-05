@@ -116,8 +116,19 @@ def test_the_cached_prices_are_listed_by_currency_with_their_batch(world: World)
             {"day": "2025-01-01", "price": "93000.12", "method": "reference", "source": REF, "batch": batch}
         ],
     }
-    eur = world.get("/api/prices?currency=EUR").json()["prices"]
-    assert [(p["price"], p["method"]) for p in eur] == [("90000.10", "fx")]
+    eur = world.get("/api/prices?currency=EUR").json()
+    assert eur == {
+        "currency": "EUR",
+        "prices": [
+            {
+                "day": "2025-01-01",
+                "price": "90000.10",
+                "method": "fx",
+                "source": f"ecb:eurofxref-hist*{REF}",
+                "batch": batch,
+            }
+        ],
+    }
 
 
 @pytest.mark.parametrize("currency", ["JPY", "usd", ""])
@@ -175,7 +186,7 @@ def test_a_busy_db_is_a_503(tmp_path: Path) -> None:
     session = call(app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
     for path in ("/api/prices", "/api/prices/status"):
         reply = call(app, "GET", path, headers={"Authorization": f"Bearer {session}"})
-        assert reply.status == 503 and "busy" in reply.json()["error"]
+        assert (reply.status, reply.json()) == (503, {"error": "the user DB is busy; try again in a moment"})
 
 
 @pytest.mark.parametrize(
@@ -215,7 +226,7 @@ def test_a_damaged_batch_is_a_422_on_the_status_t408(world: World) -> None:
     world.db.execute("DROP TRIGGER price_batch_is_append_only_update")
     world.db.execute("UPDATE price_batch SET flags = '{}'")  # the module's own record is gone
     reply = world.get("/api/prices/status")
-    assert reply.status == 422 and "backup" in reply.json()["error"]
+    assert (reply.status, reply.json()) == (422, {"error": BACKUP})
 
 
 def test_a_stale_refresh_keeps_the_last_day_an_earlier_one_priced(world: World) -> None:
@@ -343,7 +354,7 @@ def test_an_older_damaged_refresh_is_refused_too_t408(world: World) -> None:
     )
     for path in ("/api/prices", "/api/prices?currency=EUR"):
         reply = world.get(path)
-        assert reply.status == 422 and "backup" in reply.json()["error"]
+        assert (reply.status, reply.json()) == (422, {"error": BACKUP})
 
 
 @pytest.mark.parametrize(
