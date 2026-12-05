@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from coinacct import launcher
-from coinacct.chain import node_checks
+from coinacct.chain import node_checks, scans
 from coinacct.chain.mempool import UNKNOWN, MempoolView, PendingActivity
 from coinacct.chain.scans import Scan
 from coinacct.domain.secret import Secret
@@ -270,17 +270,27 @@ def test_start_chain_jobs_polls_at_once_and_stops_cleanly(
     node = Node(500)
     seen: list[tuple[str, int, str]] = []
 
-    timeouts: list[float | None] = []
+    timeouts: list[tuple[float | None, float | None]] = []
 
-    def connect(host: str, port: int, user: str, password: Secret, *, timeout: float | None = None) -> Node:
+    def connect(  # noqa: PLR0913 - node_checks.connect's signature
+        host: str,
+        port: int,
+        user: str,
+        password: Secret,
+        *,
+        timeout: float | None = None,
+        scan_timeout: float | None = None,
+    ) -> Node:
         seen.append((host, port, user))
-        timeouts.append(timeout)
+        timeouts.append((timeout, scan_timeout))
         return node
 
     monkeypatch.setattr(node_checks, "connect", connect)
     running = jobs.start_chain_jobs("127.0.0.1", 18443, "ro-client", Secret("pw"), db=conn)
     assert seen == [("127.0.0.1", 18443, "ro-client")] * 2
-    assert timeouts == [None, jobs.ABORT_SECONDS]  # the shutdown abort's client has a short timeout
+    # The jobs' client waits SCAN_SECONDS for a scan alone (M1); the shutdown abort's has a short timeout.
+    assert timeouts == [(None, scans.SCAN_SECONDS), (jobs.ABORT_SECONDS, None)]
+    assert scans.SCAN_SECONDS == 900.0  # the owner's choice after M1's perf check (2026-12-04)
     wait_for(lambda: last_tip(conn) == Tip(bh(500), 500))  # the first poll caught up
     assert not running.stopped  # the launcher keeps the DB open until this is true
     running.stop()

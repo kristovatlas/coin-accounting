@@ -7,6 +7,7 @@ same checks run against a real regtest node in tests/integration.
 
 from __future__ import annotations
 
+import http.client
 from collections.abc import Callable
 from typing import Any
 
@@ -18,9 +19,12 @@ from coinacct.chain.node_checks import (
     NodeFacts,
     Problem,
     check_node,
+    connect,
     evaluate,
 )
-from coinacct.rpc import RpcAuthError, RpcForbiddenError, RpcTransportError
+from coinacct.domain.secret import Secret
+from coinacct.rpc import DEFAULT_TIMEOUT, RpcAuthError, RpcForbiddenError, RpcTransportError
+from tests.stub_http import ConnectionRecorder
 
 
 def facts(**overrides: Any) -> NodeFacts:
@@ -203,3 +207,22 @@ def test_a_malformed_index_entry_fails_closed() -> None:
     bad["txindex"] = {"synced": "yes", "best_block_height": 200}
     result = check_node(FakeNode([bad]), "regtest")
     assert [f.problem for f in result.findings] == [Problem.MALFORMED_REPLY]
+
+
+def test_connect_gives_a_scan_its_own_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    connections = ConnectionRecorder()
+    monkeypatch.setattr(http.client, "HTTPConnection", connections)
+    scan = ["start", ["addr(bcrt1qexample)"], 0, 9]
+    node = connect("127.0.0.1", 18443, "ro-client", Secret("pw"), timeout=7.0, scan_timeout=900.0)
+    assert node.call("scanblocks", scan) == {"completed": True}
+    node.call("getblockcount")
+    connect("127.0.0.1", 18443, "ro-client", Secret("pw"), timeout=7.0).call("scanblocks", scan)
+    connect("127.0.0.1", 18443, "ro-client", Secret("pw"), scan_timeout=900.0).call("getblockcount")
+    connect("127.0.0.1", 18443, "ro-client", Secret("pw")).call("scanblocks", scan)
+    assert connections.calls == [
+        ("scanblocks", "start", 900.0),
+        ("getblockcount", None, 7.0),
+        ("scanblocks", "start", 7.0),  # without a scan timeout, a scan has the client's
+        ("getblockcount", None, DEFAULT_TIMEOUT),
+        ("scanblocks", "start", DEFAULT_TIMEOUT),
+    ]

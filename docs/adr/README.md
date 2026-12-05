@@ -59,5 +59,6 @@ MADR-format records of significant decisions (see [ADR 0001](0001-record-decisio
 | [0050](0050-mark-changes-not-first-entries.md) | Coin tracing marks changes after the fact, not first entries |
 | [0051](0051-toolchain-hash-pins-for-v1.md) | Hash-pinned toolchain downloads, without signature checks, for v1 |
 | [0052](0052-linked-sats-spent-first.md) | Within one lot, a traced transaction spends the linked sats first |
+| [0053](0053-m1-perf-check-scan-sizes.md) | M1 perf check: scan range and timeout sizes, window cap kept |
 
 Template: [0000-template.md](0000-template.md).

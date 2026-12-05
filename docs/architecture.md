@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| Version | 0.2.10 (status: see ADR 0014, ADR 0029, ADR 0034, ADR 0035, ADR 0036, ADR 0039, ADR 0043, ADR 0045) |
-| Last updated | 2026-11-29 |
+| Version | 0.2.11 (status: see ADR 0014, ADR 0029, ADR 0034, ADR 0035, ADR 0036, ADR 0039, ADR 0043, ADR 0045, ADR 0053) |
+| Last updated | 2026-12-04 |
 | Scope | v1: Bitcoin (Bitcoin Core), single user, Linux + macOS |
 | Related | [`PLAN.md`](../PLAN.md) · [`THREAT_MODEL.md`](THREAT_MODEL.md) (IDs such as TB1, T-203, F2 refer to it) · [`ENGINEERING.md`](ENGINEERING.md) |
 
@@ -333,7 +333,7 @@ Progress for the user comes from the job's range counter. `scanblocks status` ne
 
 **Scan subjects.** Each imported descriptor is one subject: its window (indexes 0 to its end) from its start height. Imported addresses are grouped into `raw(<script>)` subjects, at most 16 per start height, by a hash of each script. An address that a descriptor already derives, from the same or an earlier start height, gets no subject of its own. A subject's name is a digest of what it scans, so a wider window, a new address in a group, or an earlier start height is a new subject, scanned from its start (T-210).
 
-**Window growth.** After each sync, every ranged descriptor whose own scan finished, and whose highest **confirmed** used index is within its gap limit of the window's end, grows: to at least that index plus the gap limit, and at least to double its size, by at most 1,000 indexes at once, and never past index 10,000 by itself (provisional until the perf check; beyond it the window is reported as full). A descriptor still waiting, or over its budget, isn't grown. Growth runs once a sync that wasn't cancelled returns with a target, whether or not every subject reached it (so a finished descriptor can grow while another subject keeps the target unfinished), and the wider window is scanned at the next poll; until then its new scripts read "not scanned yet" (T-210). Unconfirmed use never grows a window: anyone who knows the xpub could otherwise grow it, and force a rescan, at will (T-205, ADR 0036).
+**Window growth.** After each sync, every ranged descriptor whose own scan finished, and whose highest **confirmed** used index is within its gap limit of the window's end, grows: to at least that index plus the gap limit, and at least to double its size, by at most 1,000 indexes at once, and never past index 10,000 by itself (kept by M1's perf check, ADR 0053; beyond it the window is reported as full). A descriptor still waiting, or over its budget, isn't grown. Growth runs once a sync that wasn't cancelled returns with a target, whether or not every subject reached it (so a finished descriptor can grow while another subject keeps the target unfinished), and the wider window is scanned at the next poll; until then its new scripts read "not scanned yet" (T-210). Unconfirmed use never grows a window: anyone who knows the xpub could otherwise grow it, and force a rescan, at will (T-205, ADR 0036).
 
 The scan target is the tip the last catch-up (§8.4) recorded. A subject that can't be extended now (a range that failed its guard three times, a busy scan slot, a lagging filter index, a budget the user hasn't agreed to) doesn't fail the job: it leaves the catch-up unfinished, and the tip poller queues the sync again. A subject over its budget alone waits for the next tip instead, so its refused range isn't rescanned every poll (ADR 0035).
 
@@ -424,3 +424,4 @@ flowchart LR
 | 2026-10-09 | 0.2.8 | USD prices from Coin Metrics' daily reference rate (ADR 0039): §7's data-flow label reads "daily USD price", not "daily VWAP": the source is decided by ADR 0039, not by the diagram. §5's F3 row names no hosts, so it is unchanged |
 | 2026-10-13 | 0.2.9 | Network fees are never a taxable event (ADR 0043): §6 drops the fee-treatment setting from the user DB's settings, and §7's engine label reads "fees", not "fees by role". (Recorded here on 2026-11-29: ADR 0043 changed the text and recorded its hash, but added no version row.) |
 | 2026-11-29 | 0.2.10 | §3: the ledger view, the JSON reports and report exports run on the request workers, each engine run over one snapshot with no node or network call and no DB write, an export's only write its file; "long work" is named (scan ranges, activity batches, price refreshes); the job worker no longer lists report generation; §6's Temp row lists an export while it is written (ADR 0045) |
+| 2026-12-04 | 0.2.11 | §8.2: the window cap at index 10,000 is no longer provisional; M1's mainnet perf check kept it (ADR 0053) |
