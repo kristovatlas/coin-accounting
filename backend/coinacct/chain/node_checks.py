@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
 from coinacct.domain.secret import Secret
-from coinacct.rpc import RpcAuthError, RpcClient, RpcError, RpcForbiddenError
+from coinacct.rpc import DEFAULT_TIMEOUT, RpcAuthError, RpcClient, RpcError, RpcForbiddenError
 
 # Bitcoin Core 31.1 (ADR 0029; 31.0 was the first release with txospenderindex, ADR 0004).
 # getnetworkinfo reports the version as MMmmpp: 31.1.0 is 310100.
@@ -94,13 +94,21 @@ class MalformedReplyError(ValueError):
     """A reply didn't have the expected shape."""
 
 
-def connect(host: str, port: int, user: str, password: Secret, *, timeout: float | None = None) -> NodeRpc:
+def connect(  # noqa: PLR0913 - the endpoint, its credentials and two keyword-only timeouts
+    host: str,
+    port: int,
+    user: str,
+    password: Secret,
+    *,
+    timeout: float | None = None,
+    scan_timeout: float | None = None,
+) -> NodeRpc:
     """The node's RPC client. Only `chain/` reaches `rpc` (architecture §2), so the services that run
     the checks get their client here; the endpoint was checked to be loopback by `config`. `timeout`
-    replaces the default per-call timeout (the shutdown abort's must be short)."""
-    if timeout is None:
-        return RpcClient(host, port, user, password)
-    return RpcClient(host, port, user, password, timeout=timeout)
+    replaces the default per-call timeout (the shutdown abort's must be short); `scan_timeout`, the
+    one for `scanblocks start` alone (the chain jobs' client, `chain.scans.SCAN_SECONDS`)."""
+    limit = DEFAULT_TIMEOUT if timeout is None else timeout
+    return RpcClient(host, port, user, password, timeout=limit, scan_timeout=scan_timeout)
 
 
 def evaluate(facts: NodeFacts, expected_chain: str | None) -> list[Finding]:
