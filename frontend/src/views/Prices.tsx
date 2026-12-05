@@ -56,7 +56,7 @@ function message(error: unknown): string {
 function describe(proxy: PriceProxy): string {
   return proxy.mode === "direct"
     ? "Directly: the price sources see your IP address."
-    : `Through the SOCKS5 proxy at ${proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host}:${proxy.port}: if that is your own Tor (or other proxy), the price sources see its exit (for Tor, a Tor exit), not this machine. The app trusts whatever listens on that port on this machine.`;
+    : `Through the SOCKS5 proxy at ${proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host}:${proxy.port}: the price sources see the proxy's exit: a Tor exit if it is Tor, but this machine's IP address if the proxy connects out directly. The app trusts whatever listens on that port on this machine.`;
 }
 
 /** The first-run choice, and the form to change it later. */
@@ -90,7 +90,8 @@ function ProxyChoice({
       <legend>How should the app reach the price sources?</legend>
       <p>
         The price sources see the app's requests: directly, from your IP address; through a SOCKS5 proxy, from the
-        proxy's exit (for Tor, a Tor exit). The requests are the same for everyone and never depend on your records.
+        proxy's exit (for Tor, a Tor exit; a proxy that connects out directly still shows your IP address). The
+        requests are the same for everyone and never depend on your records.
       </p>
       <label>
         <input
@@ -287,7 +288,7 @@ export function Prices({ session }: { session: string }) {
       <button
         id="prices-refresh"
         type="button"
-        disabled={busy || running || proxy === null || proxy === undefined}
+        disabled={busy || running || changing || proxy === null || proxy === undefined}
         onClick={() => void onRefresh()}
       >
         Refresh prices

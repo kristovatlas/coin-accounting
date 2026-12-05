@@ -66,6 +66,7 @@ test("the first run asks how to reach the price sources; a failed refresh stores
 
     // Change the choice to direct, and see it saved (but don't refresh: that would reach the internet).
     await prices.locator("#price-proxy-change").click();
+    await expect(prices.locator("#prices-refresh")).toBeDisabled(); // not with an unsaved choice on screen
     await prices.locator("#price-proxy-direct").check();
     await prices.locator("#price-proxy-save").click();
     await expect(prices.locator("#price-proxy")).toContainText("Directly: the price sources see your IP address.");
