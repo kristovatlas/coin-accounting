@@ -121,6 +121,39 @@ def test_one_refresh_at_a_time(world: World) -> None:
     assert world.finished() == Outcome(second, "done", batch=7)
 
 
+def test_a_refresh_reported_over_may_be_followed_at_once_and_only_queues_behind_it(world: World) -> None:
+    """The job records its outcome just before the worker marks it finished: from then on the user sees
+    it over, so a new refresh is accepted rather than refused as already running; it waits on the one
+    worker thread, so the two never run at once."""
+    recorded, hold = threading.Event(), threading.Event()
+    record = world.refresh._record
+
+    def record_then_hold(*args: Any, **kwargs: Any) -> None:
+        record(*args, **kwargs)
+        recorded.set()
+        assert hold.wait(5)  # the window: outcome recorded, the worker's job still running
+
+    world.refresh._record = record_then_hold  # type: ignore[method-assign]
+    world.cache.go.set()
+    first = world.refresh.start()
+    try:
+        assert recorded.wait(5)
+        assert world.refresh.latest() == Outcome(first, "done", batch=7)
+        assert world.worker.pending("prices")
+        second = world.refresh.start()  # not refused with ALREADY
+        assert second != first
+        assert world.worker.job(first).state is jobs.State.RUNNING  # type: ignore[union-attr]
+        assert world.worker.job(second).state is jobs.State.QUEUED  # type: ignore[union-attr]
+        assert world.refresh.latest() == Outcome(second, "queued")
+        assert world.cache.calls == [TOR]  # the second hasn't started
+        with pytest.raises(RefreshRefused, match="already queued or running"):
+            world.refresh.start()  # the new one is queued: a third is refused
+    finally:
+        hold.set()
+    assert world.finished() == Outcome(second, "done", batch=7)
+    assert world.cache.calls == [TOR, TOR]
+
+
 def test_a_queued_refresh_counts_too(world: World) -> None:
     block = threading.Event()
     world.worker.submit("sync", lambda cancelled: block.wait(5))  # a chain job holds the worker

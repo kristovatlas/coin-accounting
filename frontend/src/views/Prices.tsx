@@ -19,6 +19,9 @@ import {
 } from "../api/client";
 
 const POLL_MS = 1000;
+// After this many status reads fail in a row, stop waiting to see an accepted refresh's job: Refresh is
+// enabled again (the server refuses with a 409 if one is really queued or running).
+const MAX_MISSES = 3;
 const DIGITS = /^[0-9]{1,5}$/;
 
 export const ATTRIBUTION =
@@ -121,6 +124,7 @@ export function Prices({ session }: { session: string }) {
   const [status, setStatus] = useState<PriceStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [awaiting, setAwaiting] = useState<number | null>(null); // a refresh accepted, its job not yet seen
+  const [misses, setMisses] = useState(0); // status reads failed in a row
   const [tick, setTick] = useState(0);
   const [changing, setChanging] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -136,8 +140,12 @@ export function Prices({ session }: { session: string }) {
       if (mine !== statusSeq.current) return;
       setStatus(p);
       setStatusError(null);
+      setMisses(0);
     } catch (e) {
-      if (mine === statusSeq.current) setStatusError(message(e));
+      if (mine === statusSeq.current) {
+        setStatusError(message(e));
+        setMisses((m) => m + 1);
+      }
     }
   }, [session]);
 
@@ -159,9 +167,16 @@ export function Prices({ session }: { session: string }) {
   }, [readSettings, readStatus]);
 
   const job = status?.refresh_job ?? null;
-  const running =
-    (job !== null && (job.state === "queued" || job.state === "running")) ||
-    (awaiting !== null && (job === null || job.id !== awaiting));
+
+  // Stop waiting on an accepted refresh once a status read shows its job, or a later one (job ids only
+  // grow, so another client's newer refresh counts), or once reads keep failing. From then on, whether a
+  // refresh runs comes from the job's state alone.
+  useEffect(() => {
+    if (awaiting === null) return;
+    if ((job !== null && job.id >= awaiting) || misses >= MAX_MISSES) setAwaiting(null);
+  }, [awaiting, job, misses]);
+
+  const running = (job !== null && (job.state === "queued" || job.state === "running")) || awaiting !== null;
 
   // While a refresh is queued or running, poll its status; each poll, failed or not, arms the next.
   useEffect(() => {
@@ -200,6 +215,7 @@ export function Prices({ session }: { session: string }) {
     setError(null);
     try {
       const reply = await refreshPrices(session);
+      setMisses(0);
       setAwaiting(reply.job);
     } catch (e) {
       setError(message(e)); // a 409 may mean one started elsewhere: the status read below shows it
@@ -234,6 +250,11 @@ export function Prices({ session }: { session: string }) {
           <button id="price-proxy-change" type="button" disabled={busy} onClick={() => setChanging(true)}>
             Change
           </button>
+        </p>
+      )}
+      {job?.state === "running" && proxy && ( // a queued refresh reads the choice when it starts (T-302)
+        <p id="price-proxy-running-note">
+          The running refresh keeps the route it started with; the next one uses the new choice.
         </p>
       )}
 

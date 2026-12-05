@@ -47,7 +47,9 @@ class Settings:
         self._writer, self._open_reader = writer, open_reader
 
     def values(self) -> Values:
-        """The settings, with their defaults where unset. A damaged one is storage's T-408 refusal."""
+        """The settings, with their defaults where unset. A damaged time zone or confirmation threshold
+        is storage's T-408 refusal of the whole read; a damaged price proxy choice is reported as
+        `price_proxy_error` instead, beside the others."""
         with _refused():
             reader = self._open_reader()
             try:

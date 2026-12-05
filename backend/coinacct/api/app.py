@@ -89,8 +89,9 @@ Routes:
   DB failure (a full disk, an I/O error) a 422 with "see the log". `POST /api/prices/refresh`, through
   `services.price_jobs.PriceRefresh`, queues a refresh on the job worker (§3) and replies 202 with its
   job id; refused with a fixed message as a 409 while the user hasn't chosen how to reach the sources
-  or while a refresh is queued or running, and as a 503 once shutdown has begun (ADR 0039: only when
-  the user asks).
+  or while a refresh is queued or running, and as a 503 before the job worker runs ("not ready") or
+  once shutdown has begun; a damaged stored choice is the 422 T-408 refusal with its remedy, and a
+  busy DB a 503 (ADR 0039: only when the user asks).
 - History (bearer; PLAN §3), through `services.history.History`, from the chain cache only, as of the
   last finished sync (`as_of`; each address's `scanned_to` says how far its own history is scanned):
   - `GET /api/addresses[?tax_account_id=N]`: every address, with its owner, balance, UTXO count and
