@@ -10,6 +10,8 @@ The app has three parts on your machine:
 
 Do this on a machine where you don't do software development or run AI coding agents. Code left in the working tree by a compromised tool would run with access to your data (THREAT_MODEL R-6).
 
+The app is meant for a **single-user machine**. Other OS accounts on the same machine are outside the supported setup: while Core isn't running, another account could listen on Core's RPC port and receive the app's credentials and lookups (R-10).
+
 ## 1. Requirements
 
 - **Linux** (x86_64 or arm64) or **macOS** (Apple silicon or Intel).
@@ -17,6 +19,7 @@ Do this on a machine where you don't do software development or run AI coding ag
 - A browser.
 - **Bitcoin Core 31.1 or newer**, set up as in step 2.
 - **An encrypted volume** for the data directory (step 3).
+- **No other users** on the machine (see above).
 
 ## 2. Bitcoin Core
 
@@ -54,7 +57,7 @@ Turning on an index on an existing node makes Core build it in the background, w
    rpcwhitelist=ro-client:getblockchaininfo,getnetworkinfo,getindexinfo,getblockcount,getbestblockhash,getblockhash,getblockheader,getblock,getrawtransaction,gettxout,gettxspendingprevout,scanblocks,getdescriptoractivity,getchaintips,deriveaddresses,getdescriptorinfo
    ```
 
-   `server=1` is needed only for Bitcoin-Qt; `bitcoind` serves RPC anyway.
+   `server=1` is needed only for Bitcoin-Qt; `bitcoind` serves RPC anyway. Use `127.0.0.1` in the app's `config.toml` too: `::1` works only if you also add `rpcbind=::1` and `rpcallowip=::1`.
 4. **Other RPC users.** Once any `rpcwhitelist` line exists, Core gives every *other* RPC user an empty whitelist, so they can call nothing (this can include `bitcoin-cli` using Core's cookie file). If you need them to keep full access, add `rpcwhitelistdefault=0`. The app's user keeps its own whitelist either way.
 5. Restart Core.
 
@@ -62,9 +65,13 @@ Turning on an index on an existing node makes Core build it in the background, w
 
 Also recommended (THREAT_MODEL T-203, T-204): leave Core's REST interface off (no `rest=1`), and don't run Core with `debug=rpc` or `debug=http`, which log every call.
 
+**On Linux, an RPC port below 1024** (R-10). Only root can listen on such a port, so another account can't stand in for Core while it is stopped. Set `rpcport=` to an unused port below 1024, use the same `port` in `config.toml`, and let `bitcoind` bind it without running as root (for example systemd's `AmbientCapabilities=CAP_NET_BIND_SERVICE`). This holds only while `sysctl net.ipv4.ip_unprivileged_port_start` is 1024, the kernel's default. Either way, start Core before the app.
+
 ### A node on another machine
 
-The app connects only to a literal loopback address, with no override (T-202). To use a node elsewhere, open an SSH tunnel that ends on loopback, for example `ssh -N -L 8332:127.0.0.1:8332 <username>@<node-host>`, and point the app at `127.0.0.1` port `8332`. The node's own settings above still apply.
+The app connects only to a literal loopback address, with no override (T-202). To use a node elsewhere, open an SSH tunnel that ends on loopback, for example `ssh -N -L 8332:127.0.0.1:8332 <username>@<node-host>`, and point the app at `127.0.0.1` port `8332`. The node's own settings above still apply. Open the tunnel before you start the app.
+
+The tunnel's local port is the one R-10 is about, and binding a local port below 1024 means running `ssh` as root. With an unprivileged port such as 8332, another account on this machine could listen on it while the tunnel is down, which is one more reason for a single-user machine.
 
 ## 3. The data directory
 
@@ -78,7 +85,7 @@ The data directory must be:
 
 The app refuses an unencrypted directory. Its `--allow-unencrypted-storage` flag is only for test networks (regtest, signet, testnet) and is never accepted on mainnet.
 
-Everything the app writes stays under the data directory: the database (`db.sqlite`), `logs/coinacct.log`, `tmp/` and `exports/`. Mount points inside it are refused. A filesystem without Unix permissions (FAT, exFAT, NTFS) is accepted but logged as a warning, since file modes can't protect it there.
+Everything the app writes stays under the data directory: the database (`db.sqlite`, with its `db.sqlite-wal` and `db.sqlite-shm` files), `logs/coinacct.log`, `tmp/` and `exports/`. The one exception is the short-lived launch file, which on Linux goes in `$XDG_RUNTIME_DIR` (step 5). Mount points inside it are refused. A filesystem without Unix permissions (FAT, exFAT, NTFS) is accepted but logged as a warning, since file modes can't protect it there.
 
 Create it, for example:
 
@@ -99,8 +106,8 @@ user = "ro-client"
 password = "<password>"
 ```
 
-- `host` must be a **literal loopback address**: `127.0.0.1` or `::1`. Names, even `localhost`, are refused.
-- `port` is Core's RPC port: 8332 on mainnet unless you changed it.
+- `host` must be a **literal loopback address**: `127.0.0.1` or `::1` (see step 2 for `::1`). Names, even `localhost`, are refused.
+- `port` is Core's RPC port: 8332 on mainnet unless you changed it (`rpcport=`, or the tunnel's local port).
 - `user` and `password` are the ones from step 2. The password is the plain one `rpcauth.py` printed, not the hash.
 - Any other key or section is an error, so a typo can't silently fall back to a default.
 
@@ -109,6 +116,8 @@ The file must be a regular file (not a link), owned by you, on the same filesyst
 ```
 chmod 600 <volume>/coinacct/config.toml
 ```
+
+The file holds the password, so write it with an editor that leaves no swap, backup or undo copies outside the volume (for vim: `vim -n -i NONE <volume>/coinacct/config.toml`). Don't put the password on a command line, where your shell's history would save it.
 
 ## 4. Install
 
@@ -124,7 +133,7 @@ make frontend
 - `make bootstrap` installs the app's dependencies exactly as the lockfiles say, through Socket Firewall (ENGINEERING §2.3).
 - `make frontend` builds the web pages into `frontend/dist`. Without it, the app serves a bare placeholder page instead of its screens.
 
-These three need the internet; the app itself doesn't, except for price downloads. Both install steps refuse to run if the repository's dependency or toolchain files differ from `origin/main`, the approved versions (ENGINEERING §2.4). `make help` lists every target.
+`make toolchain` and `make bootstrap` need the internet; `make frontend` doesn't, and neither does the app itself, except for price downloads. Both install steps refuse to run if the repository's dependency or toolchain files differ from `origin/main`, the approved versions (ENGINEERING §2.4). `make help` lists every target.
 
 ## 5. Run the app
 
@@ -134,7 +143,11 @@ Mount the encrypted volume, start Bitcoin Core, then:
 make run DATA_DIR=<volume>/coinacct
 ```
 
-You can set `COINACCT_DATA_DIR` in the environment instead of passing `DATA_DIR`. There is no default, so the path is never saved on plain disk.
+You can set `COINACCT_DATA_DIR` in the environment instead of passing `DATA_DIR`. There is no default, so the app never saves the path. Your shell's history may: it is on plain disk, and the path reveals the volume. To keep this command (and the macOS one below) out of it, do one of these:
+
+- **bash:** run `HISTCONTROL=ignorespace` first, then start the command with a space.
+- **zsh** (the macOS default): run `setopt HIST_IGNORE_SPACE` first, then start the command with a space.
+- Mount the volume at a generic mount point, such as VeraCrypt's `/media/veracrypt1`, so the path reveals little.
 
 **macOS, the first time:** `make run` can't pass the confirmation flag, so start the app once directly, from the repository's top directory:
 
@@ -156,13 +169,21 @@ The top of the page then says either **"Connected to Bitcoin Core (main)."** or 
 
 The app's screens are all on one page, in this order: Holdings, Events, Transaction graph, Sell planner, Import, Coin tracing, Reports and Prices. On the first run there is nothing to show yet. The one choice to make is under **Prices**: how the app should reach the price sources (next section). [`USER_GUIDE.md`](USER_GUIDE.md) covers the rest.
 
-**Browser privacy.** Browser extensions can read the app's pages, so use a browser profile with no extensions, or none you don't trust (T-111). Your browser may also keep copies of pages on plain disk (session restore, caches; R-5), and anything you copy goes through the clipboard, which some clipboard managers save or sync (T-109). Avoid screen sharing and screen recording while the app is open.
+**Browser privacy.** Browser extensions can read the app's pages (T-111), so use a clean browser profile with extensions disabled, or a private window. Your browser may also keep copies of pages on plain disk (session restore, caches; R-5); a private window keeps fewer. `make run` opens your default browser. To use another profile or a private window, start the app with `--no-browser` instead, from the repository's top directory:
+
+```
+PYTHONPATH=backend .venv/bin/python -m coinacct.launcher --data-dir <volume>/coinacct --no-browser
+```
+
+It prints the launch file's path. Open that file in the profile or private window you chose, within the minute.
+
+Anything you copy goes through the clipboard, which some clipboard managers save or sync (T-109). Avoid screen sharing and screen recording while the app is open.
 
 ## 6. Price downloads
 
 Prices are downloaded only when you click **Refresh prices** in the Prices section, never on a timer. Before the first refresh, choose how to reach the sources:
 
-- **Through a SOCKS5 proxy on this machine, such as Tor** (the default choice, `127.0.0.1` port `9050`, Tor's usual port). The sources see the proxy's exit, not your IP address.
+- **Through a SOCKS5 proxy on this machine, such as Tor** (the default choice, `127.0.0.1` port `9050`, Tor's usual port). The sources see the proxy's exit: a Tor exit for Tor, or a remote proxy's address, but your own IP address for a local proxy that connects out directly. The app trusts whatever listens on that port on this machine. Install Tor and have it running on `127.0.0.1:9050` before you choose this.
 - **Directly.** The sources see your IP address.
 
 Which sources, their licences and terms are in the README's [Price data](../README.md#price-data) section.
@@ -177,6 +198,16 @@ Quit the app cleanly in any of these ways:
 The app then stops its server and background jobs, closes the database, deletes the launch file, empties `tmp/` and flushes its log. A second Ctrl-C forces it to stop sooner.
 
 Quit before you dismount the volume. If the volume disappears while the app runs, the app notices within a few seconds and shuts down.
+
+## 8. Backups
+
+Your events, tags, tracking starts and lot choices are typed in by hand, so back them up:
+
+1. Quit the app first, so the database is closed.
+2. Copy the whole data directory (`db.sqlite` and any `db.sqlite-wal` or `db.sqlite-shm` beside it, `config.toml`, `exports/`) to **another encrypted volume** only.
+3. Never copy it to plain disk or to a cloud-synced folder.
+
+If the volume's container file is in a cloud-synced folder, dismount the volume before the sync runs, so the sync never copies a container that is changing.
 
 ## Troubleshooting
 
@@ -207,4 +238,4 @@ Start-up refusals print `coinacct:` and a reason in the terminal. Node problems 
 | Offline mode: the node is on a different chain than this data directory | Point the app at a node on the data directory's chain, or use another data directory |
 | the launch link has expired. Restart the app. | The browser didn't open the launch file within a minute: restart the app |
 | No session. Restart the app. / Session already claimed. Restart the app. | The session belongs to the first tab: use that tab, or restart the app |
-| coinacct: unexpected error; details are in the log on the data volume | See `logs/coinacct.log` in the data directory; when reporting it, remove any amounts, addresses and transaction IDs |
+| coinacct: unexpected error; details are in the log on the data volume | See `logs/coinacct.log` in the data directory. To report it, follow [Reporting a problem without real data](RELEASE.md#reporting-a-problem-without-real-data); never paste or attach the log itself |

@@ -20,8 +20,8 @@ A few terms used throughout:
 
 ### Wallets and addresses (Import section)
 
-1. Under **Into**, keep **Owner** set to **Me**. Type a name in **New wallet name** and click **Add wallet**. Make one wallet per self-custody wallet you want counted separately.
-2. Optionally, under **Wallet clients**, add the app or device that holds it (hardware, mobile, desktop, web, paper or other) with **Add client**, and tick it. This is a label only.
+1. Under **Into**, keep **Owner** set to **Me**. Type a name in **New wallet name** and click **Add wallet**. Make one wallet per self-custody wallet you want counted separately. Once you have wallets, choose the one to import into in the wallet list under **Into**, and check it before every import: imported addresses can't be moved to another wallet later.
+2. Optionally, under **Wallet clients**, tick the app or device that holds it (hardware, mobile, desktop, web, paper or other), or add one with **Add client**, which ticks it for you. This is a label only.
 3. Optionally set **Scan from block** to a block before the wallet's first transaction. The app then skips older blocks, which makes the first scan shorter. Leave it at 0 if unsure.
 4. Under **What**, choose one:
    - **Addresses, one per line.**
@@ -48,7 +48,9 @@ In **Holdings**, press **Refresh** to see progress:
 
 **You should see:** every address end up "scanned", and balances that match your wallet software as of that block.
 
-**Wrong:** an address that stays "not scanned yet" while the app is online; a balance that differs from your wallet once everything is scanned; a coin your wallet shows that is missing here.
+**Busy addresses.** A scan stops on purpose when an address (or a descriptor's addresses) has activity in more than about 1,000 blocks, such as an exchange's hot wallet you tagged (THREAT_MODEL T-205). That address then stays "not scanned yet" or "scanned to block N", and v1 has no button to let it continue. Your own wallets rarely come near this.
+
+**Wrong:** an address with ordinary activity that stays "not scanned yet" while the app is online; a balance that differs from your wallet once everything is scanned; a coin your wallet shows that is missing here.
 
 ### Exchange records and other events (Events section)
 
@@ -109,14 +111,14 @@ To correct one, use **They can't link this** on a link, or choose an owner under
 
 **You should see:** coins you withdrew from an exchange listed as known to that exchange; change from a deposit to an exchange known to it; links spreading forward to coins made from linked coins. A notice says when the plan isn't complete yet (addresses not scanned through the last sync) so links may be missing.
 
-**Wrong:** a coin you know came from an exchange withdrawal (recorded with its transaction ID) listed with no known link once the sync has finished; a link through a transaction you marked as mixing shown as certain; a removed link coming back.
+**Wrong:** a coin you know came from an exchange withdrawal (recorded with its transaction ID) listed with no known link once the sync has finished; a link that a coin inherited through a transaction you marked as mixing shown as certain; a removed link coming back. (When a mixing transaction pays an exchange, your change from it is still certainly linked to that exchange: it saw the payment.)
 
 ## 4. Coin tracing and transfers between your wallets
 
 In your own wallets, the app follows each coin: when you move coins, their lots (and so their basis and acquisition date) move with them. This is *coin tracing*. Two things set it up, in the **Coin tracing** section:
 
-- **Tracking starts.** Each wallet needs one. Coins the wallet received before it draw from the wallet's recorded purchases and withdrawals in general; coins received after it must be linked to a specific one. **Until a wallet has a tracking start, every report is blocked** with "Wallet account N has no tracking start". A simple start: the time of the wallet's first transaction, or now.
-- **Links.** A link says which wallet output a recorded purchase or withdrawal arrived in. Enter the event's number, click **Show links**, then add the output's transaction ID, output number and BTC, and click **Link**.
+- **Tracking starts.** Each wallet needs one. Coins the wallet received before it draw from the wallet's recorded acquisitions and withdrawals in general; coins received after it must be linked to a specific one. **Until a wallet has a tracking start, every report is blocked** with "Wallet account N has no tracking start". A simple start: the time of the wallet's first transaction, or now.
+- **Links.** A link says which wallet output a recorded acquisition (a purchase, income, a gift received or an inheritance) or withdrawal arrived in. Enter the event's number, click **Show links**, then add the output's transaction ID, output number and BTC, and click **Link**.
 
 Every on-chain transaction that spends from a wallet needs an event with its transaction ID (a sale, spend, gift, deposit or transfer between wallets), unless it only moves coins within that same wallet (a consolidation), which traces by itself. Otherwise the reports block and name the transaction.
 
@@ -129,10 +131,13 @@ The gains come from your events: a lot is made by each purchase, income or gift 
 Where to look, in **Reports** (choose the **Tax year**, then **Refresh**):
 
 - **Year summary:** realized gains for the year, short-term and long-term, with proceeds, basis and gain or loss.
-- **Form 8949:** one row per sale, per lot.
+- **Form 8949:** one row per taxable disposal (a sale or a spend), per lot.
 - **Lots held at the end of the year:** each lot's account, acquisition date, BTC, basis and term, "without a price".
-- **Sell planner:** each coin's basis and short- or long-term, for a sale today.
 - Income and the audit trail are also there; their tax-form use is in PLAN §8. Each report can be saved to the data folder (`exports/`, on the volume) or downloaded, after a warning that downloads land outside the volume.
+
+The **Sell planner** section (section 3, not part of Reports) also shows each coin's basis and short- or long-term, for a sale today.
+
+**Not supported:** lost or stolen coins, forks and airdrops, state taxes (only US federal tax is figured), gift-tax basis adjustments under §1015(d), and tax years outside 2013 to 2026. If one of these applies to you, the figures don't account for it. Each report lists these under "Not supported".
 
 **Not in v1:** unrealized gains, or any value at today's price (holdings are shown "without a price"); setting an account's standing lot order, or switching an exchange account between FIFO and choosing lots, after it's created (#319); overriding a sale's Form 8949 box (#360, #301); clearing a block caused by a transaction a reorg removed (#359).
 
