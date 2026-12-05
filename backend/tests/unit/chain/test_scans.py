@@ -270,7 +270,7 @@ def test_a_scan_range_is_bounded() -> None:
 
 def test_a_mainnet_history_is_scanned_in_ranges_of_10000_blocks(conn: sqlite3.Connection) -> None:
     # M1's perf check (2026-12-04): about 70 s per 10,000 blocks on a hard drive; 50,000 took
-    # 380-520 s. The default range size, not a patched one.
+    # 376-412 s. The default range size, not a patched one.
     assert scans.RANGE_BLOCKS == 10_000
     node = FakeNode(25_100, {})
     target(conn, node)
