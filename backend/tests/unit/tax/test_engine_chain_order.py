@@ -312,7 +312,11 @@ def test_an_override_moves_where_the_moment_may_start_adr0046() -> None:
     """ADR 0046 §6: an earlier override lets the moment be before the block time, never before itself."""
     early = NOON - timedelta(hours=1)
     ok = run([*COIN, placed(spend("s", early), early, ChainPlace(100, 3, NOON, early))], wallets=WALLETS)
-    assert ok.allocations
+    # the spend of ADR 0041's first example: L1's 0.4 BTC, and L2's 0.1 with the fee's $5
+    assert [(a.lot, a.sats, a.basis) for a in ok.allocations] == [
+        ("L1", 40_000_000, D("10000.00")),
+        ("L2", 10_000_000, D("5005.00")),
+    ]
     with pytest.raises(EngineError, match="before its block time"):
         too_early = early - timedelta(seconds=1)
         run(
@@ -362,7 +366,11 @@ def test_a_wallet_transactions_recorded_time_is_its_block_time_before_an_earlier
         [*COIN, placed(spend("s", early, raw_at=NOON), early, ChainPlace(100, 3, NOON, early))],
         wallets=WALLETS,
     )
-    assert ok.allocations
+    # the spend of ADR 0041's first example: L1's 0.4 BTC, and L2's 0.1 with the fee's $5
+    assert [(a.lot, a.sats, a.basis) for a in ok.allocations] == [
+        ("L1", 40_000_000, D("10000.00")),
+        ("L2", 10_000_000, D("5005.00")),
+    ]
     with pytest.raises(EngineError, match="recorded time is after its moment"):
         late = NOON + timedelta(seconds=1)
         run(
@@ -412,7 +420,8 @@ def test_a_moved_withdrawals_recorded_time_more_than_the_override_range_after_it
     """The allowance is the override's range (two hours), never more."""
     early = NOON - timedelta(hours=1)
     ok = early + timedelta(hours=2)
-    assert run(_moved_withdrawal(ok, early), wallets=WALLETS).allocations is not None
+    # the user's choice, e2, moves to the coin: 900 sats arrive, the fee's 100 leave the books
+    assert run(_moved_withdrawal(ok, early), wallets=WALLETS).coins == (CoinLot("c:0", "e2@wd", 900),)
     with pytest.raises(EngineError, match="recorded time is after its moment"):
         run(_moved_withdrawal(ok + timedelta(seconds=1), early), wallets=WALLETS)
 

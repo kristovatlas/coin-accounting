@@ -81,23 +81,28 @@ def test_an_opening_allocation_is_entered_and_listed_with_its_lots(world: World)
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "error"),
     [
-        {"method": None},  # it states its method
-        {"lots": []},  # and has lots
-        {"usd": "10.01"},  # adding up to its basis
-        {"sats": 999},  # and sats
-        {
-            "lots": [{**LOTS[0], "acquired": "2025-01-01"}],
-            "sats": 600,
-            "usd": "4.00",
-        },  # each from before 2025
-        {"lots": [{**LOTS[0], "acquired": 20200601}], "sats": 600, "usd": "4.00"},  # a date as ISO text only
-        {"lots": [{**LOTS[0], "basis": "4.001"}], "sats": 600, "usd": "4.00"},  # in exact cents
-        {"lots": [{**LOTS[0], "colour": "red"}]},  # nothing else
+        ({"method": None}, "an opening allocation states the method used"),  # it states its method
+        ({"lots": []}, "an opening allocation has 1 to 1000 lots"),  # and has lots
+        ({"usd": "10.01"}, "an opening allocation's basis is its lots' basis"),  # adding up to its basis
+        ({"sats": 999}, "an opening allocation's sats are its lots' sats"),  # and sats
+        (  # each from before 2025
+            {"lots": [{**LOTS[0], "acquired": "2025-01-01"}], "sats": 600, "usd": "4.00"},
+            "a lot's date is from the genesis block to 2024-12-31",
+        ),
+        (  # a date as ISO text only
+            {"lots": [{**LOTS[0], "acquired": 20200601}], "sats": 600, "usd": "4.00"},
+            "invalid request",
+        ),
+        (  # in exact cents
+            {"lots": [{**LOTS[0], "basis": "4.001"}], "sats": 600, "usd": "4.00"},
+            "invalid request",
+        ),
+        ({"lots": [{**LOTS[0], "colour": "red"}]}, "invalid request"),  # nothing else
     ],
 )
-def test_a_malformed_opening_allocation_is_refused(world: World, change: dict[str, Any]) -> None:
+def test_a_malformed_opening_allocation_is_refused(world: World, change: dict[str, Any], error: str) -> None:
     body = {
         "kind": "opening_allocation_2025",
         "account": world.exchange,
@@ -109,6 +114,7 @@ def test_a_malformed_opening_allocation_is_refused(world: World, change: dict[st
     } | change
     reply = call(world.app, "POST", "/api/events", headers=world.auth, json_body=body)
     assert reply.status == 422, reply.body
+    assert reply.json() == {"error": error}
     assert world.get("/api/events").json()["events"] == []
 
 
@@ -123,6 +129,8 @@ def test_a_buy_states_no_method_or_lots(world: World) -> None:
         }
         reply = call(world.app, "POST", "/api/events", headers=world.auth, json_body=body | extra)
         assert reply.status == 422, reply.body
+        assert reply.json() == {"error": "only an opening allocation states a method and has lots"}
+    assert world.get("/api/events").json()["events"] == []  # nothing was stored
 
 
 def test_the_audit_trail_shows_the_lots_it_replaced_and_made_adr0008(world: World) -> None:

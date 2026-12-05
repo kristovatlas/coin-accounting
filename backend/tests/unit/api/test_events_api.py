@@ -127,32 +127,40 @@ def test_a_choice_of_lots_is_set_now_and_listed_adr0008(world: World) -> None:
     assert reply.status == 422  # the body can't say when
 
 
+INVALID = "invalid request"  # the fixed reply to a request its model refuses
+KEY = "the text holds a private key, so nothing was saved"
+NOACCT = "the user DB refused the event: an account that doesn't exist, or a rule it breaks"
+
+
 @pytest.mark.parametrize(
-    ("body", "status"),
+    ("body", "error"),
     [
-        ({"usd": "10.001"}, 422),  # not exact cents
-        ({"at": "2025-03-01T12:00:00"}, 422),  # no time zone
-        ({"sats": 0}, 422),
-        ({"sats": "1000"}, 422),  # strict: no number as text
-        ({"at": 1740830400}, 422),  # strict: no Unix time for a moment
-        ({"at": "1740830400"}, 422),  # nor one written as text
-        ({"at": "1740830400.5"}, 422),
-        ({"at": "2025-03-01"}, 422),  # a date isn't a moment
-        ({"at": "\uff12\uff10\uff12\uff15-03-01T12:00:00Z"}, 422),  # full-width digits: ASCII only
-        ({"valuation_source": f"from {WIF}"}, 422),  # a private key in free text (T-703)
-        ({"at": "0001-01-01T00:00:00+05:00"}, 422),  # a moment at the calendar's edge
-        ({"kind": "swap"}, 422),
-        ({"extra": 1}, 422),
-        ({"to": 2}, 422),  # a buy has no destination: the storage layer refuses it
-        ({"account": 999}, 422),  # an account that doesn't exist
-        ({"note": f"backup {WIF}"}, 422),  # a private key in free text (T-703)
+        ({"usd": "10.001"}, INVALID),  # not exact cents
+        ({"at": "2025-03-01T12:00:00"}, INVALID),  # no time zone
+        ({"sats": 0}, INVALID),
+        ({"sats": "1000"}, INVALID),  # strict: no number as text
+        ({"at": 1740830400}, INVALID),  # strict: no Unix time for a moment
+        ({"at": "1740830400"}, INVALID),  # nor one written as text
+        ({"at": "1740830400.5"}, INVALID),
+        ({"at": "2025-03-01"}, INVALID),  # a date isn't a moment
+        ({"at": "\uff12\uff10\uff12\uff15-03-01T12:00:00Z"}, INVALID),  # full-width digits: ASCII only
+        ({"valuation_source": f"from {WIF}"}, KEY),  # a private key in free text (T-703)
+        # a moment at the calendar's edge
+        ({"at": "0001-01-01T00:00:00+05:00"}, "the moment is a moment within the calendar"),
+        ({"kind": "swap"}, INVALID),
+        ({"extra": 1}, INVALID),
+        # a buy has no destination: the storage layer refuses it
+        ({"to": 2}, "a movement, and only a movement, has a destination"),
+        ({"account": 999}, NOACCT),  # an account that doesn't exist
+        ({"note": f"backup {WIF}"}, KEY),  # a private key in free text (T-703)
     ],
 )
 def test_invalid_events_are_refused_without_echoing_them(
-    world: World, body: dict[str, Any], status: int
+    world: World, body: dict[str, Any], error: str
 ) -> None:
     reply = world.post("/api/events", buy(world, **body))
-    assert reply.status == status
+    assert reply.status == 422
+    assert reply.json() == {"error": error}
     assert WIF.encode() not in reply.body and b"10.001" not in reply.body
     assert world.get("/api/events").json()["events"] == []
     assert world.db.execute("SELECT count(*) FROM change_log").fetchone() == (0,)

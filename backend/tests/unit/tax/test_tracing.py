@@ -429,15 +429,26 @@ def test_a_block_names_every_output_involved_in_order() -> None:
 
 
 @pytest.mark.parametrize(
-    ("inputs", "outputs", "leaving"),
+    ("inputs", "outputs", "leaving", "match"),
     [
-        ([], [Output(0, 1, PAY)], None),
+        (
+            [],
+            [Output(0, 1, PAY)],
+            None,
+            "tx t1: the inputs and outputs must be tuples, with at least one input",
+        ),
         (
             [Input("w", 10_000, (frag("L1", 9_000),), -1)],
             [Output(0, 9_000, CHANGE, account="w", kind="self_custody")],
             None,
+            "tx t1: an input's lots don't add up to its value",
         ),
-        ([coin(frag("L1", 10_000))], [Output(0, 11_000, CHANGE, account="w", kind="self_custody")], None),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 11_000, CHANGE, account="w", kind="self_custody")],
+            None,
+            "tx t1: the outputs are worth more than the inputs",
+        ),
         (
             [coin(frag("L1", 10_000))],
             [
@@ -445,85 +456,166 @@ def test_a_block_names_every_output_involved_in_order() -> None:
                 Output(0, 1_000, CHANGE, account="w", kind="self_custody"),
             ],
             None,
+            "tx t1: two outputs share a vout",
         ),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, PAY, event="s")], None),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, PAY, event="s")],
+            None,
+            "tx t1: an output names an event that isn't its leaving event",
+        ),
         (
             [coin(frag("L1", 10_000))],
             [Output(0, 9_000, CHANGE, account="w", kind="self_custody")],
             Leaving("s", "sell", 9_000),
+            "tx t1: leaving event 's' pays no output",
         ),
-        ([coin(frag("L1", 10_000))], [Output(0, -1, CHANGE, account="w", kind="self_custody")], None),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, -1, CHANGE, account="w", kind="self_custody")],
+            None,
+            "tx t1: sats must be a positive whole number no larger than the supply",
+        ),
         (
             [coin(frag("L1", 1), frag("L1", 2, 3))],
             [Output(0, 2, CHANGE, account="w", kind="self_custody")],
             None,
+            "tx t1: lot 'L1' has parts with different dates or events",
         ),
         (
             [Input(None, 10_000, (frag("L1", 10_000),), -1)],
             [Output(0, 9_000, CHANGE, account="w", kind="self_custody")],
             None,
+            "tx t1: an input the user doesn't own carries lots",
         ),
         (
             [coin(Fragment("L1", 10_000, datetime(2024, 1, 1), "e"))],
             [Output(0, 9_000, CHANGE, account="w", kind="self_custody")],
             None,
+            "tx t1: a lot's date must be a timezone-aware UTC datetime",
         ),
         (
             [coin(frag("L1", 10_000))],
             [Output(0, bad(0.0), b"\x6a"), Output(1, 9_000, CHANGE, account="w", kind="self_custody")],
             None,
+            "tx t1: sats must be a positive whole number no larger than the supply",
         ),
         (
             [coin(frag("L1", 10_000))],
             [Output(0, bad(False), b"\x6a"), Output(1, 9_000, CHANGE, account="w", kind="self_custody")],
             None,
+            "tx t1: sats must be a positive whole number no larger than the supply",
         ),
-        ([coin(frag("L1", 10_000))], [Output(-1, 9_000, CHANGE, account="w", kind="self_custody")], None),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, bad("chg"), account="w", kind="self_custody")], None),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, PAY, event="s")], Leaving("s", bad("Sell"), 9_000)),
-        ([bad(object())], [Output(0, 1, PAY)], None),
-        ([Input(bad(1), 10_000, (), -1)], [Output(0, 9_000, PAY)], None),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(-1, 9_000, CHANGE, account="w", kind="self_custody")],
+            None,
+            "tx t1: a vout must be a whole number of 0 or more",
+        ),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, bad("chg"), account="w", kind="self_custody")],
+            None,
+            "tx t1: an output's script must be bytes",
+        ),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, PAY, event="s")],
+            Leaving("s", bad("Sell"), 9_000),
+            "tx t1: unknown leaving kind",
+        ),
+        (
+            [bad(object())],
+            [Output(0, 1, PAY)],
+            None,
+            "tx t1: an input must be an Input, its account a name or None",
+        ),
+        (
+            [Input(bad(1), 10_000, (), -1)],
+            [Output(0, 9_000, PAY)],
+            None,
+            "tx t1: an input must be an Input, its account a name or None",
+        ),
         (
             [coin(Fragment("", 10_000, T0, "e"))],
             [Output(0, 9_000, CHANGE, account="w", kind="self_custody")],
             None,
+            "tx t1: a lot fragment must be a Fragment with a lot and an event",
         ),
         (
             [coin(Fragment("L1", 10_000, T0, bad(None)))],
             [Output(0, 9_000, CHANGE, account="w", kind="self_custody")],
             None,
+            "tx t1: a lot fragment must be a Fragment with a lot and an event",
         ),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, CHANGE, account="w")], None),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, PAY, kind="custodial")], None),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, PAY, event=bad(7))], None),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, PAY, account=bad(5), kind="custodial")], None),
-        ([coin(frag("L1", 10_000))], [bad(object())], None),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, PAY, event="s")], bad(("s", "sell", 9_000))),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, CHANGE, account="w")],
+            None,
+            "tx t1: an output of the user's has its account's kind, and only then",
+        ),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, PAY, kind="custodial")],
+            None,
+            "tx t1: an output of the user's has its account's kind, and only then",
+        ),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, PAY, event=bad(7))],
+            None,
+            "tx t1: an output must be an Output, its account and event names or None",
+        ),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, PAY, account=bad(5), kind="custodial")],
+            None,
+            "tx t1: an output must be an Output, its account and event names or None",
+        ),
+        (
+            [coin(frag("L1", 10_000))],
+            [bad(object())],
+            None,
+            "tx t1: an output must be an Output, its account and event names or None",
+        ),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, PAY, event="s")],
+            bad(("s", "sell", 9_000)),
+            "tx t1: the leaving event must be a Leaving with an id",
+        ),
         (
             [coin(frag("L1", 10_000))],
             [Output(0, 0, b"\x6a", event="s"), Output(1, 9_000, PAY, event="s")],
             Leaving("s", "sell", 9_000),
+            "tx t1: a zero-value output pays no event",
         ),
-        ([coin(frag("L1", 10_000))], [Output(0, 9_000, PAY, event="s")], Leaving(bad(3), "sell", 9_000)),
+        (
+            [coin(frag("L1", 10_000))],
+            [Output(0, 9_000, PAY, event="s")],
+            Leaving(bad(3), "sell", 9_000),
+            "tx t1: the leaving event must be a Leaving with an id",
+        ),
     ],
 )
 def test_inconsistent_input_raises(
-    inputs: list[Input], outputs: list[Output], leaving: Leaving | None
+    inputs: list[Input], outputs: list[Output], leaving: Leaving | None, match: str
 ) -> None:
-    with pytest.raises(EngineError):
+    with pytest.raises(EngineError) as e:
         trace(tx(inputs, outputs, leaving))
+    assert str(e.value) == match
 
 
 def test_a_transaction_that_isnt_a_wallet_tx_raises() -> None:
-    with pytest.raises(EngineError):
+    with pytest.raises(EngineError, match=r"^trace needs a WalletTx with a txid and an account$"):
         trace(bad("t1"))
-    with pytest.raises(EngineError):
+    with pytest.raises(EngineError, match=r"^trace needs a WalletTx with a txid and an account$"):
         trace(WalletTx("t1", "", (coin(frag("L1", 1)),), ()))
 
 
 def test_a_custodial_change_output_raises() -> None:
     # change is the wallet's own output, so it is self-custody; anything else is the caller's error
-    with pytest.raises(EngineError):
+    with pytest.raises(EngineError, match="a change output is the wallet's own, so self-custody"):
         trace(tx([coin(frag("L1", 10_000))], [Output(0, 9_000, CHANGE, account="w", kind="custodial")]))
 
 
