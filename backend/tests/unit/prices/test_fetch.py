@@ -207,22 +207,23 @@ def test_a_broken_response_is_a_fetch_error(direct: list[FakeServer]) -> None:
 
 _PLAIN = "^only plain https URLs are fetched$"
 _INVALID = "^not a valid URL$"
+_NOT_BITSTAMP = r"^'www\.bitstamp\.net' is not a price source \(ADR 0039\)$"
 
 
 @pytest.mark.parametrize(
     ("url", "message"),
     [
         ("http://www.bitstamp.net/", _PLAIN),  # not TLS
-        ("https://example.com/", "^'example.com' is not a price source"),
+        ("https://example.com/", r"^'example\.com' is not a price source \(ADR 0039\)$"),
         (
             "https://www.bitstamp.net.example.com/",
-            r"^'www\.bitstamp\.net\.example\.com' is not a price source",
+            r"^'www\.bitstamp\.net\.example\.com' is not a price source \(ADR 0039\)$",
         ),
-        ("https://www.bitstamp.net:8443/", r"^'www\.bitstamp\.net' is not a price source"),  # another port
-        ("https://www.bitstamp.net:443/", r"^'www\.bitstamp\.net' is not a price source"),  # even the default
+        ("https://www.bitstamp.net:8443/", _NOT_BITSTAMP),  # another port
+        ("https://www.bitstamp.net:443/", _NOT_BITSTAMP),  # even the default
         ("https://user@www.bitstamp.net/", _PLAIN),
         ("https://www.bitstamp.net/#x", _PLAIN),
-        ("https://WWW.BITSTAMP.NET/", r"^'www\.bitstamp\.net' is not a price source"),  # only the exact names
+        ("https://WWW.BITSTAMP.NET/", _NOT_BITSTAMP),  # only the exact names
         ("https://www.bitstamp.net:99999/", _INVALID),
         ("https://www.bitstamp.net/a b", _INVALID),
         ("https://www.bitstamp.net/café", _INVALID),
