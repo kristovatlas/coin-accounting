@@ -6,13 +6,18 @@ T-302, T-304, T-403, T-408).
   sources (`NotChosen`: ADR 0039's first-run choice), while a refresh is queued or running (one at a
   time; one whose outcome is already recorded counts as over, and the next queues behind it), and
   once shutdown has begun or before the worker runs.
+- **Bound to the route its requester saw** (T-302): the request names the proxy choice the view
+  shows (`start(expected)`), and a refresh is refused (`CHANGED`, a fixed message that never repeats
+  a value) unless it is the stored one, so a view showing a SOCKS5 proxy never starts a direct
+  refresh that another window chose meanwhile. The job compares them again when it starts running,
+  before any network I/O, and fails with the same message on a mismatch: a refresh queued behind a
+  long chain sync never runs on a route chosen after it was requested (a running one keeps the
+  route it started with). `start` reads the stored choice first, so a missing choice is refused at
+  once; one that is missing or damaged by the time the job runs fails the job with its fixed
+  message.
 - **Runs on the job worker** (§3): the same one thread as the chain jobs when the node is online, so
   jobs stay sequential, or a worker of its own when offline (`jobs.start_worker`). The job calls
-  `PriceCache.refresh` with the proxy choice read when the job starts running, not when it was queued:
-  a refresh queued behind a long chain sync uses the choice the user made meanwhile (a switch from
-  direct to Tor applies to a queued refresh, T-302; a running one keeps the route it started with).
-  `start` reads it too, so a missing choice is refused at once; one that is missing or damaged by the
-  time the job runs fails the job with its fixed message.
+  `PriceCache.refresh` with the stored proxy choice it compared.
 - **Online, it holds up the chain jobs** while it runs (§3: one worker, one job at a time): chain
   syncs and mempool passes wait behind it. A refresh that runs longer than the ledger's mempool limit
   (`jobs.MEMPOOL_MAX_AGE`, 150 s) leaves the last mempool pass too old, so reports of traced wallets block
@@ -44,7 +49,7 @@ from coinacct.prices.fetch import HOSTS, FetchError, Proxy
 from coinacct.services.imports import Busy, ImportRefused
 from coinacct.services.jobs import JobWorker, State
 
-__all__ = ["JOB_NAME", "KEPT", "Outcome", "PriceRefresh", "RefreshRefused"]
+__all__ = ["JOB_NAME", "KEPT", "Outcome", "PriceRefresh", "RefreshRefused", "Route", "route"]
 
 JOB_NAME: Final = "prices"
 KEPT: Final = 16  # how many refresh jobs' outcomes are kept, by id: the newest
@@ -53,6 +58,9 @@ NOT_CHOSEN: Final = "Choose how to reach the price sources first"
 ALREADY: Final = "A price refresh is already queued or running"
 STOPPING: Final = "The app is shutting down"
 NOT_READY: Final = "Price refreshes aren't available yet; try again in a moment"
+CHANGED: Final = (
+    "The way to reach the price sources changed in another window: reload and check it before refreshing"
+)
 NOTHING_STORED: Final = "nothing was stored, and the cached prices are unchanged"
 FAILED: Final = (
     f"The price refresh failed; {NOTHING_STORED}. Try again; if it keeps failing, the app's log names"
@@ -69,6 +77,16 @@ BAD_DATA: Final = (
 # one that starts with a quote or anything but a letter (a quoted host name) is replaced.
 _HOST: Final = "|".join(re.escape(h) for h in sorted(HOSTS))
 _FETCH_TEXT: Final = re.compile(rf"(?:(?:{_HOST}): )?[A-Za-z][A-Za-z0-9 ,;:()'-]{{0,160}}")
+
+
+# The route a refresh takes, as compared with the one the request names: a SOCKS5 proxy's host and
+# port, or None for direct.
+Route = tuple[str, int] | None
+
+
+def route(proxy: Proxy | None) -> Route:
+    """The route a downloader's `Proxy` (None for direct) takes."""
+    return None if proxy is None else (proxy.host, proxy.port)
 
 
 class RefreshRefused(Exception):
@@ -131,16 +149,14 @@ class PriceRefresh:
         with self._lock:
             self._worker = worker
 
-    def start(self) -> int:
-        """Queue a refresh: its job id. `RefreshRefused` if one can't start now; a damaged stored proxy
-        choice is the settings' T-408 refusal. The choice is read here only to refuse at once; the job
-        reads it again when it runs (`_run`)."""
+    def start(self, expected: Route) -> int:
+        """Queue a refresh on route `expected`, the choice the requester's view shows: its job id.
+        `RefreshRefused` if one can't start now, or (`CHANGED`) if `expected` isn't the stored choice;
+        a damaged stored proxy choice is the settings' T-408 refusal. The job compares the two again
+        when it runs (`_run`), as the choice can change while it is queued."""
         if self._stopping():
             raise RefreshRefused(STOPPING, 503)
-        try:
-            self._proxy()
-        except self._not_chosen:
-            raise RefreshRefused(NOT_CHOSEN, 409) from None
+        self._check(expected)
         with self._lock:
             worker = self._worker
             if worker is None:
@@ -155,7 +171,7 @@ class PriceRefresh:
                 raise RefreshRefused(STOPPING, 503)
             ids: list[int] = []  # the job's id, set before `_record` can read it (it takes the lock)
             try:
-                job_id = worker.submit(JOB_NAME, lambda cancelled: self._run(ids, cancelled))
+                job_id = worker.submit(JOB_NAME, lambda cancelled: self._run(ids, expected, cancelled))
             except RuntimeError:  # the worker is stopping
                 raise RefreshRefused(STOPPING, 503) from None
             ids.append(job_id)
@@ -194,12 +210,20 @@ class PriceRefresh:
             return Outcome(job_id, "failed", error=FAILED)
         return Outcome(job_id, "running" if job.state is State.RUNNING else "queued")
 
-    def _run(self, ids: list[int], cancelled: threading.Event) -> int | None:
+    def _check(self, expected: Route) -> Proxy | None:
+        """The stored choice, if it is the route `expected`; `RefreshRefused` otherwise (T-302)."""
         try:
-            try:
-                proxy = self._proxy()  # the choice as it is now, not as it was when queued (T-302)
-            except self._not_chosen:
-                raise RefreshRefused(NOT_CHOSEN, 409) from None
+            proxy = self._proxy()
+        except self._not_chosen:
+            raise RefreshRefused(NOT_CHOSEN, 409) from None
+        if route(proxy) != expected:
+            raise RefreshRefused(CHANGED, 409)  # fixed: never either route's values (T-403)
+        return proxy
+
+    def _run(self, ids: list[int], expected: Route, cancelled: threading.Event) -> int | None:
+        try:
+            # the choice as it is now, before any network I/O: still the one the requester saw (T-302)
+            proxy = self._check(expected)
             batch = self._cache.refresh(proxy, cancelled)
         except Exception as e:
             self._record(ids, "failed", error=failure_message(e))

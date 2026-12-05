@@ -834,7 +834,9 @@ export const getSettings = (session: string) => call<Settings>(session, "GET", "
 export const setPriceProxy = (session: string, proxy: PriceProxy) =>
   call<{ price_proxy: PriceProxy }>(session, "POST", "/api/settings/price-proxy", proxy);
 export const getPriceStatus = (session: string) => call<PriceStatus>(session, "GET", "/api/prices/status");
-export const refreshPrices = (session: string) => call<{ job: number }>(session, "POST", "/api/prices/refresh", {});
+/** `proxy` is the choice the view shows: the refresh runs only on that route, else a 409 (T-302). */
+export const refreshPrices = (session: string, proxy: PriceProxy) =>
+  call<{ job: number }>(session, "POST", "/api/prices/refresh", { proxy });
 /** One of the last price refresh jobs this run (architecture §3: the SPA polls its job); a 404 for any other id. */
 export type JobStatus = RefreshJob & { name: string };
 export const getJob = (session: string, id: number) => call<JobStatus>(session, "GET", `/api/jobs/${id}`);

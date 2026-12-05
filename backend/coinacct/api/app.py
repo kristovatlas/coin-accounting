@@ -88,10 +88,14 @@ Routes:
   later days may be Bitstamp's fill, ADR 0039), and the latest refresh job this run (`refresh_job`:
   its id, state, a failure's fixed message and the batch it stored). A damaged price is a 422 with
   the backup remedy, a busy DB 503, any other
-  DB failure (a full disk, an I/O error) a 422 with "see the log". `POST /api/prices/refresh`, through
-  `services.price_jobs.PriceRefresh`, queues a refresh on the job worker (§3) and replies 202 with its
-  job id; refused with a fixed message as a 409 while the user hasn't chosen how to reach the sources
-  or while a refresh is queued or running, and as a 503 before the job worker runs ("not ready") or
+  DB failure (a full disk, an I/O error) a 422 with "see the log". `POST /api/prices/refresh`
+  `{"proxy": …}`, through `services.price_jobs.PriceRefresh`, queues a refresh on the job worker (§3)
+  and replies 202 with its job id. `proxy` is the choice the view shows, in `price_proxy`'s shape and
+  checked as strictly as the setting's route (else a 422 "invalid request"); the refresh runs only if
+  it is the stored choice, both now and when the job starts (T-302). Refused with a fixed message as a
+  409 while the user hasn't chosen how to reach the sources, when `proxy` isn't the stored choice
+  (another window changed it: a fixed message that never repeats either), or while a refresh is
+  queued or running, and as a 503 before the job worker runs ("not ready") or
   once shutdown has begun; a damaged stored choice is the 422 T-408 refusal with its remedy, and a
   busy DB a 503 (ADR 0039: only when the user asks). `GET /api/jobs/{id}` (architecture §3: the SPA
   polls its job) reports one of the last `price_jobs.KEPT` price refresh jobs this run, from memory
@@ -1023,6 +1027,20 @@ class PriceProxyBody(Strict):
         return settings_service.PriceProxy("socks5", self.host, self.port)
 
 
+class RefreshBody(Strict):
+    """A refresh names the proxy choice the view shows; it runs only on that route (T-302)."""
+
+    proxy: PriceProxyBody
+
+    def route(self) -> price_jobs.Route:
+        if self.proxy.mode == "direct":
+            return None
+        host, port = self.proxy.host, self.proxy.port
+        if host is None or port is None:  # pragma: no cover - the model's rule: a SOCKS5 proxy has both
+            raise ValueError("a SOCKS5 proxy needs a host and a port")
+        return (host, port)
+
+
 def _proxy_json(proxy: settings_service.PriceProxy | None) -> dict[str, Any] | None:
     if proxy is None:
         return None
@@ -1705,9 +1723,9 @@ def _price_routes(
         return
 
     @app.post("/api/prices/refresh", status_code=202, dependencies=authenticated)
-    def refresh_prices() -> Response:
+    def refresh_prices(body: RefreshBody) -> Response:
         try:
-            job_id = refresher.start()
+            job_id = refresher.start(body.route())
         except price_jobs.RefreshRefused as e:  # a fixed message (T-403)
             return JSONResponse({"error": str(e)}, status_code=e.status)
         return JSONResponse({"job": job_id}, status_code=202)

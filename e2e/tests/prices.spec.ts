@@ -64,6 +64,22 @@ test("the first run asks how to reach the price sources; a failed refresh stores
     await expect(prices.locator("#price-refresh-wait")).toHaveCount(0); // polling has stopped
     await expect(prices.locator("#price-proxy-running-note")).toHaveCount(0); // the choice wasn't changed
 
+    // A refresh names the choice the view shows, and runs only on that route (T-302). A view whose choice
+    // another window changed is stood in for by naming another closed port: the app refuses it with a
+    // fixed message, starts no job, and the view reloads the choice.
+    const refreshRoute = "**/api/prices/refresh";
+    const other = port === 65535 ? port - 1 : port + 1;
+    await page.route(refreshRoute, (route) =>
+      route.continue({ postData: JSON.stringify({ proxy: { mode: "socks5", host: "127.0.0.1", port: other } }) }),
+    );
+    await prices.locator("#prices-refresh").click();
+    await expect(prices.locator("#prices-error")).toHaveText(
+      "The way to reach the price sources changed in another window: reload and check it before refreshing",
+    );
+    await expect(job).toHaveAttribute("data-state", "failed"); // still the earlier job: none was started
+    await expect(prices.locator("#price-proxy")).toContainText(`Through the SOCKS5 proxy at 127.0.0.1:${port}`);
+    await page.unroute(refreshRoute);
+
     // Change the choice to direct, and see it saved (but don't refresh: that would reach the internet).
     await prices.locator("#price-proxy-change").click();
     await expect(prices.locator("#prices-refresh")).toBeDisabled(); // not with an unsaved choice on screen

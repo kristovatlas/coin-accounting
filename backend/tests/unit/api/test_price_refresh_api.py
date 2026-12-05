@@ -36,6 +36,7 @@ from coinacct.storage.db import open_db, open_reader
 from .asgi import PORT, Reply, call
 
 TOKEN = "launch-token-for-tests"
+DIRECT_BODY = {"proxy": {"mode": "direct"}}
 OFFLINE = NodeStatus(online=False, chain="regtest", reasons=("the node didn't answer",))
 
 
@@ -99,8 +100,13 @@ class World:
         assert reply.status == 200
         return reply.json()["price_proxy"]
 
-    def refresh(self) -> Reply:
-        return call(self.app, "POST", "/api/prices/refresh", headers=self.auth, json_body={})
+    def refresh(self, shown: Any = None) -> Reply:
+        """Refresh as a view showing `shown` would; by default, the choice the settings read shows
+        (direct while there is none)."""
+        if shown is None:
+            shown = self.chosen() or {"mode": "direct"}
+        body = {"proxy": shown}
+        return call(self.app, "POST", "/api/prices/refresh", headers=self.auth, json_body=body)
 
     def job(self) -> Any:
         reply = call(self.app, "GET", "/api/prices/status", headers=self.auth)
@@ -309,9 +315,69 @@ def test_a_cancelled_refresh_is_reported_cancelled(world: World) -> None:
     assert world.finished() == {"id": job, "state": "cancelled", "error": None, "batch": None}
 
 
-def test_a_queued_refresh_uses_the_choice_made_while_it_waited_t302(world: World) -> None:
-    """The proxy is read when the job runs, not when it was queued: a switch from direct to a SOCKS5
-    proxy (Tor) made while a chain job held the worker applies to the refresh."""
+@pytest.mark.parametrize(
+    "shown",
+    [
+        {"mode": "direct"},
+        {"mode": "socks5", "host": "127.0.0.1", "port": 9051},
+        {"mode": "socks5", "host": "::1", "port": 9050},
+        {"mode": "socks5", "host": "10.0.0.5", "port": 9050},  # never valid, so never the stored one
+    ],
+)
+def test_a_refresh_is_refused_unless_it_names_the_stored_choice_t302_t403(world: World, shown: Any) -> None:
+    """Another window changed the choice: this view's Refresh never runs on a route it doesn't show,
+    and the 409's fixed message repeats neither route."""
+    world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050})
+    reply = world.refresh(shown)
+    assert (reply.status, reply.json()) == (409, {"error": price_jobs.CHANGED})
+    assert b"127.0.0.1" not in reply.body and b"9050" not in reply.body and b"10.0.0.5" not in reply.body
+    assert world.job() is None and world.cache.calls == []
+
+
+def test_a_view_showing_tor_never_starts_a_direct_refresh_t302(world: World) -> None:
+    world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050})  # this view shows Tor
+    assert world.choose({"mode": "direct"}).status == 200  # another window switches to direct
+    reply = world.refresh({"mode": "socks5", "host": "127.0.0.1", "port": 9050})
+    assert (reply.status, reply.json()) == (409, {"error": price_jobs.CHANGED})
+    assert world.job() is None and world.cache.calls == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",  # no body at all
+        {},
+        {"mode": "direct"},
+        {"proxy": None},
+        {"proxy": "direct"},
+        {"proxy": {}},
+        {"proxy": {"mode": "direct"}, "extra": 1},
+        {"proxy": {"mode": "direct", "extra": 1}},
+        {"proxy": {"mode": "direct", "host": "127.0.0.1", "port": 9050}},
+        {"proxy": {"mode": "socks5", "host": "127.0.0.1"}},
+        {"proxy": {"mode": "socks5", "port": 9050}},
+        {"proxy": {"mode": "socks5", "host": "127.0.0.1", "port": "9050"}},
+        {"proxy": {"mode": "socks5", "host": "127.0.0.1", "port": True}},
+        {"proxy": {"mode": "socks5", "host": "", "port": 9050}},
+        {"proxy": {"mode": "http", "host": "127.0.0.1", "port": 9050}},
+        ["direct"],
+    ],
+)
+def test_a_refresh_needs_the_shown_choice_in_the_strict_shape(world: World, body: Any) -> None:
+    world.choose({"mode": "direct"})
+    if body == b"":
+        headers = {**world.auth, "Content-Type": "application/json"}
+        reply = call(world.app, "POST", "/api/prices/refresh", headers=headers)
+    else:
+        reply = call(world.app, "POST", "/api/prices/refresh", headers=world.auth, json_body=body)
+    assert (reply.status, reply.json()) == (422, {"error": "invalid request"})
+    assert world.job() is None and world.cache.calls == []
+
+
+def test_a_queued_refresh_fails_if_the_choice_changes_before_it_runs_t302(world: World) -> None:
+    """The job compares the stored choice with the one its request named again when it starts
+    running, before any download: a switch made while a chain job held the worker fails it with the
+    fixed message, and the cache is never called."""
     world.choose({"mode": "direct"})
     block = threading.Event()
     world.worker.submit("sync", lambda cancelled: block.wait(5))  # a long chain sync holds the worker
@@ -319,6 +385,20 @@ def test_a_queued_refresh_uses_the_choice_made_while_it_waited_t302(world: World
         job = world.refresh().json()["job"]
         assert world.job()["state"] == "queued"
         assert world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050}).status == 200
+    finally:
+        block.set()
+    world.cache.go.set()
+    assert world.finished() == {"id": job, "state": "failed", "error": price_jobs.CHANGED, "batch": None}
+    assert world.cache.calls == []
+
+
+def test_a_queued_refresh_runs_with_the_stored_proxy_when_it_still_matches_t302(world: World) -> None:
+    world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050})
+    block = threading.Event()
+    world.worker.submit("sync", lambda cancelled: block.wait(5))
+    try:
+        job = world.refresh().json()["job"]
+        assert world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050}).status == 200  # resaved
     finally:
         block.set()
     world.cache.go.set()
@@ -572,14 +652,14 @@ def test_offline_the_runtime_starts_a_worker_for_price_refreshes_and_stops_it(
     session = call(rt.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
     auth = {"Authorization": f"Bearer {session}"}
     call(rt.app, "POST", "/api/settings/price-proxy", headers=auth, json_body={"mode": "direct"})
-    before = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={})
+    before = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body=DIRECT_BODY)
     assert before.status == 503  # the launcher hasn't started the worker yet
     assert rt.start_chain_jobs is not None
     worker = rt.start_chain_jobs()
     try:
         assert isinstance(worker, jobs.WorkerJobs) and not worker.stopped
         assert started == []  # no chain jobs offline
-        job = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={}).json()["job"]
+        job = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body=DIRECT_BODY).json()["job"]
 
         def status() -> Any:
             return call(rt.app, "GET", "/api/prices/status", headers=auth).json()["refresh_job"]
@@ -587,7 +667,7 @@ def test_offline_the_runtime_starts_a_worker_for_price_refreshes_and_stops_it(
         wait_for(lambda: status()["state"] == "done")
         assert status() == {"id": job, "state": "done", "error": None, "batch": 5}
         rt.shutdown.request("test")
-        refused = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={})
+        refused = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body=DIRECT_BODY)
         assert (refused.status, refused.json()) == (503, {"error": "The app is shutting down"})
     finally:
         worker.stop()
@@ -634,7 +714,7 @@ def test_online_a_refresh_runs_on_the_chain_jobs_worker(
     assert rt.start_chain_jobs() is chain_jobs
     worker.start()
     try:
-        job = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={}).json()["job"]
+        job = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body=DIRECT_BODY).json()["job"]
         wait_for(lambda: (j := worker.job(job)) is not None and j.state is jobs.State.DONE)
         assert worker.job(job).name == "prices"  # type: ignore[union-attr]
     finally:

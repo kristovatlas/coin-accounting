@@ -1,5 +1,5 @@
 """A price refresh as a job on the job worker (PLAN §6, ADR 0039; architecture §3; THREAT_MODEL T-301,
-T-304, T-403, T-408). The cache is a fake: nothing here downloads anything. Synthetic data only."""
+T-302, T-304, T-403, T-408). The cache is a fake: nothing here downloads anything. Synthetic data only."""
 
 from __future__ import annotations
 
@@ -61,6 +61,10 @@ class World:
             raise Unchosen
         return self.proxy
 
+    def shown(self) -> price_jobs.Route:
+        """The route a view showing the current choice names."""
+        return price_jobs.route(self.proxy)
+
     def start(self) -> None:
         self.worker.start()
         self.refresh.attach(self.worker)
@@ -83,7 +87,7 @@ def world() -> Iterator[World]:
 
 def test_a_refresh_runs_on_the_worker_with_the_chosen_proxy_and_reports_its_batch(world: World) -> None:
     assert world.refresh.latest() is None
-    job = world.refresh.start()
+    job = world.refresh.start(world.shown())
     world.cache.started.wait(5)
     assert world.refresh.latest() == Outcome(job, "running")
     world.cache.go.set()
@@ -95,7 +99,7 @@ def test_a_refresh_runs_on_the_worker_with_the_chosen_proxy_and_reports_its_batc
 def test_direct_passes_no_proxy(world: World) -> None:
     world.proxy = None
     world.cache.go.set()
-    world.refresh.start()
+    world.refresh.start(world.shown())
     assert world.finished().state == "done"
     assert world.cache.calls == [None]
 
@@ -103,20 +107,20 @@ def test_direct_passes_no_proxy(world: World) -> None:
 def test_no_refresh_before_the_user_chooses_how_to_reach_the_sources_adr0039(world: World) -> None:
     world.chosen = False
     with pytest.raises(RefreshRefused) as refused:
-        world.refresh.start()
+        world.refresh.start(world.shown())
     assert (str(refused.value), refused.value.status) == ("Choose how to reach the price sources first", 409)
     assert world.cache.calls == [] and world.refresh.latest() is None
 
 
 def test_one_refresh_at_a_time(world: World) -> None:
-    first = world.refresh.start()
+    first = world.refresh.start(world.shown())
     world.cache.started.wait(5)
     with pytest.raises(RefreshRefused) as refused:
-        world.refresh.start()
+        world.refresh.start(world.shown())
     assert (str(refused.value), refused.value.status) == (price_jobs.ALREADY, 409)
     world.cache.go.set()
     assert world.finished() == Outcome(first, "done", batch=7)
-    second = world.refresh.start()  # once it has finished, another may start
+    second = world.refresh.start(world.shown())  # once it has finished, another may start
     assert second != first
     assert world.finished() == Outcome(second, "done", batch=7)
 
@@ -135,19 +139,19 @@ def test_a_refresh_reported_over_may_be_followed_at_once_and_only_queues_behind_
 
     world.refresh._record = record_then_hold  # type: ignore[method-assign]
     world.cache.go.set()
-    first = world.refresh.start()
+    first = world.refresh.start(world.shown())
     try:
         assert recorded.wait(5)
         assert world.refresh.latest() == Outcome(first, "done", batch=7)
         assert world.worker.pending("prices")
-        second = world.refresh.start()  # not refused with ALREADY
+        second = world.refresh.start(world.shown())  # not refused with ALREADY
         assert second != first
         assert world.worker.job(first).state is jobs.State.RUNNING  # type: ignore[union-attr]
         assert world.worker.job(second).state is jobs.State.QUEUED  # type: ignore[union-attr]
         assert world.refresh.latest() == Outcome(second, "queued")
         assert world.cache.calls == [TOR]  # the second hasn't started
         with pytest.raises(RefreshRefused, match="already queued or running"):
-            world.refresh.start()  # the new one is queued: a third is refused
+            world.refresh.start(world.shown())  # the new one is queued: a third is refused
     finally:
         hold.set()
     assert world.finished() == Outcome(second, "done", batch=7)
@@ -158,24 +162,58 @@ def test_a_queued_refresh_counts_too(world: World) -> None:
     block = threading.Event()
     world.worker.submit("sync", lambda cancelled: block.wait(5))  # a chain job holds the worker
     try:
-        job = world.refresh.start()
+        job = world.refresh.start(world.shown())
         assert world.refresh.latest() == Outcome(job, "queued")
         with pytest.raises(RefreshRefused, match="already queued or running"):
-            world.refresh.start()
+            world.refresh.start(world.shown())
     finally:
         block.set()
         world.cache.go.set()
     assert world.finished() == Outcome(job, "done", batch=7)
 
 
-def test_the_proxy_is_read_when_the_job_runs_not_when_it_was_queued_t302(world: World) -> None:
+def test_a_refresh_runs_only_on_the_route_its_request_names_t302(world: World) -> None:
+    """A view that still shows Tor (another window switched to direct) gets a fixed 409, and nothing
+    is queued; it never names the routes."""
+    world.proxy = None  # another window chose direct
+    for shown in [price_jobs.route(TOR), ("127.0.0.1", 9051), ("::1", 9050)]:
+        with pytest.raises(RefreshRefused) as refused:
+            world.refresh.start(shown)
+        assert (str(refused.value), refused.value.status) == (price_jobs.CHANGED, 409)
+        assert "127.0.0.1" not in str(refused.value) and "9050" not in str(refused.value)
+    world.proxy = TOR
+    with pytest.raises(RefreshRefused, match="changed in another window"):
+        world.refresh.start(None)  # and the other way: a view showing direct while Tor is chosen
+    assert world.cache.calls == [] and world.refresh.latest() is None
+    world.cache.go.set()
+    job = world.refresh.start(price_jobs.route(TOR))
+    assert world.finished() == Outcome(job, "done", batch=7)
+    assert world.cache.calls == [TOR]
+
+
+def test_a_queued_refresh_whose_choice_changed_fails_before_any_download_t302(world: World) -> None:
+    """The job compares the stored choice with the requested route again when it starts running: a
+    refresh queued behind a long chain sync never runs on a route its requester didn't see."""
     world.proxy = None  # direct when the refresh is asked for
     block = threading.Event()
     world.worker.submit("sync", lambda cancelled: block.wait(5))  # a long chain sync holds the worker
     try:
-        job = world.refresh.start()
+        job = world.refresh.start(None)
         assert world.refresh.latest() == Outcome(job, "queued")
         world.proxy = TOR  # the user switches to Tor meanwhile
+    finally:
+        block.set()
+    world.cache.go.set()
+    assert world.finished() == Outcome(job, "failed", error=price_jobs.CHANGED)
+    assert world.cache.calls == []  # nothing was downloaded
+
+
+def test_a_queued_refresh_whose_choice_held_uses_the_stored_proxy_t302(world: World) -> None:
+    block = threading.Event()
+    world.worker.submit("sync", lambda cancelled: block.wait(5))
+    try:
+        job = world.refresh.start(price_jobs.route(TOR))
+        world.proxy = Proxy("127.0.0.1", 9050)  # stored again, the same route
     finally:
         block.set()
     world.cache.go.set()
@@ -187,7 +225,7 @@ def test_a_choice_gone_by_the_time_the_job_runs_fails_it_with_the_fixed_message(
     block = threading.Event()
     world.worker.submit("sync", lambda cancelled: block.wait(5))
     try:
-        job = world.refresh.start()
+        job = world.refresh.start(world.shown())
         world.chosen = False
     finally:
         block.set()
@@ -207,7 +245,7 @@ def test_a_choice_damaged_by_the_time_the_job_runs_keeps_its_remedy_t408(world: 
     w = PriceRefresh(world.cache, read, lambda: False, Unchosen)
     w.attach(world.worker)
     world.worker.submit("sync", lambda cancelled: block.wait(5))
-    job = w.start()
+    job = w.start(price_jobs.route(TOR))
     block.set()
     wait_for(lambda: (o := w.latest()) is not None and o.state == "failed")
     assert w.latest() == Outcome(job, "failed", error=damaged)
@@ -221,7 +259,7 @@ def test_a_job_that_ended_without_an_outcome_is_failed_not_cancelled(
     or failed, with no outcome recorded is reported failed with the generic fixed message."""
     monkeypatch.setattr(world.refresh, "_record", lambda *a, **k: None)
     world.cache.go.set()
-    done = world.refresh.start()
+    done = world.refresh.start(world.shown())
     wait_for(lambda: (j := world.worker.job(done)) is not None and j.state is jobs.State.DONE)
     assert world.refresh.latest() == Outcome(done, "failed", error=price_jobs.FAILED)
 
@@ -229,7 +267,7 @@ def test_a_job_that_ended_without_an_outcome_is_failed_not_cancelled(
         raise ValueError("boom")
 
     world.cache.then = crash
-    failed = world.refresh.start()
+    failed = world.refresh.start(world.shown())
     wait_for(lambda: (j := world.worker.job(failed)) is not None and j.state is jobs.State.FAILED)
     assert world.refresh.latest() == Outcome(failed, "failed", error=price_jobs.FAILED)
 
@@ -237,33 +275,33 @@ def test_a_job_that_ended_without_an_outcome_is_failed_not_cancelled(
 def test_a_refresh_is_refused_once_shutdown_has_begun(world: World) -> None:
     world.stopping = True
     with pytest.raises(RefreshRefused) as refused:
-        world.refresh.start()
+        world.refresh.start(world.shown())
     assert (str(refused.value), refused.value.status) == ("The app is shutting down", 503)
     assert world.cache.calls == []
     world.chosen = False  # shutdown answers first, before the setting is read
     with pytest.raises(RefreshRefused) as refused:
-        world.refresh.start()
+        world.refresh.start(world.shown())
     assert refused.value.status == 503
 
 
 def test_a_stopping_worker_refuses_it_too(world: World) -> None:
     world.worker.request_stop()
     with pytest.raises(RefreshRefused) as refused:
-        world.refresh.start()
+        world.refresh.start(world.shown())
     assert refused.value.status == 503
 
 
 def test_no_refresh_before_the_worker_runs() -> None:
     w = World()  # not started, nothing attached
     with pytest.raises(RefreshRefused) as refused:
-        w.refresh.start()
+        w.refresh.start(w.shown())
     assert refused.value.status == 503
     assert w.refresh.latest() is None
 
 
 def test_a_cancel_before_the_commit_is_reported_cancelled(world: World) -> None:
     world.cache.then = lambda cancelled: None if cancelled.is_set() else 7
-    job = world.refresh.start()
+    job = world.refresh.start(world.shown())
     world.cache.started.wait(5)
     world.worker.cancel(job)
     world.cache.go.set()
@@ -272,7 +310,7 @@ def test_a_cancel_before_the_commit_is_reported_cancelled(world: World) -> None:
 
 def test_a_cancel_after_the_commit_is_reported_done(world: World) -> None:
     """The batch committed before the cancel, so the job is done, with its batch (price_cache)."""
-    job = world.refresh.start()
+    job = world.refresh.start(world.shown())
     world.cache.started.wait(5)
     world.worker.cancel(job)  # the fake commits whatever the cancel says
     world.cache.go.set()
@@ -282,7 +320,7 @@ def test_a_cancel_after_the_commit_is_reported_done(world: World) -> None:
 def test_a_refresh_cancelled_while_queued_is_reported_cancelled(world: World) -> None:
     block = threading.Event()
     world.worker.submit("sync", lambda cancelled: block.wait(5))
-    job = world.refresh.start()
+    job = world.refresh.start(world.shown())
     world.worker.cancel(job)
     block.set()
     assert world.finished() == Outcome(job, "cancelled")
@@ -292,7 +330,7 @@ def test_a_refresh_cancelled_while_queued_is_reported_cancelled(world: World) ->
 def test_shutdown_cancels_a_queued_refresh(world: World) -> None:
     block = threading.Event()
     world.worker.submit("sync", lambda cancelled: block.wait(5))
-    job = world.refresh.start()
+    job = world.refresh.start(world.shown())
     world.worker.request_stop()
     block.set()
     assert world.finished() == Outcome(job, "cancelled")
@@ -304,7 +342,7 @@ def test_a_refusal_keeps_its_fixed_message_t408(world: World) -> None:
 
     world.cache.then = refuse
     world.cache.go.set()
-    job = world.refresh.start()
+    job = world.refresh.start(world.shown())
     assert world.finished() == Outcome(
         job, "failed", error="a stored price is damaged (T-408): restore the user DB from a backup"
     )
@@ -317,7 +355,7 @@ def test_any_other_error_is_a_fixed_message_never_its_text_t403(world: World) ->
 
     world.cache.then = crash
     world.cache.go.set()
-    job = world.refresh.start()
+    job = world.refresh.start(world.shown())
     out = world.finished()
     assert out == Outcome(job, "failed", error=price_jobs.FAILED)
     assert "secret" not in (out.error or "")
@@ -329,10 +367,10 @@ def test_a_later_refresh_replaces_the_reported_one(world: World) -> None:
 
     world.cache.then = refuse
     world.cache.go.set()
-    world.refresh.start()
+    world.refresh.start(world.shown())
     assert world.finished().state == "failed"
     world.cache.then = lambda cancelled: 9
-    job = world.refresh.start()
+    job = world.refresh.start(world.shown())
     assert world.finished() == Outcome(job, "done", batch=9)
 
 

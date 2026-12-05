@@ -3,7 +3,9 @@
 // only when the user clicks Refresh, and the requests are the same for every user (T-301). A refresh runs
 // as a job on the app's job worker; this view polls that job (`GET /api/jobs/<id>`, architecture §3) while
 // it is queued or running, then reads the status once for the new summary, so a status read the DB refuses
-// (T-408) never hides how the job ended or keeps the view polling. Online, chain updates wait
+// (T-408) never hides how the job ended or keeps the view polling. A refresh names the choice this view
+// shows, and the app runs it only on that route (T-302): if another window changed it, the app refuses
+// (a 409), and the view reloads the choice. Online, chain updates wait
 // behind it on that worker, so the view says so while it runs (services/price_jobs.py). The settings and
 // the status load separately, so one failing never hides the other; a damaged or unreadable choice shows
 // the form to choose again (T-408). The attribution is always
@@ -46,7 +48,10 @@ function ongoing(job: RefreshJob | null): boolean {
 /** The job a status read names replaces the one shown only if it is newer (ids only grow): the job's own
  * route is what says how the shown one is doing. */
 function adopt(current: RefreshJob | null, named: RefreshJob | null): RefreshJob | null {
-  return named !== null && (current === null || named.id > current.id) ? named : current;
+  if (named === null) return current;
+  if (current === null || named.id > current.id) return named;
+  // The shown job's end, read here once its own route couldn't be (an end never goes back to running)
+  return named.id === current.id && ongoing(current) && !ongoing(named) ? named : current;
 }
 
 function message(error: unknown): string {
@@ -158,6 +163,7 @@ export function Prices({ session }: { session: string }) {
       setStatus(p);
       setStatusError(null);
       setJob((current) => adopt(current, p.refresh_job)); // on first load, or another client's newer refresh
+      if (p.refresh_job !== null && ongoing(p.refresh_job)) setMisses(0); // still going: read its progress again
     } catch (e) {
       if (mine === statusSeq.current) setStatusError(message(e));
     }
@@ -226,7 +232,7 @@ export function Prices({ session }: { session: string }) {
       setProxyProblem(null);
       setSettingsError(null);
       setChanging(false);
-      if (running && job?.state === "running") setChangedDuringRun(true); // a queued one reads the new choice
+      if (running) setChangedDuringRun(true); // a queued one now fails before downloading: see the note
     } catch (e) {
       setError(message(e));
     } finally {
@@ -234,18 +240,20 @@ export function Prices({ session }: { session: string }) {
     }
   }
 
-  async function onRefresh() {
+  async function onRefresh(shown: PriceProxy) {
     setBusy(true);
     setError(null);
     try {
-      const reply = await refreshPrices(session);
+      const reply = await refreshPrices(session, shown); // only on the route shown (T-302)
       setMisses(0);
       setJobError(null);
       setChangedDuringRun(false);
       setJob({ id: reply.job, state: "queued", error: null, batch: null });
     } catch (e) {
-      setError(message(e)); // a 409 may mean one started elsewhere: the status read shows it
-      await readStatus();
+      // A 409 may mean one started elsewhere (the status read shows it), or the choice changed in another
+      // window (the settings read shows the new one).
+      setError(message(e));
+      await Promise.allSettled([readStatus(), readSettings()]);
     } finally {
       setBusy(false);
     }
@@ -278,10 +286,12 @@ export function Prices({ session }: { session: string }) {
           </button>
         </p>
       )}
-      {job?.state === "running" && running && proxy && (changing || changedDuringRun) && (
-        // only once the user changes the choice mid-run; a queued refresh reads it when it starts (T-302)
+      {running && proxy && (changing || changedDuringRun) && (
+        // only once the user changes the choice mid-run (T-302)
         <p id="price-proxy-running-note">
-          The running refresh keeps the route it started with; the next one uses the new choice.
+          {job?.state === "running"
+            ? "The running refresh keeps the route it started with; the next one uses the new choice."
+            : "A queued refresh runs only on the choice it was asked with: changed before it starts, it stops without downloading anything, and you can refresh again."}
         </p>
       )}
 
@@ -289,7 +299,9 @@ export function Prices({ session }: { session: string }) {
         id="prices-refresh"
         type="button"
         disabled={busy || running || changing || proxy === null || proxy === undefined}
-        onClick={() => void onRefresh()}
+        onClick={() => {
+          if (proxy) void onRefresh(proxy);
+        }}
       >
         Refresh prices
       </button>
