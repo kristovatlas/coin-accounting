@@ -109,14 +109,6 @@ def _indexes(**changed: Any) -> dict[str, Any]:
         ({"get_network_info": {"version": 300_000, "subversion": "/Satoshi:30.0.0/"}}, "31.1 or newer"),
         ({"get_blockchain_info": {"chain": "main", "blocks": 2_000, "pruned": True}}, "pruned"),
         ({"get_index_info": _indexes(txospenderindex=None)}, "not enabled"),
-        (
-            {
-                "get_index_info": _indexes(
-                    **{"basic block filter index": {"synced": True, "best_block_height": 1_899}}
-                )
-            },
-            "isn't synced to the tip",
-        ),
     ],
 )
 def test_a_node_the_app_wouldnt_accept_is_refused_before_any_scan(
@@ -127,6 +119,40 @@ def test_a_node_the_app_wouldnt_accept_is_refused_before_any_scan(
     with pytest.raises(CheckError, match=f"doesn't meet the app's requirements: .*{problem}"):
         _report(node)
     assert not [c for c in node.calls if c[0] == "scanblocks"]
+
+
+@pytest.mark.parametrize("synced", [True, False])
+def test_a_filter_index_short_of_the_stop_height_is_refused_before_any_scan(synced: bool) -> None:
+    """The tip is 2,000, so the scans stop at 1,900: scanblocks would skip block 1,900 unread."""
+    behind = {"synced": synced, "best_block_height": 1_899}
+    node = Node(get_index_info=_indexes(**{"basic block filter index": behind}))
+    with pytest.raises(CheckError, match="hasn't reached block 1900"):
+        _report(node)
+    assert not [c for c in node.calls if c[0] == "scanblocks"]
+
+
+def test_indexes_still_syncing_past_the_stop_height_are_measured_and_named() -> None:
+    """Core still catching up: the indexes are behind the tip (synced false) but past every scanned
+    block, so the check runs, and the report says the timings include the sync's load."""
+    syncing = {"synced": False, "best_block_height": 1_950}
+    node = Node(
+        get_index_info=_indexes(
+            **{
+                "basic block filter index": syncing,
+                "txospenderindex": {**syncing, "best_block_height": 1_999},
+            }
+        )
+    )
+    out = "\n".join(_report(node))
+    assert [c for c in node.calls if c[0] == "scanblocks"]
+    assert (
+        "**Indexes still syncing when the check started** (basic block filter index at 1950, tip at 2000; "
+        "txospenderindex at 1999, tip at 2000)" in out
+    )
+
+
+def test_a_synced_node_gets_no_syncing_note() -> None:
+    assert "still syncing" not in "\n".join(_report(Node()))
 
 
 def test_a_node_whose_whitelist_isnt_active_is_refused() -> None:

@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from coinacct.chain.node_checks import NodeFacts, check_node
+from coinacct.chain.node_checks import NodeFacts, Problem, check_node
 from coinacct.config import parse
 from coinacct.domain.keys import has_private_material
 from coinacct.rpc import RpcCallError, RpcClient, RpcError, RpcTransportError
@@ -193,11 +193,8 @@ def _descriptor(rpc: Any, chain: str, given: str | None) -> tuple[str, str]:
 def _filter_index_reaches(rpc: Any, stop: int) -> list[str]:
     indexes = rpc.call("getindexinfo")
     state = indexes.get(FILTER_INDEX)
-    if (
-        not isinstance(state, dict)
-        or state.get("synced") is not True
-        or state.get("best_block_height", -1) < stop
-    ):
+    # its height, not its synced flag, which stays false while Core catches up past `stop`
+    if not isinstance(state, dict) or state.get("best_block_height", -1) < stop:
         # scanblocks skips a filter range it can't read and still says it completed (chain/scans.py)
         raise CheckError(f"the block filter index hasn't reached block {stop}: wait for it to sync")
     return [
@@ -216,14 +213,20 @@ def _still_covered(rpc: Any, stop: int, stop_hash: str) -> None:
         )
 
 
-def _accepted_node(rpc: Any) -> NodeFacts:
-    """The app's own node checks (ADR 0029: Core 31.1 or newer, unpruned, the three indexes synced,
-    the whitelist active), so the measurements come from a node the app accepts."""
-    checked = check_node(rpc, None, sync_attempts=1)  # refuse at once: the human waits for a sync
-    if checked.facts is None or not checked.ok:
-        problems = "; ".join(str(f) for f in checked.findings)
-        raise CheckError(f"the node doesn't meet the app's requirements: {problems}")
-    return checked.facts
+def _accepted_node(rpc: Any) -> tuple[NodeFacts, list[str]]:
+    """The app's own node checks (ADR 0029: Core 31.1 or newer, unpruned, the three indexes enabled,
+    the whitelist active), so the measurements come from a node the app would accept once synced.
+    An index behind the tip is allowed: the check scans only up to TIP_MARGIN blocks below it, and
+    `_filter_index_reaches` and the scan guard refuse a filter index short of that. Returns the
+    facts and the indexes still behind the tip, which the report names (their sync loads the node)."""
+    checked = check_node(rpc, None, sync_attempts=1)
+    problems = [f for f in checked.findings if f.problem is not Problem.INDEX_NOT_SYNCED]
+    if checked.facts is None or problems:
+        raise CheckError(
+            "the node doesn't meet the app's requirements: " + "; ".join(str(f) for f in problems)
+        )
+    behind = [f.detail for f in checked.findings if f.problem is Problem.INDEX_NOT_SYNCED]
+    return checked.facts, behind
 
 
 def report(  # noqa: PLR0913 - the client, the options and the clock
@@ -245,7 +248,7 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     scanner = Scanner(
         rpc, abort_rpc if abort_rpc is not None else rpc, clock, aborts if aborts is not None else []
     )
-    facts = _accepted_node(rpc)
+    facts, behind = _accepted_node(rpc)
     chain, tip = facts.chain, facts.block_count
     # the version number only: a node's -uacomment can add its own text to the subversion string
     version = f"Bitcoin Core {facts.version // 10_000}.{facts.version // 100 % 100}.{facts.version % 100}"
@@ -260,6 +263,13 @@ def report(  # noqa: PLR0913 - the client, the options and the clock
     desc, label = _descriptor(rpc, chain, descriptor)
     out = [f"## Mainnet check: {chain}, {version}, tip {tip}", "", "### Indexes", ""]
     out += _filter_index_reaches(rpc, stop)
+    if behind:
+        out += [
+            "",
+            f"**Indexes still syncing when the check started** ({'; '.join(behind)}): Core was "
+            "building them while it ran, so the timings include that load and overstate a synced "
+            "node's. Every scan stayed below the filter index's height.",
+        ]
     stop_hash = rpc.call("getblockhash", [stop])
     scanner.guard = lambda: _still_covered(rpc, stop, stop_hash)
     out += [
