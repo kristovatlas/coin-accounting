@@ -8,7 +8,8 @@
 - **Concurrency cap** below Core's `rpcthreads`/`rpcworkqueue` defaults (16/64).
 - **No retries:** a failed call is reported, never repeated blindly.
 - **Timeouts:** `timeout` bounds every call; `scan_timeout`, when given, replaces it for
-  `scanblocks start` alone, which reads every block in its range from disk (`chain.scans.SCAN_SECONDS`).
+  `scanblocks start` alone, which reads every block's filter in its range from disk
+  (`chain.scans.SCAN_SECONDS`).
 - **Response size cap** and exact decoding: JSON numbers with a fraction (BTC amounts) become
   `Decimal`, never `float` (T-205, T-502).
 - Credentials appear only in the Authorization header. No error message includes them, or the

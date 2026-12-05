@@ -77,7 +77,8 @@ FILTER_INDEX: Final = "basic block filter index"
 RANGE_BLOCKS: Final = 10_000
 # How long the chain jobs' client waits for one `scanblocks start` (`rpc.RpcClient`'s `scan_timeout`);
 # every other call keeps the default 120 s. 15 minutes: over ten times M1's 70 s per range, for a
-# cold cache or a busy disk. A shutdown still ends a running scan at once, through the abort client.
+# cold cache or a busy disk. A running scan doesn't hold up shutdown: the abort client asks the node
+# to end it, and the worker is a daemon.
 SCAN_SECONDS: Final = 900.0
 TIP_WINDOW: Final = 100
 ACTIVITY_BLOCKS: Final = 200

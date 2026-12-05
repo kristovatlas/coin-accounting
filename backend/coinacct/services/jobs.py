@@ -11,7 +11,8 @@
 - **At shutdown** (§3 step 2): the poller stops, every job is cancelled (a running sync starts no
   further range), and if the app's in-flight scan marker is set, `scanblocks abort` is sent on a
   client with a short timeout, so the node isn't left scanning for a client that's gone (the
-  scan's own call may wait up to `chain.scans.SCAN_SECONDS`; the abort ends it). Then the
+  scan's own call may wait `chain.scans.SCAN_SECONDS` or more; the abort is a bounded attempt, and
+  if it fails the kept marker lets the next start recover the scan). Then the
   worker gets a short join, and the marker is read once more for a range that started just as
   the cancel was set. Each wait is bounded (each abort runs on its own thread, joined for
   `ABORT_SECONDS`), so the step ends within `SHUTDOWN_STEP_SECONDS`, well inside the shutdown
