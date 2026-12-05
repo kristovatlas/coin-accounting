@@ -9,6 +9,6 @@ from __future__ import annotations
 
 from typing import Final
 
-APP_VERSION: Final = "0.0.0"
+APP_VERSION: Final = "1.0.0rc1"
 
 __all__ = ["APP_VERSION"]
