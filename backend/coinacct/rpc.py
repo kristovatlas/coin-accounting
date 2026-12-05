@@ -7,6 +7,8 @@
 - **Counter request ids** (T-209): `debug=rpc` logs the id, so it carries nothing but a number.
 - **Concurrency cap** below Core's `rpcthreads`/`rpcworkqueue` defaults (16/64).
 - **No retries:** a failed call is reported, never repeated blindly.
+- **Timeouts:** `timeout` bounds every call; `scan_timeout`, when given, replaces it for
+  `scanblocks start` alone, which reads every block in its range from disk (`chain.scans.SCAN_SECONDS`).
 - **Response size cap** and exact decoding: JSON numbers with a fraction (BTC amounts) become
   `Decimal`, never `float` (T-205, T-502).
 - Credentials appear only in the Authorization header. No error message includes them, or the
@@ -107,7 +109,7 @@ def require_loopback(host: str) -> None:
 
 
 class RpcClient:
-    def __init__(  # noqa: PLR0913 - endpoint, credentials and three keyword-only limits
+    def __init__(  # noqa: PLR0913 - endpoint, credentials and four keyword-only limits
         self,
         host: str,
         port: int,
@@ -115,6 +117,7 @@ class RpcClient:
         password: Secret,
         *,
         timeout: float = DEFAULT_TIMEOUT,
+        scan_timeout: float | None = None,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
@@ -123,7 +126,10 @@ class RpcClient:
             raise ValueError("the RPC port must be from 1 to 65535")
         if max_concurrency < 1 or max_response_bytes < 1 or timeout <= 0:
             raise ValueError("limits must be positive")
+        if scan_timeout is not None and scan_timeout <= 0:
+            raise ValueError("limits must be positive")
         self._host, self._port, self._timeout = host, port, timeout
+        self._scan_timeout = timeout if scan_timeout is None else scan_timeout
         self._max_response_bytes = max_response_bytes
         token = base64.b64encode(f"{user}:{password.reveal()}".encode()).decode("ascii")
         self._auth = Secret(f"Basic {token}")
@@ -138,7 +144,9 @@ class RpcClient:
         """Call an allowlisted method and return its `result`."""
         if method not in ALLOWED_METHODS:
             raise RpcMethodNotAllowedError(f"{method} is not on the client allowlist (T-203)")
-        status, body = self._post(method, list(params))
+        sent = list(params)
+        scan = method == "scanblocks" and sent[:1] == ["start"]
+        status, body = self._post(method, sent, self._scan_timeout if scan else self._timeout)
         return self._decode(method, status, body)
 
     def canary_refused(self) -> bool:
@@ -161,7 +169,7 @@ class RpcClient:
         with self._id_lock:
             return next(self._ids)
 
-    def _post(self, method: str, params: list[Any]) -> tuple[int, bytes]:
+    def _post(self, method: str, params: list[Any], timeout: float | None = None) -> tuple[int, bytes]:
         payload = json.dumps(
             {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params},
             default=_refuse_non_json,
@@ -172,7 +180,9 @@ class RpcClient:
             "Content-Length": str(len(payload)),
         }
         with self._slots:
-            conn = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+            conn = http.client.HTTPConnection(
+                self._host, self._port, timeout=self._timeout if timeout is None else timeout
+            )
             try:
                 conn.request("POST", "/", body=payload, headers=headers)
                 response = conn.getresponse()

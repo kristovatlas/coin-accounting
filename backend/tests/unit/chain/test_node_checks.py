@@ -7,6 +7,7 @@ same checks run against a real regtest node in tests/integration.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -18,9 +19,12 @@ from coinacct.chain.node_checks import (
     NodeFacts,
     Problem,
     check_node,
+    connect,
     evaluate,
 )
+from coinacct.domain.secret import Secret
 from coinacct.rpc import RpcAuthError, RpcForbiddenError, RpcTransportError
+from tests.stub_http import Reply, jsonrpc_result, serve
 
 
 def facts(**overrides: Any) -> NodeFacts:
@@ -203,3 +207,21 @@ def test_a_malformed_index_entry_fails_closed() -> None:
     bad["txindex"] = {"synced": "yes", "best_block_height": 200}
     result = check_node(FakeNode([bad]), "regtest")
     assert [f.problem for f in result.findings] == [Problem.MALFORMED_REPLY]
+
+
+def test_connect_gives_a_scan_its_own_timeout() -> None:
+    # The node answers in 0.5 s: past the client's 0.2 s timeout, inside the 5 s scan timeout. Only
+    # a scan waits for it, and only on the client given a scan timeout.
+    def slow(body: Any) -> Reply:
+        time.sleep(0.5)
+        return jsonrpc_result({"completed": True})
+
+    scan = ["start", ["addr(bcrt1qexample)"], 0, 9]
+    with serve(slow) as stub:
+        node = connect("127.0.0.1", stub.port, "ro-client", Secret("pw"), timeout=0.2, scan_timeout=5)
+        assert node.call("scanblocks", scan) == {"completed": True}
+        with pytest.raises(RpcTransportError, match="TimeoutError"):
+            node.call("getblockcount")
+        short = connect("127.0.0.1", stub.port, "ro-client", Secret("pw"), timeout=0.2)
+        with pytest.raises(RpcTransportError, match="TimeoutError"):
+            short.call("scanblocks", scan)

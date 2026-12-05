@@ -268,6 +268,17 @@ def test_a_scan_range_is_bounded() -> None:
         scan_range(FakeNode(10, {}), DESC, 5, 4, Tip(bh(4), 4))
 
 
+def test_a_mainnet_history_is_scanned_in_ranges_of_10000_blocks(conn: sqlite3.Connection) -> None:
+    # M1's perf check (2026-12-04): about 70 s per 10,000 blocks on a hard drive; 50,000 took
+    # 380-520 s. The default range size, not a patched one.
+    assert scans.RANGE_BLOCKS == 10_000
+    node = FakeNode(25_100, {})
+    target(conn, node)
+    extend(node, conn, Scan("s", tuple(DESC)))
+    ranges = [(p[2], p[3]) for m, p in node.calls if m == "scanblocks"]
+    assert ranges == [(0, 9_999), (10_000, 19_999), (20_000, 25_000)]
+
+
 def test_a_busy_scan_queue_is_its_own_error_t212() -> None:
     class Busy(FakeNode):
         def call(self, method: str, params: Any = ()) -> Any:
