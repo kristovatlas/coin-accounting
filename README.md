@@ -4,6 +4,12 @@ A local web app for tracking Bitcoin coin ownership, for US cost-basis and incom
 
 It produces estimates and records, not tax advice.
 
+## Getting started
+
+You need Bitcoin Core 31.1 or newer (unpruned, with three indexes and a read-only RPC user) and an encrypted volume for the app's data. [`docs/SETUP.md`](docs/SETUP.md) covers both, then installing (`make toolchain`, `make bootstrap`, `make frontend`) and running (`make run DATA_DIR=<folder on the volume>`). [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) walks through using the app.
+
+How a release is cut and tested: [`docs/RELEASE.md`](docs/RELEASE.md).
+
 ## Price data
 
 USD prices come from [Coin Metrics](https://coinmetrics.io/)' daily reference rate, `PriceUSD` ([ADR 0039](docs/adr/0039-coin-metrics-usd-reference-rate.md)). Coin Metrics' community data is licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): it may be used **only for non-commercial purposes**, with attribution. Using this app commercially needs a different price source or a licence from Coin Metrics.
