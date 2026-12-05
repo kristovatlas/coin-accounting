@@ -15,11 +15,12 @@ The app is meant for a **single-user machine**. Other OS accounts on the same ma
 ## 1. Requirements
 
 - **Linux** (x86_64 or arm64) or **macOS** (Apple silicon or Intel).
-- **git**, **GNU make** (3.81 or newer), **bash**, and **python3 3.9 or newer** on your `PATH`. The `Makefile` uses this Python only to install the app's own pinned Python 3.13.
+- **git**, **GNU make** (3.81 or newer), **bash**, and **python3 3.9 or newer** on your `PATH`. The `Makefile` uses this Python to run the repository's install and check scripts; the app itself runs on its own pinned Python 3.13.
 - A browser.
 - **Bitcoin Core 31.1 or newer**, set up as in step 2.
 - **An encrypted volume** for the data directory (step 3).
 - **No other users** on the machine (see above).
+- **Swap and hibernation encrypted, or off** (THREAT_MODEL T-404): the app's memory, with your records and the RPC password, can be written there. macOS encrypts both by default. On Linux, check with `swapon --show` and your distribution's settings: swap on an encrypted volume (as with full-disk encryption), or none, and hibernation the same.
 
 ## 2. Bitcoin Core
 
@@ -70,7 +71,7 @@ Also recommended (THREAT_MODEL T-203, T-204): leave Core's REST interface off (n
 
 ### A node on another machine
 
-The app connects only to a literal loopback address, with no override (T-202). To use a node elsewhere, open an SSH tunnel that ends on loopback, for example `ssh -N -L 127.0.0.1:8332:127.0.0.1:8332 <username>@<node-host>` (the leading `127.0.0.1:` keeps the tunnel on loopback, whatever ssh's `GatewayPorts` setting), and point the app at `127.0.0.1` port `8332`. The node's own settings above still apply. Open the tunnel before you start the app. The node's machine should be single-user too: another account there could listen on its port while Core is down.
+The app connects only to a literal loopback address, with no override (T-202). To use a node elsewhere, open an SSH tunnel that ends on loopback, for example `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8332:127.0.0.1:8332 <username>@<node-host>` (the leading `127.0.0.1:` keeps the tunnel on loopback, whatever ssh's `GatewayPorts` setting; `ExitOnForwardFailure` makes ssh quit if the port is already taken, rather than leave the app talking to whatever holds it), and point the app at `127.0.0.1` port `8332`. The node's own settings above still apply. Open the tunnel before you start the app. The node's machine should be single-user too: another account there could listen on its port while Core is down.
 
 The tunnel's local port is the one R-10 is about, and binding a local port below 1024 means running `ssh` as root. With an unprivileged port such as 8332, another account on this machine could listen on it while the tunnel is down, which is one more reason for a single-user machine.
 
@@ -113,7 +114,7 @@ password = "<password>"
 
 - `host` must be a **literal loopback address**: `127.0.0.1` or `::1` (see step 2 for `::1`). Names, even `localhost`, are refused.
 - `port` is Core's RPC port: 8332 on mainnet unless you changed it (`rpcport=`, or the tunnel's local port).
-- `user` and `password` are the ones from step 2. The password is the plain one `rpcauth.py` printed, not the hash.
+- `user` and `password` are the ones from step 2. The password is the plain one `rpcauth.py` printed, not the hash. Type it, or pause any clipboard manager while you copy it (T-109).
 - Any other key or section is an error, so a typo can't silently fall back to a default.
 
 The file must be a regular file (not a link), owned by you, on the same filesystem as the data directory, and readable by you only:
@@ -121,6 +122,8 @@ The file must be a regular file (not a link), owned by you, on the same filesyst
 ```
 chmod 600 <volume>/coinacct/config.toml
 ```
+
+Run it after the editor has created the file.
 
 The file holds the password, so write it with an editor that leaves no swap, backup or undo copies outside the volume (for vim: `vim -u NONE -n -i NONE -c 'set nobackup nowritebackup noundofile' <volume>/coinacct/config.toml`, which skips your vimrc and turns off swap, backup and undo files). Don't put the password on a command line, where your shell's history would save it.
 
@@ -148,19 +151,21 @@ Mount the encrypted volume, start Bitcoin Core, then:
 make run DATA_DIR=<volume>/coinacct
 ```
 
-You can set `COINACCT_DATA_DIR` in the environment instead of passing `DATA_DIR`. There is no default, so the app never saves the path. Your shell's history may: it is on plain disk, and the path reveals the volume. On macOS (and on Linux without `$XDG_RUNTIME_DIR`) the launch file sits in the data directory, so a normal browser window also records the volume path in its history (#116): use a private window there (`--no-browser`, step 5). **Your shell's history.** To keep this command, the macOS one below and every other command with the volume's path (setup, launch, backups) out of it, do one of these:
+You can set `COINACCT_DATA_DIR` in the environment instead of passing `DATA_DIR`. There is no default, so the app never saves the path. Your shell's history may: it is on plain disk, and the path reveals the volume. On macOS (and on Linux without `$XDG_RUNTIME_DIR`) the launch file sits in the data directory, so a normal browser window also records the volume path in its history (#116). There, start the app with `--no-browser` every time and open the launch file in a private window (below); `make run` can't pass that flag.
+
+**Your shell's history.** To keep this command, the macOS one below and every other command with the volume's path (setup, launch, backups) out of it, do one of these:
 
 - **bash:** run `HISTCONTROL=ignorespace` first, then start the command with a space.
 - **zsh** (the macOS default): run `setopt HIST_IGNORE_SPACE` first, then start the command with a space.
 - Mount the volume at a generic mount point, such as VeraCrypt's `/media/veracrypt1`, so the path reveals little.
 
-**macOS, the first time:** `make run` can't pass the confirmation flag, so start the app once directly, from the repository's top directory:
+**macOS.** Start the app directly, from the repository's top directory. The first time, add `--confirm-encrypted-volume`, which records that this directory is on an encrypted volume; use it only if it really is:
 
 ```
-PYTHONPATH=backend .venv/bin/python -m coinacct.launcher --data-dir <volume>/coinacct --confirm-encrypted-volume
+PYTHONPATH=backend .venv/bin/python -m coinacct.launcher --data-dir <volume>/coinacct --no-browser --confirm-encrypted-volume
 ```
 
-Use it only for a directory that really is on an encrypted volume. After that, `make run` works as usual.
+Later starts are the same command without `--confirm-encrypted-volume`. Open the path it prints in a private window within a minute.
 
 ### What happens at start-up
 

@@ -46,7 +46,7 @@ Record each result as pass or fail. Write down problems as in [Reporting a probl
 - [ ] **Clusters and linkage** ([guide §3](USER_GUIDE.md#3-clusters-and-linkage-who-can-link-your-coins)). Co-spend suggestions accepted or rejected. The sell planner's groups match what you know of who can link which coins.
 - [ ] **Capital gains** ([guide §5](USER_GUIDE.md#5-capital-gains)). For a year whose figures you know, the reports' blocking items worked through, then the year summary's realized gains compared against a trusted source (an earlier return, a broker's statement).
 - [ ] **One price refresh** ([guide §6](USER_GUIDE.md#6-prices)) on the route you chose, that ends with "The refresh finished." (every source answered). **Record it on issue #648:** only "pass, every source answered" (the route is optional). No dates, prices, amounts or addresses.
-- [ ] **Quit and relaunch.** Quit from the page, start again with `make run DATA_DIR=…` (the path is needed again, unless `COINACCT_DATA_DIR` is set in that shell): your wallets, events, tags and tracking starts are all still there.
+- [ ] **Quit and relaunch.** Quit from the page, start again the way SETUP step 5 says (`make run DATA_DIR=…`, or on macOS the launcher command with `--no-browser`; the path is needed again, unless `COINACCT_DATA_DIR` is set in that shell): your wallets, events, tags and tracking starts are all still there.
 
 ### Optional checks
 
@@ -54,7 +54,7 @@ Record each result as pass or fail. Write down problems as in [Reporting a probl
 - [ ] Each report for that year (Form 8949, income, year summary, lots held, audit trail) compared in detail.
 - [ ] Exports: "Save to the data folder" puts the file in `exports/` inside the data directory, on the volume.
 - [ ] Offline mode: with Core stopped, the app starts in offline mode, shows what it has, and refreshes prices.
-- [ ] macOS, if used: the `--confirm-encrypted-volume` step from SETUP.
+- [ ] macOS, if used: the first start with `--confirm-encrypted-volume` and `--no-browser` from SETUP, the launch file opened in a private window.
 
 ## Reporting a problem without real data
 
@@ -74,7 +74,8 @@ Replace every value that is yours with a placeholder such as `<amount>` or `<txi
 - wallet client names you added (a device or app brand)
 - a report's input hash, time zone and Accounts line
 - file paths: write `<data>` for the data directory. The app's own refusals print the data directory's and `config.toml`'s paths, and a path can hold your home directory's username.
-- the RPC username
+- the RPC username, host names, and the price proxy's address
+- device and volume names or UUIDs (a storage refusal can name them)
 - exact dates and times, block heights and block hashes tied to your transactions: give only their order ("the sale is after the withdrawal")
 
 Never paste or attach whole logs, `config.toml`, the database, exports or screenshots. Retype only the lines needed, with placeholders.

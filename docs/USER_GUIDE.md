@@ -57,7 +57,10 @@ In **Holdings**, press **Refresh** to see progress:
 There is **no exchange CSV import in v1** (it is listed under "Later" in PLAN). Exchange activity, and anything else with a dollar value, is entered by hand as *events*.
 
 1. **Add an exchange account:** type the exchange's name (and optionally an account name) and click **Add**. Tick "It sends me Form 1099-DA" if it does, and "I choose which lots each sale … uses" if you pick lots yourself; otherwise the account uses first in, first out. **Neither can be changed later** (#319), so decide before adding.
-2. **Add an event:** choose its kind: Buy (exchange), Buy (peer to peer), Income, Gift received, Inheritance, Sell, Spend, Gift given, Deposit to an exchange, Withdrawal from an exchange, Transfer between wallets, or 2025 opening allocation. Choose the account (and for a deposit, withdrawal or transfer, the account it goes to), the time **in UTC**, the BTC amount, the USD value, and a fee where asked.
+2. **Add an event:** choose its kind: Buy (exchange), Buy (peer to peer), Income, Gift received, Inheritance, Sell, Spend, Gift given, Deposit to an exchange, Withdrawal from an exchange, Transfer between wallets, or 2025 opening allocation. Choose the account (and for a deposit, withdrawal or transfer, the account it goes to), the time **in UTC**, the BTC amount, the USD value, and a fee where asked. Some kinds differ:
+   - **Deposits, withdrawals, transfers and gifts given** have no USD value.
+   - **Gift received:** the USD amount is the donor's basis (leave it empty if unknown, which blocks reports), plus the gift's USD value when you received it and when the donor acquired it.
+   - **2025 opening allocation:** its own form: when you made the allocation, the method you used, and one row per lot (BTC, basis, acquisition date).
 3. **Transaction id:** for anything that happened on-chain (a withdrawal to your wallet, a deposit from it, a transfer, a spend), enter its transaction ID. The app uses it to tie the event to your coins: for coin tracing (section 4), and so that a withdrawal marks the coins it paid you as known to that exchange (section 3).
 
 **You should see:** the event in the list below the form, with its number (#), time, kind, account, BTC and USD.
@@ -117,7 +120,11 @@ To correct one, use **They can't link this** on a link, or choose an owner under
 
 In your own wallets, the app follows each coin: when you move coins, their lots (and so their basis and acquisition date) move with them. This is *coin tracing*. Two things set it up, in the **Coin tracing** section:
 
-- **Tracking starts.** Each wallet needs one. Coins the wallet received before it draw from the wallet's recorded acquisitions and withdrawals in general; coins received after it must be linked to a specific one. **Until a wallet has a tracking start, every report is blocked** with "Wallet account N has no tracking start". A simple start: the time of the wallet's first transaction, or now.
+- **Tracking starts.** Each wallet needs one. Coins the wallet received before it draw from the wallet's recorded acquisitions and withdrawals in general; coins received after it must be linked to a specific one. **Until a wallet has a tracking start, every report is blocked** with "Wallet account N has no tracking start". The choice decides how much linking you do:
+  - **Now** (or just after the wallet's last receipt): coins it holds draw from its recorded acquisitions and withdrawals; only later receipts need links. The least work, and the simplest for a first test.
+  - **At or before its first transaction:** every receipt must be linked, or the reports block on each one ("received after the tracking start").
+
+  A receipt at exactly the start's time counts as after it.
 - **Links.** A link says which wallet output a recorded acquisition (a purchase, income, a gift received or an inheritance) or withdrawal arrived in. Enter the event's number, click **Show links**, then add the output's transaction ID, output number and BTC, and click **Link**.
 
 Every on-chain transaction that spends from a wallet needs an event with its transaction ID (a sale, spend, gift, deposit or transfer between wallets), unless it only moves coins within that same wallet (a consolidation), which traces by itself. Otherwise the reports block and name the transaction.
@@ -139,9 +146,11 @@ The **Sell planner** section (section 3, not part of Reports) also shows each co
 
 **Not supported:** lost or stolen coins, forks and airdrops, state taxes (only US federal tax is figured), gift-tax basis adjustments under §1015(d), and tax years outside 2013 to 2026. If one of these applies to you, the figures don't account for it. Each report lists these under "Not supported".
 
+**Coin-tracing blocks with no fix in v1:** a transaction that spends inputs that aren't yours (a coinjoin or other shared transaction), spends coins of several of your accounts, pays two identical outputs, or spends everything to the fee. The report says so ("Recording an event won't unblock it"); report it as a v1 limit, not a bug (ADR 0041 §3).
+
 **Not in v1:** unrealized gains, or any value at today's price (holdings are shown "without a price"); setting an account's standing lot order, or switching an exchange account between FIFO and choosing lots, after it's created (#319); overriding a sale's Form 8949 box (#360, #301); clearing a block caused by a transaction a reorg removed (#359).
 
-**You should see:** for a year whose figures you know, the year summary's totals match. Expect the first load to show **"This report is blocked"** with a list of items instead of figures: a wallet without a tracking start, a scan not finished, an on-chain spend no event records, a sale with no lots to come from. Each item says what to do. Working through them is normal.
+**You should see:** for a year whose figures you know, the year summary's totals match. Expect the first load to show **"This report is blocked"** with a list of items instead of figures: a wallet without a tracking start, a scan not finished, an on-chain spend no event records, a sale with no lots to come from. Each item says what to do, or that v1 can't fix it (below). Working through them is normal.
 
 **Wrong:** figures that differ from a trusted source for a year you know; a blocked item whose instruction, once followed, doesn't clear it; a long-term lot shown as short-term; "These reports were built from different data" that doesn't go away after Refresh.
 
