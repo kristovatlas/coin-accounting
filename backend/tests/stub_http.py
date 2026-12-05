@@ -1,6 +1,7 @@
 """A loopback HTTP stub for the RPC transport's edge cases: replies a real node won't produce on
 demand (oversized bodies, malformed JSON, a 500). Behaviour against a real node is tested on
-regtest (ENGINEERING §3.1: the node itself isn't mocked)."""
+regtest (ENGINEERING §3.1: the node itself isn't mocked). `ConnectionRecorder` replaces the
+connection itself, to check which timeout each call is opened with."""
 
 from __future__ import annotations
 
@@ -63,3 +64,40 @@ def serve(respond: Callable[[Any], Reply]) -> Iterator[Stub]:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@dataclass
+class ConnectionRecorder:
+    """Stands in for `http.client.HTTPConnection` (the test patches it in) to record the timeout
+    each call's connection was opened with, as `(method, first parameter, timeout)`, without a
+    socket or a clock (ENGINEERING §3.5). Every call gets `reply`."""
+
+    reply: Reply = field(default_factory=lambda: jsonrpc_result({"completed": True}))
+    calls: list[tuple[str, Any, float | None]] = field(default_factory=list)
+
+    def __call__(self, host: str, port: int, timeout: float | None = None) -> _RecordedConnection:
+        return _RecordedConnection(self, timeout)
+
+
+class _RecordedResponse:
+    def __init__(self, reply: Reply) -> None:
+        self.status, self._payload = reply
+
+    def read(self, amount: int) -> bytes:
+        return self._payload[:amount]
+
+
+class _RecordedConnection:
+    def __init__(self, recorder: ConnectionRecorder, timeout: float | None) -> None:
+        self._recorder, self._timeout = recorder, timeout
+
+    def request(self, verb: str, url: str, body: bytes, headers: dict[str, str]) -> None:
+        sent = json.loads(body)
+        first = sent["params"][0] if sent["params"] else None
+        self._recorder.calls.append((sent["method"], first, self._timeout))
+
+    def getresponse(self) -> _RecordedResponse:
+        return _RecordedResponse(self._recorder.reply)
+
+    def close(self) -> None:
+        pass
