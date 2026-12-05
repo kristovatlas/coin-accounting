@@ -35,7 +35,8 @@ The app checks these at every start. If any check fails, it starts in **offline 
 | `blockfilterindex=1` | Find the blocks that touch your addresses (`scanblocks`) |
 | `txospenderindex=1` | Find the transaction that spent an output |
 | Every index **fully synced** to the node's tip | An index that lags would give incomplete answers |
-| RPC on loopback only | RPC has no encryption |
+
+Also set, though the app can't check it: Core's RPC bound to loopback only (`rpcbind=127.0.0.1`, `rpcallowip=127.0.0.1`, below), since RPC has no encryption.
 
 Turning on an index on an existing node makes Core build it in the background, which can take a long time and needs disk space (tens of GB for `txindex`). Until it reaches the tip, the app starts in offline mode with "a required index isn't synced to the tip".
 
@@ -69,23 +70,25 @@ Also recommended (THREAT_MODEL T-203, T-204): leave Core's REST interface off (n
 
 ### A node on another machine
 
-The app connects only to a literal loopback address, with no override (T-202). To use a node elsewhere, open an SSH tunnel that ends on loopback, for example `ssh -N -L 8332:127.0.0.1:8332 <username>@<node-host>`, and point the app at `127.0.0.1` port `8332`. The node's own settings above still apply. Open the tunnel before you start the app.
+The app connects only to a literal loopback address, with no override (T-202). To use a node elsewhere, open an SSH tunnel that ends on loopback, for example `ssh -N -L 127.0.0.1:8332:127.0.0.1:8332 <username>@<node-host>` (the leading `127.0.0.1:` keeps the tunnel on loopback, whatever ssh's `GatewayPorts` setting), and point the app at `127.0.0.1` port `8332`. The node's own settings above still apply. Open the tunnel before you start the app. The node's machine should be single-user too: another account there could listen on its port while Core is down.
 
 The tunnel's local port is the one R-10 is about, and binding a local port below 1024 means running `ssh` as root. With an unprivileged port such as 8332, another account on this machine could listen on it while the tunnel is down, which is one more reason for a single-user machine.
 
 ## 3. The data directory
+
+The commands from here on contain the volume's path. Before typing the first one, set up your shell so they stay out of its history (step 5, "Your shell's history"), or use a generic mount point.
 
 The data directory must be:
 
 - an existing directory, **owned by you**, with **no access for group or others** (`chmod 700`)
 - **not inside a git working tree** (so it can't be committed by accident)
 - on **an encrypted volume** the app accepts:
-  - **Linux:** the app checks the device the directory is on. It accepts a **VeraCrypt** volume mounted the usual way (through the kernel's device mapper) or a **LUKS** volume opened directly with `cryptsetup`. Anything else is refused, including a plain disk, `tmpfs`, btrfs subvolumes, network mounts, LVM volumes on top of LUKS (the directory's device is then the LVM volume, not the LUKS one) and VeraCrypt mounted with kernel crypto disabled.
+  - **Linux:** the app checks the device the directory is on. It accepts a **VeraCrypt** volume mounted the usual way (through the kernel's device mapper) or a **LUKS** volume whose filesystem sits directly on the LUKS mapping (however it was unlocked). Anything else is refused, including a plain disk, `tmpfs`, btrfs subvolumes, network mounts, LVM volumes on top of LUKS (the directory's device is then the LVM volume, not the LUKS one) and VeraCrypt mounted with kernel crypto disabled.
   - **macOS:** the app can't detect VeraCrypt volumes (they mount through macFUSE or FUSE-T). Instead you confirm once that the directory is on an encrypted volume; see [step 5](#5-run-the-app). The app stores the confirmation in the directory, tied to the directory's path, device and inode. If any of these changes (you moved or copied it, or the volume came back with a new device number), start-up refuses again and you confirm again.
 
 The app refuses an unencrypted directory. Its `--allow-unencrypted-storage` flag is only for test networks (regtest, signet, testnet) and is never accepted on mainnet.
 
-Everything the app writes stays under the data directory: the database (`db.sqlite`, with its `db.sqlite-wal` and `db.sqlite-shm` files), `logs/coinacct.log`, `tmp/` and `exports/`. The one exception is the short-lived launch file, which on Linux goes in `$XDG_RUNTIME_DIR` (step 5). Mount points inside it are refused. A filesystem without Unix permissions (FAT, exFAT, NTFS) is accepted but logged as a warning, since file modes can't protect it there.
+Everything the app writes stays under the data directory: the database (`db.sqlite`, with its `db.sqlite-wal` and `db.sqlite-shm` files), `logs/coinacct.log`, `tmp/` and `exports/`. The one exception is the short-lived launch file, which on Linux goes in `$XDG_RUNTIME_DIR` (step 5). Mount points inside it are refused. Create the volume with a filesystem that has Unix permissions (ext4 on Linux, APFS or Mac OS Extended on macOS), not FAT, exFAT or NTFS, which VeraCrypt may offer by default: file modes can't protect anything there. If you do use one, it must be mounted so its files show as yours with no group or other access (for example `uid=<you>,umask=077`): `chmod` can't change them there, and the app refuses anything else. On Linux the app then logs a warning; on macOS it can't tell.
 
 Create it, for example:
 
@@ -93,6 +96,8 @@ Create it, for example:
 mkdir <volume>/coinacct
 chmod 700 <volume>/coinacct
 ```
+
+If the volume's top directory belongs to root (a new ext4 filesystem does), create the folder with `sudo mkdir <volume>/coinacct` and `sudo chown "$USER" <volume>/coinacct` first, then `chmod 700` it as yourself: the app refuses a directory owned by another user.
 
 ### `config.toml`
 
@@ -117,7 +122,7 @@ The file must be a regular file (not a link), owned by you, on the same filesyst
 chmod 600 <volume>/coinacct/config.toml
 ```
 
-The file holds the password, so write it with an editor that leaves no swap, backup or undo copies outside the volume (for vim: `vim -n -i NONE <volume>/coinacct/config.toml`). Don't put the password on a command line, where your shell's history would save it.
+The file holds the password, so write it with an editor that leaves no swap, backup or undo copies outside the volume (for vim: `vim -u NONE -n -i NONE -c 'set nobackup nowritebackup noundofile' <volume>/coinacct/config.toml`, which skips your vimrc and turns off swap, backup and undo files). Don't put the password on a command line, where your shell's history would save it.
 
 ## 4. Install
 
@@ -143,7 +148,7 @@ Mount the encrypted volume, start Bitcoin Core, then:
 make run DATA_DIR=<volume>/coinacct
 ```
 
-You can set `COINACCT_DATA_DIR` in the environment instead of passing `DATA_DIR`. There is no default, so the app never saves the path. Your shell's history may: it is on plain disk, and the path reveals the volume. To keep this command (and the macOS one below) out of it, do one of these:
+You can set `COINACCT_DATA_DIR` in the environment instead of passing `DATA_DIR`. There is no default, so the app never saves the path. Your shell's history may: it is on plain disk, and the path reveals the volume. On macOS (and on Linux without `$XDG_RUNTIME_DIR`) the launch file sits in the data directory, so a normal browser window also records the volume path in its history (#116): use a private window there (`--no-browser`, step 5). **Your shell's history.** To keep this command, the macOS one below and every other command with the volume's path (setup, launch, backups) out of it, do one of these:
 
 - **bash:** run `HISTCONTROL=ignorespace` first, then start the command with a space.
 - **zsh** (the macOS default): run `setopt HIST_IGNORE_SPACE` first, then start the command with a space.
@@ -237,5 +242,6 @@ Start-up refusals print `coinacct:` and a reason in the terminal. Node problems 
 | Offline mode: a required index isn't synced to the tip | Wait for Core to finish building the index, then restart the app |
 | Offline mode: the node is on a different chain than this data directory | Point the app at a node on the data directory's chain, or use another data directory |
 | the launch link has expired. Restart the app. | The browser didn't open the launch file within a minute: restart the app |
+| The browser opens but can't show the launch file ("file not found", access denied) | Often a snap or Flatpak browser, which can't read `/run/user/<uid>`. Use a browser installed from your distribution's packages, or start with `--no-browser` and open the file in one that can read it |
 | No session. Restart the app. / Session already claimed. Restart the app. | The session belongs to the first tab: use that tab, or restart the app |
 | coinacct: unexpected error; details are in the log on the data volume | See `logs/coinacct.log` in the data directory. To report it, follow [Reporting a problem without real data](RELEASE.md#reporting-a-problem-without-real-data); never paste or attach the log itself |

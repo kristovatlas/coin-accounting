@@ -21,7 +21,7 @@ A few terms used throughout:
 ### Wallets and addresses (Import section)
 
 1. Under **Into**, keep **Owner** set to **Me**. Type a name in **New wallet name** and click **Add wallet**. Make one wallet per self-custody wallet you want counted separately. Once you have wallets, choose the one to import into in the wallet list under **Into**, and check it before every import: imported addresses can't be moved to another wallet later.
-2. Optionally, under **Wallet clients**, tick the app or device that holds it (hardware, mobile, desktop, web, paper or other), or add one with **Add client**, which ticks it for you. This is a label only.
+2. Optionally, under **Wallet clients**, add the app or device that holds it: type a name, choose its kind (hardware, mobile, desktop, web, paper or other) and click **Add client**, which ticks it. Later imports can tick it again. This is a label only.
 3. Optionally set **Scan from block** to a block before the wallet's first transaction. The app then skips older blocks, which makes the first scan shorter. Leave it at 0 if unsure.
 4. Under **What**, choose one:
    - **Addresses, one per line.**
@@ -48,7 +48,7 @@ In **Holdings**, press **Refresh** to see progress:
 
 **You should see:** every address end up "scanned", and balances that match your wallet software as of that block.
 
-**Busy addresses.** A scan stops on purpose when an address (or a descriptor's addresses) has activity in more than about 1,000 blocks, such as an exchange's hot wallet you tagged (THREAT_MODEL T-205). That address then stays "not scanned yet" or "scanned to block N", and v1 has no button to let it continue. Your own wallets rarely come near this.
+**Busy addresses.** A scan stops on purpose when an address (or a descriptor's addresses) has activity in more than about 1,000 blocks, such as an exchange's hot wallet you tagged (THREAT_MODEL T-205). If it is one of your addresses, it then stays "not scanned yet" or "scanned to block N"; another owner's address shows no scan state at all. v1 has no button to let it continue. Your own wallets rarely come near this.
 
 **Wrong:** an address with ordinary activity that stays "not scanned yet" while the app is online; a balance that differs from your wallet once everything is scanned; a coin your wallet shows that is missing here.
 
@@ -128,7 +128,7 @@ Every on-chain transaction that spends from a wallet needs an event with its tra
 
 The gains come from your events: a lot is made by each purchase, income or gift received, and taken from by each sale, spend or gift given. The **lot method** decides which lot a sale takes: first in, first out (*FIFO*) by default, or the lots you choose with **Choose lots** on the event (accounts where you choose; one lot per line, its ID and the BTC). The app records when you chose: a choice made after the sale is flagged as late. In your wallets, coin tracing decides which lots a coin carries.
 
-Where to look, in **Reports** (choose the **Tax year**, then **Refresh**):
+Where to look, in **Reports** (choose the **Tax year**: the reports load, and **Refresh** reloads them):
 
 - **Year summary:** realized gains for the year, short-term and long-term, with proceeds, basis and gain or loss.
 - **Form 8949:** one row per taxable disposal (a sale or a spend), per lot.
@@ -153,4 +153,6 @@ In v1, prices are downloaded and checked, but no report or screen uses them yet:
 
 **You should see:** "Refresh queued…", "Refreshing prices…", then **"The refresh finished."** A refresh finishes only when every source answered; any failure stops it with nothing stored. Under **Latest refresh**: when it ran (UTC), whether the USD prices are current ("Yes", and the reference rate's last day), and counts to review (days the sources disagree, gaps and jumps).
 
-**Wrong:** "The refresh failed" on a working connection (the message names the source that didn't answer); a refresh that never leaves "Refreshing prices…"; "No" under "USD prices current as of today" right after a successful refresh.
+**Wrong:** "The refresh failed" on a working connection (the message names the source that didn't answer); a refresh that never leaves "Refreshing prices…".
+
+**Not a failure:** "No" under "USD prices current as of today" right after a refresh that finished. The downloads were valid, but the reference rate's last day is more than seven days old: the source hasn't published newer days yet. Try again later; report it only if it persists for weeks.

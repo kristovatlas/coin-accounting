@@ -4,13 +4,13 @@ How a release is cut, starting with **v1.0.0-rc.1**.
 
 ## What a release candidate is
 
-A *release candidate* (RC) is a build whose scope is final: everything planned for v1 is in, and only fixes follow. Its purpose is the owner's test on real data, which agents never see. When a candidate passes that test with no blocking problems, the same code becomes v1.0.0.
+A *release candidate* (RC) is a build whose scope is final: everything planned for v1 is in, and only fixes follow. Its purpose is the owner's test on real data, which agents never see. When a candidate passes that test with no blocking problems, the same code, with only its version set to 1.0.0, becomes v1.0.0.
 
 ## Before tagging
 
 - Every v1 pull request is merged into `main`.
 - `main`'s CI is green on the commit to be tagged.
-- Open issues are triaged: each is either fixed, or accepted as a v1 exception. The accepted exceptions are listed in [`PLAN.md`](../PLAN.md) under each milestone ("The owner accepted these gaps as exceptions for v1").
+- Open issues are triaged: each is either fixed, or accepted as a v1 exception. The accepted exceptions are listed in [`PLAN.md`](../PLAN.md) under the milestones that have them ("The owner accepted these gaps as exceptions for v1").
 - The app's version is set for the candidate. It is `0.0.0` today, in `pyproject.toml` (`version`), `backend/coinacct/domain/version.py` (`APP_VERSION`) and `uv.lock` (the `coinacct` project entry, which `make bootstrap` checks), and every report prints it. A test keeps the first two equal. The version uses Python's spelling: `1.0.0rc1` is the tag `v1.0.0-rc.1`. `pyproject.toml` and `uv.lock` are dependency files, so that change goes to the owner as a pull request to merge (ADR 0031 §3).
 
 ## Tagging
@@ -41,7 +41,7 @@ Record each result as pass or fail. Write down problems as in [Reporting a probl
 ### Core checks
 
 - [ ] **Setup.** A fresh clone of the tag (`git clone --branch v1.0.0-rc.1 <repository URL>`), set up per [`SETUP.md`](SETUP.md): `make toolchain`, `make bootstrap`, `make frontend`, `make run DATA_DIR=…`. The page says "Connected to Bitcoin Core (main)." The install steps compare the clone with `origin/main`: if `main` has changed its dependency or toolchain files since the tag, they refuse, so run this soon after tagging.
-- [ ] **History in** ([guide §1](USER_GUIDE.md#1-getting-your-history-in)). Your wallets imported (descriptors or addresses), each with a tracking start under Coin tracing. Exchange accounts added and their records entered under Events (by hand: no CSV import in v1). The first sync finishes: every address "scanned" in Holdings, apart from busy addresses (guide §1). On a hard drive the first sync can take a long time. Balances match your wallet software.
+- [ ] **History in** ([guide §1](USER_GUIDE.md#1-getting-your-history-in)). Your wallets imported (descriptors or addresses), each with a tracking start under Coin tracing. Exchange accounts added and their records entered under Events (by hand: no CSV import in v1). The first sync finishes: every address "scanned" in Holdings, apart from busy addresses (guide §1). On a hard drive the first sync can take a long time. Balances match your wallet software's confirmed balance at the block Holdings shows ("As of block N"); unconfirmed transactions aren't counted, so wait for them to confirm and sync again.
 - [ ] **Tags** ([guide §2](USER_GUIDE.md#2-tags-who-owns-what)). Exchange deposit addresses tagged from the graph; a mixing transaction marked, if you have one. Tags survive a Refresh.
 - [ ] **Clusters and linkage** ([guide §3](USER_GUIDE.md#3-clusters-and-linkage-who-can-link-your-coins)). Co-spend suggestions accepted or rejected. The sell planner's groups match what you know of who can link which coins.
 - [ ] **Capital gains** ([guide §5](USER_GUIDE.md#5-capital-gains)). For a year whose figures you know, the reports' blocking items worked through, then the year summary's realized gains compared against a trusted source (an earlier return, a broker's statement).
@@ -71,6 +71,8 @@ Replace every value that is yours with a placeholder such as `<amount>` or `<txi
 - addresses, transaction IDs and outpoints (`txid:n`)
 - xpubs, descriptors and their fingerprints
 - labels, and wallet, account and exchange names
+- wallet client names you added (a device or app brand)
+- a report's input hash, time zone and Accounts line
 - file paths: write `<data>` for the data directory. The app's own refusals print the data directory's and `config.toml`'s paths, and a path can hold your home directory's username.
 - the RPC username
 - exact dates and times, block heights and block hashes tied to your transactions: give only their order ("the sale is after the withdrawal")
