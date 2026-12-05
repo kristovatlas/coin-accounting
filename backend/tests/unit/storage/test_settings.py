@@ -270,3 +270,133 @@ def test_sqlites_errors_are_fixed_messages(conn: sqlite3.Connection) -> None:
     with pytest.raises(settings.SettingsError, match="can't be used right now") as refused:
         fail("SQLITE_IOERR")
     assert "secret" not in str(refused.value)
+
+
+def test_the_price_proxy_is_unchosen_until_set_adr0039(conn: sqlite3.Connection) -> None:
+    assert settings.price_proxy(conn) is None
+    assert conn.execute("SELECT count(*) FROM setting").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    ("proxy", "stored"),
+    [
+        (settings.DIRECT, "direct"),
+        (settings.PriceProxy("socks5", "127.0.0.1", 9050), "socks5://127.0.0.1:9050"),
+        (settings.PriceProxy("socks5", "127.1.2.3", 1), "socks5://127.1.2.3:1"),
+        (settings.PriceProxy("socks5", "::1", 65535), "socks5://[::1]:65535"),
+    ],
+)
+def test_setting_the_price_proxy_t302(
+    conn: sqlite3.Connection, proxy: settings.PriceProxy, stored: str
+) -> None:
+    settings.set_price_proxy(conn, settings.PriceProxy("socks5", "127.0.0.1", 9150))
+    settings.set_price_proxy(conn, proxy)
+    assert settings.price_proxy(conn) == proxy
+    assert conn.execute("SELECT key, value FROM setting").fetchall() == [("price_proxy", stored)]
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        settings.PriceProxy("socks5", "10.0.0.5", 9050),  # another machine on the network
+        settings.PriceProxy("socks5", "192.0.2.7", 9050),
+        settings.PriceProxy("socks5", "localhost", 9050),  # a name, resolved who knows where
+        settings.PriceProxy("socks5", "::ffff:10.0.0.5", 9050),
+        settings.PriceProxy("socks5", "fe80::1%eth0", 9050),
+        settings.PriceProxy("socks5", "127.000.000.001", 9050),
+        settings.PriceProxy("socks5", "0:0:0:0:0:0:0:1", 9050),  # loopback, but not as stored
+        settings.PriceProxy("socks5", "127.0.0.1", 0),
+        settings.PriceProxy("socks5", "127.0.0.1", 65536),
+        settings.PriceProxy("socks5", "127.0.0.1", True),
+        settings.PriceProxy("socks5", "127.0.0.1", None),
+        settings.PriceProxy("socks5", None, 9050),
+        settings.PriceProxy("direct", "127.0.0.1", 9050),
+        settings.PriceProxy("http", "127.0.0.1", 9050),  # type: ignore[arg-type]
+        "direct",
+    ],
+)
+def test_a_proxy_off_this_machine_or_malformed_is_refused_without_echoing_it_t302_t403(
+    conn: sqlite3.Connection, proxy: object
+) -> None:
+    settings.set_price_proxy(conn, settings.DIRECT)
+    with pytest.raises(settings.SettingsError) as refused:
+        settings.set_price_proxy(conn, proxy)  # type: ignore[arg-type]
+    assert str(refused.value) == settings.PROXY_RULE
+    host = getattr(proxy, "host", None)
+    if host is not None and host != "127.0.0.1":
+        assert host not in str(refused.value)
+    assert settings.price_proxy(conn) == settings.DIRECT
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "Direct", "socks5://", "http://127.0.0.1:9050", "socks5://127.0.0.1:0", "socks5://127.0.0.1"],
+)
+def test_the_schema_refuses_a_price_proxy_of_another_shape(conn: sqlite3.Connection, value: str) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO setting (key, value) VALUES ('price_proxy', ?)", (value,))
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "socks5://10.0.0.5:9050",  # the shape the schema allows, but off this machine
+        "socks5://127.0.0.1:65536",
+        "socks5://127.0.0.1:09050",
+        "socks5://[127.0.0.1]:9050",
+        "socks5://::1:9050",
+        "socks5://[0:0:0:0:0:0:0:1]:9050",
+        "socks5://localhost:9050",
+        "socks5://127.0.0.1:9050 ",
+    ],
+)
+def test_a_damaged_stored_price_proxy_is_refused_when_read_t408(
+    conn: sqlite3.Connection, stored: str
+) -> None:
+    conn.execute("PRAGMA ignore_check_constraints = ON")  # as an edit outside the app would
+    conn.execute("INSERT INTO setting (key, value) VALUES ('price_proxy', ?)", (stored,))
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    with pytest.raises(settings.SettingsError, match="choose it again") as refused:
+        settings.price_proxy(conn)
+    assert stored.strip() not in str(refused.value)
+    settings.set_price_proxy(conn, settings.DIRECT)  # the remedy
+    assert settings.price_proxy(conn) == settings.DIRECT
+
+
+def test_the_price_proxy_is_kept_apart_from_the_other_settings(conn: sqlite3.Connection) -> None:
+    settings.set_time_zone(conn, "Europe/Berlin")
+    settings.set_confirmations(conn, 12)
+    settings.set_price_proxy(conn, settings.PriceProxy("socks5", "127.0.0.1", 9050))
+    assert (settings.time_zone_name(conn), settings.confirmations(conn)) == ("Europe/Berlin", 12)
+    assert settings.price_proxy(conn) == settings.PriceProxy("socks5", "127.0.0.1", 9050)
+
+
+def test_the_upgrade_from_schema_21_keeps_every_setting_m0022(tmp_path: Path) -> None:
+    d = tmp_path / "old"
+    d.mkdir(mode=0o700)
+    data = open_data_dir(str(d))
+    old = open_db(data, steps=list(STEPS[:21]))
+    try:
+        record_chain(old, "regtest")
+        settings.set_time_zone(old, "Europe/Berlin")
+        settings.set_confirmations(old, 3)
+        with pytest.raises(sqlite3.IntegrityError):  # schema 21 has no such setting
+            old.execute("INSERT INTO setting (key, value) VALUES ('price_proxy', 'direct')")
+    finally:
+        old.close()
+    conn = open_db(data)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone() == (len(STEPS),) == (22,)
+        assert (settings.time_zone_name(conn), settings.confirmations(conn)) == ("Europe/Berlin", 3)
+        assert settings.price_proxy(conn) is None
+        settings.set_price_proxy(conn, settings.DIRECT)
+        assert conn.execute("SELECT key, value FROM setting ORDER BY key").fetchall() == [
+            ("confirmations", "3"),
+            ("price_proxy", "direct"),
+            ("time_zone", "Europe/Berlin"),
+        ]
+        for value in ("0", "101", "06"):  # m0015's rule for the threshold is still there
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute("UPDATE setting SET value = ? WHERE key = 'confirmations'", (value,))
+    finally:
+        conn.close()

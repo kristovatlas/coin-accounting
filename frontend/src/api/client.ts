@@ -797,3 +797,46 @@ export const setBlockTime = (session: string, txid: string, at: string) =>
   call<{ id: number }>(session, "POST", "/api/block-times", { txid, at });
 export const withdrawBlockTime = (session: string, id: number) =>
   call<{ id: number }>(session, "POST", "/api/block-times/withdraw", { id });
+
+// --- Prices (PLAN §6, ADR 0039; the routes in backend/coinacct/api/app.py) ------------------------
+
+/** How a price refresh reaches the price sources; null until the user has chosen (ADR 0039). */
+export type PriceProxy = { mode: "direct" } | { mode: "socks5"; host: string; port: number };
+/** `price_proxy_error`: a damaged stored choice's fixed message with its remedy (T-408); `price_proxy` is
+ * then null, and choosing again fixes it. */
+export type Settings = {
+  time_zone: string;
+  confirmations: number;
+  price_proxy: PriceProxy | null;
+  price_proxy_error: string | null;
+};
+export type RefreshJob = {
+  id: number;
+  state: "queued" | "running" | "done" | "failed" | "cancelled";
+  error: string | null;
+  batch: number | null;
+};
+export type PriceStatus = {
+  last_refresh: {
+    batch: number;
+    at: string;
+    usd_through: string | null;
+    usd_stale: boolean; // as the refresh found it, when it ran
+    usd_stale_today: boolean; // by the same rule, as of today's UTC date
+    hashes: Record<string, string>;
+    flags: Record<string, number>;
+  } | null;
+  reference_through: string | null;
+  refresh_job: RefreshJob | null;
+};
+
+export const getSettings = (session: string) => call<Settings>(session, "GET", "/api/settings");
+export const setPriceProxy = (session: string, proxy: PriceProxy) =>
+  call<{ price_proxy: PriceProxy }>(session, "POST", "/api/settings/price-proxy", proxy);
+export const getPriceStatus = (session: string) => call<PriceStatus>(session, "GET", "/api/prices/status");
+/** `proxy` is the choice the view shows: the refresh runs only on that route, else a 409 (T-302). */
+export const refreshPrices = (session: string, proxy: PriceProxy) =>
+  call<{ job: number }>(session, "POST", "/api/prices/refresh", { proxy });
+/** One of the last price refresh jobs this run (architecture §3: the SPA polls its job); a 404 for any other id. */
+export type JobStatus = RefreshJob & { name: string };
+export const getJob = (session: string, id: number) => call<JobStatus>(session, "GET", `/api/jobs/${id}`);

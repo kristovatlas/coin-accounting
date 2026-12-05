@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -43,7 +43,7 @@ def flags(**kw: Any) -> dict[str, Any]:
 
 
 class World:
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, now: datetime | None = None) -> None:
         d = tmp_path / "data"
         d.mkdir(mode=0o700)
         data = open_data_dir(str(d))
@@ -54,7 +54,9 @@ class World:
             sessions=Sessions(TOKEN),
             status=lambda: NodeStatus(online=False, chain="regtest", reasons=()),
             on_quit=lambda: None,
-            prices=PriceReader(lambda: open_reader(data)),
+            prices=PriceReader(lambda: open_reader(data))
+            if now is None
+            else PriceReader(lambda: open_reader(data), now=lambda: now),
         )
         session = call(self.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
         self.auth = {"Authorization": f"Bearer {session}"}
@@ -98,7 +100,11 @@ def test_the_price_routes_need_a_session_t104(world: World, path: str) -> None:
 
 def test_an_empty_cache_has_no_prices_and_no_refresh(world: World) -> None:
     assert world.get("/api/prices").json() == {"currency": "USD", "prices": []}
-    assert world.get("/api/prices/status").json() == {"last_refresh": None, "reference_through": None}
+    assert world.get("/api/prices/status").json() == {
+        "last_refresh": None,
+        "reference_through": None,
+        "refresh_job": None,
+    }
 
 
 def test_the_cached_prices_are_listed_by_currency_with_their_batch(world: World) -> None:
@@ -227,6 +233,46 @@ def test_a_stale_refresh_keeps_the_last_day_an_earlier_one_priced(world: World) 
     assert (out["last_refresh"]["usd_through"], out["last_refresh"]["usd_stale"]) == (None, True)
     assert out["reference_through"] == "2025-01-01"  # from the earlier refresh
     assert out["last_refresh"]["flags"]["gaps"] == 3  # summed over the currencies
+
+
+@pytest.mark.parametrize(
+    ("now", "stale_today"),
+    [
+        (datetime(2025, 1, 2, 0, 0, tzinfo=UTC), False),
+        (datetime(2025, 1, 8, 23, 59, tzinfo=UTC), False),  # 7 days after the last day: not more
+        (datetime(2025, 1, 9, 0, 0, tzinfo=UTC), True),  # 8 days: stale, as a refresh would find it
+        (datetime(2025, 1, 8, 23, 30, tzinfo=timezone(timedelta(hours=-1))), True),  # 9 Jan in UTC
+        (datetime(2026, 6, 1, 12, 0, tzinfo=UTC), True),
+    ],
+)
+def test_the_status_says_whether_the_reference_rate_is_stale_as_of_today(
+    tmp_path: Path, now: datetime, stale_today: bool
+) -> None:
+    """`usd_stale` is what the refresh found when it ran; `usd_stale_today` applies the same rule
+    (services.prices.usd_stale) to today's UTC date, from the reader's clock, so a refresh that was
+    current then reads stale once the reference rate's last day is more than a week old."""
+    w = World(tmp_path, now=now)
+    try:
+        w.refresh()  # usd_through 2025-01-01, stored as not stale
+        refresh = w.get("/api/prices/status").json()["last_refresh"]
+        assert (refresh["usd_through"], refresh["usd_stale"]) == ("2025-01-01", False)
+        assert refresh["usd_stale_today"] is stale_today
+    finally:
+        w.db.close()
+
+
+def test_a_refresh_with_no_reference_day_is_stale_today(world: World) -> None:
+    world.refresh()
+    store.store_refresh(
+        world.db,
+        [store.Price(date(2025, 1, 2), "USD", Decimal("94000.00"), "typical", "bitstamp:ohlc:btcusd")],
+        hashes={"bitstamp:ohlc:btcusd": H},
+        usd_through=None,
+        usd_stale=True,
+        flags=flags(),
+        at=datetime(2025, 1, 11, 12, tzinfo=UTC),
+    )
+    assert world.get("/api/prices/status").json()["last_refresh"]["usd_stale_today"] is True
 
 
 class _Failing:

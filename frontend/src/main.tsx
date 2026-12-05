@@ -9,6 +9,7 @@ import { Events } from "./views/Events";
 import { Graph } from "./views/Graph";
 import { Holdings } from "./views/Holdings";
 import { Imports } from "./views/Imports";
+import { Prices } from "./views/Prices";
 import { Reports } from "./views/Reports";
 import { SellPlanner } from "./views/SellPlanner";
 import { Tracing } from "./views/Tracing";
@@ -80,6 +81,7 @@ function App() {
           <Imports session={state.session} />
           <Tracing session={state.session} />
           <Reports session={state.session} />
+          <Prices session={state.session} />
         </>
       )}
     </main>

@@ -295,7 +295,7 @@ def test_the_upgrade_from_schema_20_keeps_every_event_adr0038(tmp_path: Path) ->
         old.close()
     conn = open_db(data)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(STEPS) == 21
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(STEPS) == 22
         assert conn.execute("SELECT * FROM event").fetchall() == rows
         assert conn.execute("SELECT * FROM change_log").fetchall() == log
         made = ev.add_event(conn, opening(wallet), at=AT)

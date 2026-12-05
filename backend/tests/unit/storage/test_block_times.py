@@ -178,7 +178,7 @@ def test_the_upgrade_from_schema_19_keeps_the_data(tmp_path: Path) -> None:
         old.close()
     conn = open_db(data)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(STEPS) == 21
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(STEPS) == 22
         assert (
             conn.execute("SELECT id, at, kind, subject, before, after, origin FROM change_log").fetchall()
             == log

@@ -18,6 +18,13 @@ it used instead (PLAN §8, T-503).
   (about 17 hours) is already the depth Bitcoin itself asks of a coinbase before it can be spent; a
   higher one would only keep recent spends blocked longer. A stored value is checked again when read:
   a damaged one is refused with the remedy (T-408).
+- **`price_proxy`:** how a price refresh reaches the price sources (PLAN §6, ADR 0039, T-302): `direct`,
+  or a SOCKS5 proxy on this machine (Tor's is 127.0.0.1:9050), stored as
+  `socks5://<address>:<port>` (an IPv6 address in brackets). It has no default: unset means the user
+  hasn't chosen yet (ADR 0039: the first run asks), and no refresh runs until they have. The address
+  must be a loopback IP address in its canonical form, the port a whole number from 1 to 65535; the
+  proxy sees every host name, so it must be the user's own. A stored value is checked again when
+  read: a damaged one is refused with the remedy (T-408).
 
 `snapshot` and `refusals` give a caller outside `storage/` one read transaction, and SQLite's errors as
 fixed messages: busy is `DbBusy`, anything else a `SettingsError`, never SQLite's text, which can name
@@ -26,12 +33,14 @@ the file (T-403).
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Final
+from dataclasses import dataclass
+from typing import Final, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from coinacct.storage.db import DbBusy, DbError, transaction
@@ -56,6 +65,16 @@ _BOUNDS: Final = (
     f"the confirmation threshold is a whole number from {MIN_CONFIRMATIONS} to {MAX_CONFIRMATIONS}"
 )
 _DIGITS: Final = re.compile(r"[1-9][0-9]{0,2}")  # as m0015 stores it: no sign, space or leading zero
+DAMAGED_PROXY: Final = (
+    "the stored choice of how to reach the price sources is damaged (T-408): choose it again"
+)
+PROXY_RULE: Final = (
+    "the price proxy is direct, or a SOCKS5 proxy on this machine:"
+    " a loopback address such as 127.0.0.1 and a port from 1 to 65535"
+)
+_HOST_CHARS: Final = re.compile(r"[0-9a-f:.]{2,45}")
+# as stored: an IPv4 address, or an IPv6 one in brackets, then a port with no sign or leading zero
+_PROXY_TEXT: Final = re.compile(r"socks5://(?:([0-9.]{7,15})|\[([0-9a-f:.]{2,45})\]):([1-9][0-9]{0,4})")
 
 
 # IANA's geographic areas: a zone in one is a place, not an alias for an offset or a rule
@@ -149,6 +168,83 @@ def set_confirmations(conn: sqlite3.Connection, value: int) -> None:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class PriceProxy:
+    """How a price refresh reaches the sources: `direct`, or `socks5` with a loopback `host` and `port`."""
+
+    mode: Literal["direct", "socks5"]
+    host: str | None = None
+    port: int | None = None
+
+
+DIRECT: Final = PriceProxy("direct")
+
+
+def _loopback(host: object) -> str:
+    """The canonical text of a loopback IP address, or SettingsError."""
+    # digits, hex, colons and dots only: no zone id (`%eth0`), which the stored form can't hold
+    if not isinstance(host, str) or not _HOST_CHARS.fullmatch(host):
+        raise SettingsError(PROXY_RULE)
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        raise SettingsError(PROXY_RULE) from None
+    if not address.is_loopback or str(address) != host:
+        raise SettingsError(PROXY_RULE)
+    return host
+
+
+def _proxy_text(proxy: object) -> str:
+    """The stored form of a valid choice, or SettingsError with the rule (never the value, T-403)."""
+    if not isinstance(proxy, PriceProxy):
+        raise SettingsError(PROXY_RULE)
+    if proxy.mode == "direct" and proxy.host is None and proxy.port is None:
+        return "direct"
+    if proxy.mode != "socks5":
+        raise SettingsError(PROXY_RULE)
+    host = _loopback(proxy.host)
+    port = proxy.port
+    if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
+        raise SettingsError(PROXY_RULE)
+    return f"socks5://[{host}]:{port}" if ":" in host else f"socks5://{host}:{port}"
+
+
+def _parse_proxy(text: object) -> PriceProxy:
+    if text == "direct":
+        return DIRECT
+    if not isinstance(text, str) or not (m := _PROXY_TEXT.fullmatch(text)):
+        raise SettingsError(DAMAGED_PROXY)
+    v4, v6, port = m.groups()
+    proxy = PriceProxy("socks5", v4 or v6, int(port))
+    try:
+        canonical = _proxy_text(proxy)
+    except SettingsError:
+        raise SettingsError(DAMAGED_PROXY) from None
+    if canonical != text:  # as a write stores it, so an IPv4 address in brackets is refused too
+        raise SettingsError(DAMAGED_PROXY)
+    return proxy
+
+
+def price_proxy(conn: sqlite3.Connection) -> PriceProxy | None:
+    """The user's choice of how to reach the price sources; None until they have chosen (ADR 0039). A
+    damaged stored value is refused with the remedy (T-408)."""
+    row = conn.execute("SELECT value FROM setting WHERE key = 'price_proxy'").fetchone()
+    if row is None:
+        return None
+    return _parse_proxy(row[0])
+
+
+def set_price_proxy(conn: sqlite3.Connection, proxy: PriceProxy) -> None:
+    """Set how a price refresh reaches the sources: `DIRECT`, or a SOCKS5 proxy on loopback."""
+    text = _proxy_text(proxy)
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO setting (key, value) VALUES ('price_proxy', ?)"
+            " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (text,),
+        )
+
+
 @contextmanager
 def refusals() -> Iterator[None]:
     """SQLite's errors as fixed messages, with only the error code in the log: busy is `DbBusy`, the
@@ -174,14 +270,20 @@ def snapshot(reader: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
 
 __all__ = [
+    "DAMAGED_PROXY",
     "DEFAULT_CONFIRMATIONS",
     "DEFAULT_TIME_ZONE",
+    "DIRECT",
     "MAX_CONFIRMATIONS",
     "MIN_CONFIRMATIONS",
+    "PROXY_RULE",
+    "PriceProxy",
     "SettingsError",
     "confirmations",
+    "price_proxy",
     "refusals",
     "set_confirmations",
+    "set_price_proxy",
     "set_time_zone",
     "snapshot",
     "time_zone",
