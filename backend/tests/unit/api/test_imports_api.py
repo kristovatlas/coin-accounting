@@ -330,6 +330,8 @@ def test_the_runtime_serves_imports_and_connects_them_to_the_chain_jobs(tmp_path
     requested: list[str] = []
 
     class Jobs:
+        worker = None  # no job worker: nothing here refreshes prices (they'd be refused as not ready)
+
         def request_sync(self) -> None:
             requested.append("sync")
 
@@ -385,6 +387,7 @@ def test_the_runtime_serves_imports_and_connects_them_to_the_chain_jobs(tmp_path
     assert call(rt.app, "GET", "/api/prices/status", headers=auth).json() == {
         "last_refresh": None,
         "reference_through": None,
+        "refresh_job": None,  # online, a refresh would run on the chain jobs' worker
     }
     # and the coin-tracing routes
     assert call(rt.app, "GET", "/api/tracking-starts", headers=auth).json() == {"tracking_starts": []}

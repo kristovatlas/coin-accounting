@@ -30,6 +30,7 @@ from coinacct.storage.migrations import (
     m0019_review_queue_wallet,
     m0020_block_time_overrides,
     m0021_opening_allocations,
+    m0022_price_proxy,
 )
 
 STEPS: Final[tuple[tuple[int, str], ...]] = (
@@ -54,4 +55,5 @@ STEPS: Final[tuple[tuple[int, str], ...]] = (
     (19, m0019_review_queue_wallet.SQL),
     (20, m0020_block_time_overrides.SQL),
     (21, m0021_opening_allocations.SQL),
+    (22, m0022_price_proxy.SQL),
 )

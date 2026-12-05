@@ -8,6 +8,7 @@
   (`chain_sync.sync`) when the tip moves, unless one is already queued. It uses no ZMQ, which would
   be a new flow (§5). A sync that left transactions events name uncached after making progress
   (`services.named_txs`'s bound) asks for another at the next poll.
+- **Offline,** with no node to poll, the worker runs alone (`start_worker`), for price refreshes.
 - **At shutdown** (§3 step 2): the poller stops, every job is cancelled (a running sync starts no
   further range), and if the app's in-flight scan marker is set, `scanblocks abort` is sent on a
   client with a short timeout, so the node isn't left scanning for a client that's gone. Then the
@@ -468,3 +469,30 @@ def start_chain_jobs(  # noqa: PLR0913 - the endpoint, its credentials, the DB, 
     worker.start()
     poller.start()
     return ChainJobs(abort_rpc, db, worker, poller)
+
+
+@dataclass
+class WorkerJobs:
+    """The job worker alone, for price refreshes when the node is offline (no chain jobs, so no
+    poller and no scan to abort), for the same shutdown step as `ChainJobs` (§3 step 2)."""
+
+    worker: JobWorker
+
+    def request_sync(self) -> None:
+        """Offline: there is no chain sync to ask for."""
+
+    def stop(self) -> None:
+        self.worker.request_stop()
+        self.worker.join(WORKER_JOIN_SECONDS)
+
+    @property
+    def stopped(self) -> bool:
+        """The worker has ended, so the user DB can be closed (§3)."""
+        return self.worker.stopped
+
+
+def start_worker() -> WorkerJobs:
+    """Start the job worker alone (offline mode): price refreshes still run on it (§3)."""
+    worker = JobWorker()
+    worker.start()
+    return WorkerJobs(worker)
