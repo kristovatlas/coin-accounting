@@ -164,7 +164,7 @@ def test_the_mismatch_check_is_exact_whatever_the_callers_decimal_context() -> N
     reference, typical = [p(1, "100.00")], [p(1, "125.01", "typical")]
     with localcontext(Context(prec=2, traps=[Inexact, Rounded])):
         got = mismatches(reference, typical)
-    assert [m.day for m in got] == [date(2024, 1, 1)]
+    assert got == [Mismatch(date(2024, 1, 1), Decimal("100.00"), Decimal("125.01"))]
 
 
 def test_the_mismatch_check_refuses_mixed_currencies_and_the_wrong_methods() -> None:

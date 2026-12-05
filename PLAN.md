@@ -445,7 +445,7 @@ Every milestone ends by updating the THREAT_MODEL status, any ADRs, and the diag
    - **Cancel:** nothing cancels a running refresh after the user switches to a proxy (#644).
    - **Wording:** some of the Prices view's refresh messages can mislead (#645).
 
-   **Test audit** (ENGINEERING §3.5): not done for M5 yet. `prices/` and the price services aren't in `tax/`, `doxx/` or `chain/`, so no full `mutmut` run applies.
+   **Test audit** (ENGINEERING §3.5; first pass by AI, recorded on the milestone-closing PR for the owner's approval): weak tests strengthened (43 strengthened with exact expected values, messages and refusals, one of them, `test_a_fetched_price_names_a_hashed_source_t303`, now reaching the hash rule it names; 3 deleted as duplicates of tests that assert more). It isn't approved yet. `prices/` and the price services aren't in `tax/`, `doxx/` or `chain/`, so no full `mutmut` run applies.
 
    What M5 left open is tracked in the THREAT_MODEL rows' "Pending" notes (T-302, T-303, T-304) and the issues #246, #254, #256, #262, #270, #272, #281, #283, #327, #328, #330, #335, #337, #338, #340, #352, #642, #644 and #645.
 7. **M6 lot engine:**

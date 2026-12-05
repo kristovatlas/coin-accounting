@@ -196,7 +196,14 @@ def test_display_prefers_the_pairs_own_market_then_the_ecb_conversion(sources: d
         20: (Decimal("20.00"), "fx"),
         21: (Decimal("16.50"), "fx"),
     }
-    assert [p.method for p in run().display["GBP"]] == ["fx"] * 4  # no GBP trades: all converted
+    # no GBP trades: all converted, at a GBP rate of 1: USD / 2 (100.00, 99.00, 40.00, 33.01)
+    gbp = {p.day.day: (p.price, p.method) for p in run().display["GBP"]}
+    assert gbp == {
+        18: (Decimal("50.00"), "fx"),
+        19: (Decimal("49.50"), "fx"),
+        20: (Decimal("20.00"), "fx"),
+        21: (Decimal("16.50"), "fx"),
+    }
 
 
 def test_every_source_and_pair_is_fetched_the_same_way_every_time(sources: dict[str, Any]) -> None:
@@ -231,8 +238,12 @@ def test_gaps_and_outliers_are_reported_per_series(sources: dict[str, Any]) -> N
     got = run()
     assert got.gaps == {"USD": [], "EUR": [], "GBP": []}
     # USD 99 -> 40 falls by more than a third; EUR 50.00 -> 18.00 too, but 18.00 -> 20.00 is a ninth
-    assert [o.day.day for o in got.outliers["USD"]] == [20]
-    assert [o.day.day for o in got.outliers["EUR"]] == [19]
+    assert [(o.day.day, o.previous, o.price) for o in got.outliers["USD"]] == [
+        (20, Decimal("99.00"), Decimal("40.00"))
+    ]
+    assert [(o.day.day, o.previous, o.price) for o in got.outliers["EUR"]] == [
+        (19, Decimal("50.00"), Decimal("18.00"))
+    ]
 
 
 def test_a_cancelled_refresh_returns_nothing_so_the_job_is_cancelled_not_failed(
@@ -394,7 +405,7 @@ def test_the_refresh_uses_the_utc_date_by_default(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(service, "datetime", Clock)
     monkeypatch.setattr(fetch, "download_ohlc", ohlc)
-    with pytest.raises(FetchError):
+    with pytest.raises(FetchError, match=r"^stop here$"):
         service.refresh(None, threading.Event())
     assert seen == [date(2026, 10, 8)]
 

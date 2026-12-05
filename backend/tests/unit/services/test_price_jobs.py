@@ -99,8 +99,8 @@ def test_a_refresh_runs_on_the_worker_with_the_chosen_proxy_and_reports_its_batc
 def test_direct_passes_no_proxy(world: World) -> None:
     world.proxy = None
     world.cache.go.set()
-    world.refresh.start(world.shown())
-    assert world.finished().state == "done"
+    job = world.refresh.start(world.shown())
+    assert world.finished() == Outcome(job, "done", batch=7)
     assert world.cache.calls == [None]
 
 
@@ -281,21 +281,21 @@ def test_a_refresh_is_refused_once_shutdown_has_begun(world: World) -> None:
     world.chosen = False  # shutdown answers first, before the setting is read
     with pytest.raises(RefreshRefused) as refused:
         world.refresh.start(world.shown())
-    assert refused.value.status == 503
+    assert (str(refused.value), refused.value.status) == (price_jobs.STOPPING, 503)
 
 
 def test_a_stopping_worker_refuses_it_too(world: World) -> None:
     world.worker.request_stop()
     with pytest.raises(RefreshRefused) as refused:
         world.refresh.start(world.shown())
-    assert refused.value.status == 503
+    assert (str(refused.value), refused.value.status) == (price_jobs.STOPPING, 503)
 
 
 def test_no_refresh_before_the_worker_runs() -> None:
     w = World()  # not started, nothing attached
     with pytest.raises(RefreshRefused) as refused:
         w.refresh.start(w.shown())
-    assert refused.value.status == 503
+    assert (str(refused.value), refused.value.status) == (price_jobs.NOT_READY, 503)
     assert w.refresh.latest() is None
 
 
@@ -367,8 +367,13 @@ def test_a_later_refresh_replaces_the_reported_one(world: World) -> None:
 
     world.cache.then = refuse
     world.cache.go.set()
-    world.refresh.start(world.shown())
-    assert world.finished().state == "failed"
+    first = world.refresh.start(world.shown())
+    assert world.finished() == Outcome(
+        first,
+        "failed",
+        error="A price source couldn't be used: www.bitstamp.net: the download took too long."
+        " Nothing was stored, and the cached prices are unchanged",
+    )
     world.cache.then = lambda cancelled: 9
     job = world.refresh.start(world.shown())
     assert world.finished() == Outcome(job, "done", batch=9)
