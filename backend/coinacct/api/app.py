@@ -71,7 +71,9 @@ Routes:
 - Settings (bearer; PLAN §2, T-207, T-403, T-503), through `services.settings.Settings`:
   `GET /api/settings`, the time zone and the confirmation threshold, with their defaults where unset,
   and how a price refresh reaches the sources (`price_proxy`: null until the user chooses, then
-  `{"mode": "direct"}` or `{"mode": "socks5", "host": …, "port": …}`), from one snapshot;
+  `{"mode": "direct"}` or `{"mode": "socks5", "host": …, "port": …}`), from one snapshot; a damaged
+  stored `price_proxy` doesn't refuse the read: it is null, with `price_proxy_error` the fixed T-408
+  message and its remedy (null otherwise), so the other settings and the way to choose again remain;
   `POST /api/settings/confirmations` `{"confirmations": N}`, set the threshold, a whole number from 1
   to 100 (T-207); `POST /api/settings/price-proxy` with `price_proxy`'s shape, set it: a SOCKS5 proxy
   only on a loopback address (ADR 0039, T-302). A refusal, or a damaged stored setting, is a 422 with a
@@ -1029,6 +1031,7 @@ def _settings_routes(app: FastAPI, service: settings_service.Settings, authentic
             "time_zone": values.time_zone,
             "confirmations": values.confirmations,
             "price_proxy": _proxy_json(values.price_proxy),
+            "price_proxy_error": values.price_proxy_error,
         }
 
     @app.post("/api/settings/price-proxy", dependencies=authenticated)
@@ -1666,6 +1669,10 @@ def _price_routes(
 
     @app.get("/api/prices/status", dependencies=authenticated)
     def price_status() -> dict[str, Any]:
+        # The job first, then the DB: a job is recorded done only after its batch has committed, so a
+        # job seen done here has its batch in the read below. Read the other way round, a refresh
+        # committing between the two reads would be reported done with the previous batch as the last.
+        job = None if refresher is None else refresher.latest()
         last, through = reader.status()
         refresh = None
         if last is not None:
@@ -1677,7 +1684,6 @@ def _price_routes(
                 "hashes": dict(sorted(last.hashes.items())),
                 "flags": {k: _flag_count(v) for k, v in sorted(last.flags.items())},
             }
-        job = None if refresher is None else refresher.latest()
         return {
             "last_refresh": refresh,
             "reference_through": None if through is None else through.isoformat(),

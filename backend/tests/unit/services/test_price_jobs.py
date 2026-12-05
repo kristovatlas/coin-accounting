@@ -135,6 +135,72 @@ def test_a_queued_refresh_counts_too(world: World) -> None:
     assert world.finished() == Outcome(job, "done", batch=7)
 
 
+def test_the_proxy_is_read_when_the_job_runs_not_when_it_was_queued_t302(world: World) -> None:
+    world.proxy = None  # direct when the refresh is asked for
+    block = threading.Event()
+    world.worker.submit("sync", lambda cancelled: block.wait(5))  # a long chain sync holds the worker
+    try:
+        job = world.refresh.start()
+        assert world.refresh.latest() == Outcome(job, "queued")
+        world.proxy = TOR  # the user switches to Tor meanwhile
+    finally:
+        block.set()
+    world.cache.go.set()
+    assert world.finished() == Outcome(job, "done", batch=7)
+    assert world.cache.calls == [TOR]
+
+
+def test_a_choice_gone_by_the_time_the_job_runs_fails_it_with_the_fixed_message(world: World) -> None:
+    block = threading.Event()
+    world.worker.submit("sync", lambda cancelled: block.wait(5))
+    try:
+        job = world.refresh.start()
+        world.chosen = False
+    finally:
+        block.set()
+    assert world.finished() == Outcome(job, "failed", error=price_jobs.NOT_CHOSEN)
+    assert world.cache.calls == []
+
+
+def test_a_choice_damaged_by_the_time_the_job_runs_keeps_its_remedy_t408(world: World) -> None:
+    damaged = "the stored choice of how to reach the price sources is damaged (T-408): choose it again"
+
+    def read() -> Proxy | None:
+        if block.is_set():
+            raise ImportRefused(damaged)
+        return TOR
+
+    block = threading.Event()
+    w = PriceRefresh(world.cache, read, lambda: False, Unchosen)
+    w.attach(world.worker)
+    world.worker.submit("sync", lambda cancelled: block.wait(5))
+    job = w.start()
+    block.set()
+    wait_for(lambda: (o := w.latest()) is not None and o.state == "failed")
+    assert w.latest() == Outcome(job, "failed", error=damaged)
+    assert world.cache.calls == []
+
+
+def test_a_job_that_ended_without_an_outcome_is_failed_not_cancelled(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a cancel (or a job the worker forgot) is reported cancelled; a job the worker saw end, done
+    or failed, with no outcome recorded is reported failed with the generic fixed message."""
+    monkeypatch.setattr(world.refresh, "_record", lambda *a, **k: None)
+    world.cache.go.set()
+    done = world.refresh.start()
+    wait_for(lambda: (j := world.worker.job(done)) is not None and j.state is jobs.State.DONE)
+    assert world.refresh.latest() == Outcome(done, "failed", error=price_jobs.FAILED)
+
+    def crash(cancelled: threading.Event) -> int | None:
+        raise ValueError("boom")
+
+    world.cache.then = crash
+    failed = world.refresh.start()
+    wait_for(lambda: (j := world.worker.job(failed)) is not None and j.state is jobs.State.FAILED)
+    assert world.refresh.latest() == Outcome(failed, "failed", error=price_jobs.FAILED)
+
+
 def test_a_refresh_is_refused_once_shutdown_has_begun(world: World) -> None:
     world.stopping = True
     with pytest.raises(RefreshRefused) as refused:

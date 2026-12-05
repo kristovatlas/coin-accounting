@@ -59,14 +59,24 @@ def world(tmp_path: Path) -> Iterator[World]:
 def test_the_settings_have_their_defaults_until_set_t207(world: World) -> None:
     reply = world.get()
     assert reply.status == 200
-    assert reply.json() == {"time_zone": "UTC", "confirmations": 6, "price_proxy": None}
+    assert reply.json() == {
+        "time_zone": "UTC",
+        "confirmations": 6,
+        "price_proxy": None,
+        "price_proxy_error": None,
+    }
 
 
 def test_the_confirmation_threshold_is_set_and_read_back_t207(world: World) -> None:
     settings.set_time_zone(world.db, "Europe/Berlin")
     reply = world.post({"confirmations": 3})
     assert (reply.status, reply.json()) == (200, {"confirmations": 3})
-    assert world.get().json() == {"time_zone": "Europe/Berlin", "confirmations": 3, "price_proxy": None}
+    assert world.get().json() == {
+        "time_zone": "Europe/Berlin",
+        "confirmations": 3,
+        "price_proxy": None,
+        "price_proxy_error": None,
+    }
     assert settings.confirmations(world.db) == 3
     assert world.post({"confirmations": 100}).status == 200
     assert world.get().json()["confirmations"] == 100

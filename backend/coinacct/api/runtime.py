@@ -157,7 +157,7 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
         reports=report_service,
         exports=export_service,
     )
-    starter = None
+    starter: Callable[[], Any] | None = None
     if status.online:
         # The chain jobs scan what has been imported (services.imports.subjects), read afresh each sync.
         start = functools.partial(
@@ -178,14 +178,18 @@ def build(  # noqa: PLR0913 - each value comes from a different part of start-up
     return Runtime(app=app, sessions=sessions, shutdown=shutdown, status=status, start_chain_jobs=starter)
 
 
-def _start_and_connect(start: Callable[[], Any], import_service: Any, price_refresh: Any) -> Any:
+def _start_and_connect(
+    start: Callable[[], jobs.ChainJobs],
+    import_service: imports.Imports | None,
+    price_refresh: price_jobs.PriceRefresh | None,
+) -> jobs.ChainJobs:
     """Start the chain jobs, then let imports ask them for a sync (services.imports.Imports), and price
     refreshes run on the same worker, so jobs stay sequential (§3)."""
     chain_jobs = start()
     if import_service is not None:
         import_service.jobs_started(chain_jobs.request_sync)
     if price_refresh is not None:
-        price_refresh.attach(getattr(chain_jobs, "worker", None))
+        price_refresh.attach(chain_jobs.worker)  # typed: a renamed field fails the type check
     return chain_jobs
 
 

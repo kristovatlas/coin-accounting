@@ -1,7 +1,10 @@
 // Prices (PLAN §6, ADR 0039): how a refresh reaches the price sources (the first-run choice, direct or a
 // local SOCKS5 proxy such as Tor, T-302), the Refresh button, and the latest refresh. Prices are fetched
 // only when the user clicks Refresh, and the requests are the same for every user (T-301). A refresh runs
-// as a job on the app's job worker; this view polls its status while it runs. The attribution is always
+// as a job on the app's job worker; this view polls its status while it runs. Online, chain updates wait
+// behind it on that worker, so the view says so while it runs (services/price_jobs.py). The settings and
+// the status load separately, so one failing never hides the other; a damaged or unreadable choice shows
+// the form to choose again (T-408). The attribution is always
 // shown (ADR 0039: the app credits Coin Metrics wherever it shows these prices). React renders every value
 // as text (T-104); the CSP allows no external links, so the sources are named in plain text.
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -36,7 +39,7 @@ function message(error: unknown): string {
 function describe(proxy: PriceProxy): string {
   return proxy.mode === "direct"
     ? "Directly: the price sources see your IP address."
-    : `Through the SOCKS5 proxy at ${proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host}:${proxy.port}: the price sources see the proxy's exit (Tor's, through Tor).`;
+    : `Through the SOCKS5 proxy at ${proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host}:${proxy.port}: the price sources see the proxy's exit (for Tor, a Tor exit), not this machine.`;
 }
 
 /** The first-run choice, and the form to change it later. */
@@ -69,8 +72,8 @@ function ProxyChoice({
     <fieldset id="price-proxy-choice" disabled={busy}>
       <legend>How should the app reach the price sources?</legend>
       <p>
-        The price sources see the app's requests: directly, from your IP address; through Tor, from a Tor exit. The
-        requests are the same for everyone and never depend on your records.
+        The price sources see the app's requests: directly, from your IP address; through a SOCKS5 proxy, from the
+        proxy's exit (for Tor, a Tor exit). The requests are the same for everyone and never depend on your records.
       </p>
       <label>
         <input
@@ -113,52 +116,77 @@ function ProxyChoice({
 
 export function Prices({ session }: { session: string }) {
   const [proxy, setProxy] = useState<PriceProxy | null | undefined>(undefined); // undefined: loading
+  const [proxyProblem, setProxyProblem] = useState<string | null>(null); // a damaged stored choice (T-408)
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [status, setStatus] = useState<PriceStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [awaiting, setAwaiting] = useState<number | null>(null); // a refresh accepted, its job not yet seen
+  const [tick, setTick] = useState(0);
   const [changing, setChanging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const latest = useRef(0);
+  const settingsSeq = useRef(0);
+  const statusSeq = useRef(0);
 
-  const load = useCallback(async () => {
-    const mine = ++latest.current;
+  // Only the latest read of each applies, so an older reply never overwrites a newer one.
+  const readStatus = useCallback(async () => {
+    const mine = ++statusSeq.current;
     try {
-      const [s, p] = await Promise.all([getSettings(session), getPriceStatus(session)]);
-      if (mine !== latest.current) return;
-      setProxy(s.price_proxy);
+      const p = await getPriceStatus(session);
+      if (mine !== statusSeq.current) return;
       setStatus(p);
-      setError(null);
+      setStatusError(null);
     } catch (e) {
-      if (mine === latest.current) setError(message(e));
+      if (mine === statusSeq.current) setStatusError(message(e));
+    }
+  }, [session]);
+
+  const readSettings = useCallback(async () => {
+    const mine = ++settingsSeq.current;
+    try {
+      const s = await getSettings(session);
+      if (mine !== settingsSeq.current) return;
+      setProxy(s.price_proxy);
+      setProxyProblem(s.price_proxy_error);
+      setSettingsError(null);
+    } catch (e) {
+      if (mine === settingsSeq.current) setSettingsError(message(e));
     }
   }, [session]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void Promise.allSettled([readSettings(), readStatus()]);
+  }, [readSettings, readStatus]);
 
   const job = status?.refresh_job ?? null;
-  const running = job !== null && (job.state === "queued" || job.state === "running");
+  const running =
+    (job !== null && (job.state === "queued" || job.state === "running")) ||
+    (awaiting !== null && (job === null || job.id !== awaiting));
 
-  // While a refresh is queued or running, poll its status.
+  // While a refresh is queued or running, poll its status; each poll, failed or not, arms the next.
   useEffect(() => {
     if (!running) return;
-    const timer = window.setTimeout(async () => {
-      try {
-        const p = await getPriceStatus(session);
-        setStatus(p);
-      } catch (e) {
-        setError(message(e));
-      }
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void readStatus().finally(() => {
+        if (live) setTick((t) => t + 1);
+      });
     }, POLL_MS);
-    return () => window.clearTimeout(timer);
-  }, [running, status, session]);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [running, tick, readStatus]);
 
   async function onSave(choice: PriceProxy) {
     setBusy(true);
     setError(null);
     try {
       const reply = await setPriceProxy(session, choice);
+      settingsSeq.current++; // a read still in flight is older than this choice
       setProxy(reply.price_proxy);
+      setProxyProblem(null);
+      setSettingsError(null);
       setChanging(false);
     } catch (e) {
       setError(message(e));
@@ -171,11 +199,12 @@ export function Prices({ session }: { session: string }) {
     setBusy(true);
     setError(null);
     try {
-      await refreshPrices(session);
-      setStatus(await getPriceStatus(session));
+      const reply = await refreshPrices(session);
+      setAwaiting(reply.job);
     } catch (e) {
-      setError(message(e));
+      setError(message(e)); // a 409 may mean one started elsewhere: the status read below shows it
     } finally {
+      await readStatus();
       setBusy(false);
     }
   }
@@ -187,15 +216,17 @@ export function Prices({ session }: { session: string }) {
       <h2>Prices</h2>
       <p id="price-attribution">{ATTRIBUTION}</p>
       {error && <p id="prices-error">{error}</p>}
-      {proxy === undefined ? (
-        !error && <p>Loading…</p>
-      ) : proxy === null || changing ? (
+      {settingsError && <p id="prices-settings-error">{settingsError}</p>}
+      {proxyProblem && <p id="price-proxy-problem-stored">{proxyProblem}</p>}
+      {proxy === undefined && !settingsError ? (
+        <p>Loading…</p>
+      ) : proxy === undefined || proxy === null || changing ? (
         <ProxyChoice
-          key={proxy === null ? "first" : "change"}
-          current={proxy}
+          key={proxy ? "change" : "first"}
+          current={proxy ?? null}
           busy={busy}
           onSave={(p) => void onSave(p)}
-          onCancel={proxy === null ? null : () => setChanging(false)}
+          onCancel={proxy ? () => setChanging(false) : null}
         />
       ) : (
         <p id="price-proxy">
@@ -225,8 +256,14 @@ export function Prices({ session }: { session: string }) {
           {job.state === "failed" && (job.error ?? "The refresh failed; nothing was stored.")}
         </p>
       )}
+      {running && (
+        <p id="price-refresh-wait">
+          Chain updates wait while prices refresh; reports of traced wallets may block until it finishes.
+        </p>
+      )}
 
       <h3>Latest refresh</h3>
+      {statusError && <p id="prices-status-error">{statusError}</p>}
       {status === null ? null : last === null ? (
         <p id="prices-none">No prices yet. Refresh to download them.</p>
       ) : (

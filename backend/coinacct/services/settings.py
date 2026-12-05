@@ -34,7 +34,10 @@ class Values:
 
     time_zone: str
     confirmations: int
-    price_proxy: PriceProxy | None  # None: not chosen yet (ADR 0039)
+    price_proxy: PriceProxy | None  # None: not chosen yet (ADR 0039), or damaged
+    # The damaged stored choice's fixed message with its remedy (T-408), or None. Reported beside the
+    # other settings rather than refusing the read, so the view can still offer the choice again.
+    price_proxy_error: str | None = None
 
 
 class Settings:
@@ -49,11 +52,13 @@ class Settings:
             reader = self._open_reader()
             try:
                 with settings.snapshot(reader):
-                    return Values(
-                        settings.time_zone_name(reader),
-                        settings.confirmations(reader),
-                        settings.price_proxy(reader),
-                    )
+                    time_zone = settings.time_zone_name(reader)
+                    threshold = settings.confirmations(reader)
+                    try:
+                        proxy = settings.price_proxy(reader)
+                    except settings.SettingsError:  # damaged: its own field, not the whole read (T-408)
+                        return Values(time_zone, threshold, None, settings.DAMAGED_PROXY)
+                    return Values(time_zone, threshold, proxy)
             finally:
                 reader.close()
 

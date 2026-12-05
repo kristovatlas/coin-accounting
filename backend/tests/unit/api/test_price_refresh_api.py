@@ -8,8 +8,10 @@ import functools
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -25,6 +27,7 @@ from coinacct.services.price_cache import PriceReader
 from coinacct.services.price_jobs import PriceRefresh
 from coinacct.services.settings import NotChosen, Settings
 from coinacct.services.startup import NodeStatus
+from coinacct.storage import prices as store
 from coinacct.storage import settings
 from coinacct.storage.chain_state import record_chain
 from coinacct.storage.datadir import open_data_dir
@@ -210,15 +213,28 @@ def test_the_downloaders_own_rule_checks_a_choice_too_t302(
     assert (reply.status, reply.json()) == (422, {"error": settings.DAMAGED_PROXY})
 
 
-def test_a_damaged_stored_choice_is_a_422_with_its_remedy_t408(world: World) -> None:
+def test_a_damaged_stored_choice_is_reported_with_its_remedy_t408(world: World) -> None:
+    """The settings read still answers, with the other settings, and marks the damaged choice, so the
+    view can offer the choice again; a refresh is refused with the remedy."""
     world.db.execute("INSERT INTO setting (key, value) VALUES ('price_proxy', 'socks5://10.0.0.5:9050')")
-    for reply in (call(world.app, "GET", "/api/settings", headers=world.auth), world.refresh()):
-        assert reply.status == 422
-        assert reply.json() == {"error": settings.DAMAGED_PROXY}
-        assert "10.0.0.5" not in reply.json()["error"]
+    read = call(world.app, "GET", "/api/settings", headers=world.auth)
+    assert (read.status, read.json()) == (
+        200,
+        {
+            "time_zone": "UTC",
+            "confirmations": 6,
+            "price_proxy": None,
+            "price_proxy_error": settings.DAMAGED_PROXY,
+        },
+    )
+    reply = world.refresh()
+    assert (reply.status, reply.json()) == (422, {"error": settings.DAMAGED_PROXY})
+    assert b"10.0.0.5" not in read.body and "10.0.0.5" not in reply.json()["error"]
     assert world.cache.calls == []
     assert world.choose({"mode": "direct"}).status == 200  # the remedy
     assert world.chosen() == {"mode": "direct"}
+    after = call(world.app, "GET", "/api/settings", headers=world.auth).json()
+    assert after["price_proxy_error"] is None
 
 
 def test_no_refresh_until_the_user_chooses_adr0039(world: World) -> None:
@@ -293,6 +309,87 @@ def test_a_cancelled_refresh_is_reported_cancelled(world: World) -> None:
     assert world.finished() == {"id": job, "state": "cancelled", "error": None, "batch": None}
 
 
+def test_a_queued_refresh_uses_the_choice_made_while_it_waited_t302(world: World) -> None:
+    """The proxy is read when the job runs, not when it was queued: a switch from direct to a SOCKS5
+    proxy (Tor) made while a chain job held the worker applies to the refresh."""
+    world.choose({"mode": "direct"})
+    block = threading.Event()
+    world.worker.submit("sync", lambda cancelled: block.wait(5))  # a long chain sync holds the worker
+    try:
+        job = world.refresh().json()["job"]
+        assert world.job()["state"] == "queued"
+        assert world.choose({"mode": "socks5", "host": "127.0.0.1", "port": 9050}).status == 200
+    finally:
+        block.set()
+    world.cache.go.set()
+    assert world.finished() == {"id": job, "state": "done", "error": None, "batch": 1}
+    assert world.cache.calls == [Proxy("127.0.0.1", 9050)]
+
+
+def test_a_choice_damaged_while_the_refresh_waited_fails_it_with_the_remedy_t408(world: World) -> None:
+    world.choose({"mode": "direct"})
+    block = threading.Event()
+    world.worker.submit("sync", lambda cancelled: block.wait(5))
+    try:
+        job = world.refresh().json()["job"]
+        world.db.execute("UPDATE setting SET value = 'socks5://10.0.0.5:9050' WHERE key = 'price_proxy'")
+    finally:
+        block.set()
+    assert world.finished() == {"id": job, "state": "failed", "error": settings.DAMAGED_PROXY, "batch": None}
+    assert world.cache.calls == []
+
+
+def _store_batch(db: Any) -> int:
+    """A refresh batch as the cache would commit it (synthetic)."""
+    empty: dict[str, list[Any]] = {"USD": [], "EUR": [], "GBP": []}
+    batch = store.store_refresh(
+        db,
+        [store.Price(date(2025, 1, 1), "USD", Decimal("93000.12"), "reference", "coinmetrics:PriceUSD")],
+        hashes={"coinmetrics:PriceUSD": "ab" * 32},
+        usd_through=date(2025, 1, 1),
+        usd_stale=False,
+        flags={
+            "mismatches": [],
+            "reference_gaps": [],
+            "reference_outliers": [],
+            "gaps": empty,
+            "outliers": empty,
+        },
+        at=datetime(2025, 1, 10, 12, tzinfo=UTC),
+    )
+    assert batch is not None
+    return batch
+
+
+def test_the_status_never_pairs_a_done_job_with_an_older_last_refresh(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The status route reads the job before the DB. Injected: the refresh commits and finishes just
+    after the route's DB read. The reply still says running (so the view keeps polling); read in the
+    other order it would say done with no last refresh, and the view would stop at "No prices yet"."""
+    world.choose({"mode": "direct"})
+    world.cache.then = lambda cancelled: _store_batch(world.db)
+    job = world.refresh().json()["job"]
+    assert world.cache.started.wait(5)
+    real = PriceReader.status
+
+    def then_commit(reader: PriceReader) -> Any:
+        out = real(reader)
+        if not world.cache.go.is_set():  # the refresh commits right after this read
+            world.cache.go.set()
+            wait_for(lambda: (o := world.refresher.latest()) is not None and o.state == "done")
+        return out
+
+    monkeypatch.setattr(PriceReader, "status", then_commit)
+    first = call(world.app, "GET", "/api/prices/status", headers=world.auth).json()
+    assert first["refresh_job"]["state"] == "running"
+    assert first["last_refresh"] is None
+    second = call(world.app, "GET", "/api/prices/status", headers=world.auth).json()
+    assert second["refresh_job"]["state"] == "done"
+    assert second["last_refresh"]["batch"] == second["refresh_job"]["batch"]
+    assert second["refresh_job"]["id"] == job
+
+
 class FakeCache:
     """Stands in for `PriceCache` in the runtime, so nothing is downloaded."""
 
@@ -357,7 +454,8 @@ def test_offline_the_runtime_starts_a_worker_for_price_refreshes_and_stops_it(
 def test_online_a_refresh_runs_on_the_chain_jobs_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One worker for every job (§3), so a refresh never runs beside a scan."""
+    """One worker for every job (§3), so a refresh never runs beside a scan. The launcher's chain jobs
+    are the real `jobs.ChainJobs` (its node and poller stand-ins: nothing here reaches a node)."""
     monkeypatch.setattr(price_cache, "PriceCache", FakeCache)
     d = tmp_path / "data"
     d.mkdir(mode=0o700)
@@ -366,12 +464,11 @@ def test_online_a_refresh_runs_on_the_chain_jobs_worker(
     record_chain(db, "regtest")
     worker = JobWorker()
 
-    class ChainJobs:
-        def __init__(self) -> None:
-            self.worker = worker
-
+    class Poller:
         def request_sync(self) -> None:
             pass
+
+    chain_jobs = jobs.ChainJobs(abort_rpc=cast(Any, None), conn=db, worker=worker, poller=cast(Any, Poller()))
 
     rpc = type("Rpc", (), {"host": "127.0.0.1", "port": 1, "user": "ro-client", "password": Secret("x")})()
     rt = runtime.build(
@@ -383,14 +480,14 @@ def test_online_a_refresh_runs_on_the_chain_jobs_worker(
         allow_unencrypted=True,
         on_claimed=lambda: None,
         check=lambda *a, **k: NodeStatus(online=True, chain="regtest", reasons=()),
-        start_jobs=lambda *a, **k: ChainJobs(),
+        start_jobs=lambda *a, **k: chain_jobs,
         open_reader=functools.partial(open_reader, data),
     )
     session = call(rt.app, "POST", "/api/session", json_body={"bootstrap": TOKEN}).json()["session"]
     auth = {"Authorization": f"Bearer {session}"}
     call(rt.app, "POST", "/api/settings/price-proxy", headers=auth, json_body={"mode": "direct"})
     assert rt.start_chain_jobs is not None
-    rt.start_chain_jobs()
+    assert rt.start_chain_jobs() is chain_jobs
     worker.start()
     try:
         job = call(rt.app, "POST", "/api/prices/refresh", headers=auth, json_body={}).json()["job"]

@@ -132,6 +132,7 @@ class Harness:
 
         class Jobs:
             stopped = True
+            worker = None  # no job worker: nothing here refreshes prices (they'd be refused as not ready)
 
             def stop(self) -> None:
                 db.execute("SELECT 1")  # the user DB is still open (§3: jobs stop before it closes)

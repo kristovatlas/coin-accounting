@@ -7,7 +7,16 @@ T-302, T-304, T-403, T-408).
   time), and once shutdown has begun or before the worker runs.
 - **Runs on the job worker** (§3): the same one thread as the chain jobs when the node is online, so
   jobs stay sequential, or a worker of its own when offline (`jobs.start_worker`). The job calls
-  `PriceCache.refresh` with the proxy read when the refresh was asked for.
+  `PriceCache.refresh` with the proxy choice read when the job starts running, not when it was queued:
+  a refresh queued behind a long chain sync uses the choice the user made meanwhile (a switch from
+  direct to Tor applies, T-302). `start` reads it too, so a missing choice is refused at once; one that
+  is missing or damaged by the time the job runs fails the job with its fixed message.
+- **Online, it holds up the chain jobs** while it runs (§3: one worker, one job at a time): chain
+  syncs and mempool passes wait behind it. A refresh that runs longer than the ledger's mempool limit
+  (`jobs.MEMPOOL_MAX_AGE`, 150 s) leaves the last mempool pass too old, so reports of traced wallets block
+  until it has finished and the next pass has run (ADR 0041 §5). The Prices view says so while a
+  refresh is queued or running. Whether a refresh should get a worker of its own is the owner's call;
+  until then, the scheduling stays as §3 states it.
 - **Its outcome is kept in memory** for the status route, this run only: queued, running, done (with
   the batch's id), failed (with a fixed message) or cancelled. The worker keeps only an error's class
   name, so the job records the message itself: a refusal's own fixed message (`ImportRefused`, whose
@@ -40,7 +49,10 @@ ALREADY: Final = "A price refresh is already queued or running"
 STOPPING: Final = "The app is shutting down"
 NOT_READY: Final = "Price refreshes aren't available yet; try again in a moment"
 NOTHING_STORED: Final = "nothing was stored, and the cached prices are unchanged"
-FAILED: Final = f"The price refresh failed; {NOTHING_STORED}. See the log"
+FAILED: Final = (
+    f"The price refresh failed; {NOTHING_STORED}. Try again; if it keeps failing, the app's log names"
+    " the error's type"
+)
 BAD_DATA: Final = (
     f"A price source sent data that fails the app's checks (T-304); {NOTHING_STORED}."
     " Try again later, or import a price file"
@@ -77,7 +89,7 @@ class Outcome:
 
 def failure_message(error: BaseException) -> str:
     """The fixed message the user sees for a failed refresh (T-403)."""
-    if isinstance(error, (ImportRefused, Busy)):
+    if isinstance(error, (ImportRefused, Busy, RefreshRefused)):
         return str(error)  # the services' fixed messages; a stored-data refusal names its remedy (T-408)
     if isinstance(error, FetchError):
         text = str(error)
@@ -114,11 +126,12 @@ class PriceRefresh:
 
     def start(self) -> int:
         """Queue a refresh: its job id. `RefreshRefused` if one can't start now; a damaged stored proxy
-        choice is the settings' T-408 refusal."""
+        choice is the settings' T-408 refusal. The choice is read here only to refuse at once; the job
+        reads it again when it runs (`_run`)."""
         if self._stopping():
             raise RefreshRefused(STOPPING, 503)
         try:
-            proxy = self._proxy()
+            self._proxy()
         except self._not_chosen:
             raise RefreshRefused(NOT_CHOSEN, 409) from None
         with self._lock:
@@ -131,7 +144,7 @@ class PriceRefresh:
                 raise RefreshRefused(STOPPING, 503)
             ids: list[int] = []  # the job's id, set before `_record` can read it (it takes the lock)
             try:
-                job_id = worker.submit(JOB_NAME, lambda cancelled: self._run(ids, proxy, cancelled))
+                job_id = worker.submit(JOB_NAME, lambda cancelled: self._run(ids, cancelled))
             except RuntimeError:  # the worker is stopping
                 raise RefreshRefused(STOPPING, 503) from None
             ids.append(job_id)
@@ -151,13 +164,20 @@ class PriceRefresh:
         if finished is not None:
             return finished
         job = worker.job(job_id)
-        if job is None or job.state in (State.CANCELLED, State.DONE, State.FAILED):
+        if job is None or job.state is State.CANCELLED:
             # cancelled while queued (the job never ran, so recorded nothing), or forgotten by the worker
             return Outcome(job_id, "cancelled")
+        if job.state in (State.DONE, State.FAILED):
+            # ended without recording an outcome: not expected, so not reported as a success
+            return Outcome(job_id, "failed", error=FAILED)
         return Outcome(job_id, "running" if job.state is State.RUNNING else "queued")
 
-    def _run(self, ids: list[int], proxy: Proxy | None, cancelled: threading.Event) -> int | None:
+    def _run(self, ids: list[int], cancelled: threading.Event) -> int | None:
         try:
+            try:
+                proxy = self._proxy()  # the choice as it is now, not as it was when queued (T-302)
+            except self._not_chosen:
+                raise RefreshRefused(NOT_CHOSEN, 409) from None
             batch = self._cache.refresh(proxy, cancelled)
         except Exception as e:
             self._record(ids, "failed", error=failure_message(e))

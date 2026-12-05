@@ -330,6 +330,8 @@ def test_the_runtime_serves_imports_and_connects_them_to_the_chain_jobs(tmp_path
     requested: list[str] = []
 
     class Jobs:
+        worker = None  # no job worker: nothing here refreshes prices (they'd be refused as not ready)
+
         def request_sync(self) -> None:
             requested.append("sync")
 
