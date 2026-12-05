@@ -205,25 +205,33 @@ def test_a_broken_response_is_a_fetch_error(direct: list[FakeServer]) -> None:
             pass
 
 
+_PLAIN = "^only plain https URLs are fetched$"
+_INVALID = "^not a valid URL$"
+_NOT_BITSTAMP = r"^'www\.bitstamp\.net' is not a price source \(ADR 0039\)$"
+
+
 @pytest.mark.parametrize(
-    "url",
+    ("url", "message"),
     [
-        "http://www.bitstamp.net/",  # not TLS
-        "https://example.com/",  # not a price source
-        "https://www.bitstamp.net.example.com/",
-        "https://www.bitstamp.net:8443/",  # another port
-        "https://www.bitstamp.net:443/",  # even the default port, written out
-        "https://user@www.bitstamp.net/",
-        "https://www.bitstamp.net/#x",
-        "https://WWW.BITSTAMP.NET/",  # only the exact names
-        "https://www.bitstamp.net:99999/",
-        "https://www.bitstamp.net/a b",
-        "https://www.bitstamp.net/café",
-        "ftp://www.bitstamp.net/",
+        ("http://www.bitstamp.net/", _PLAIN),  # not TLS
+        ("https://example.com/", r"^'example\.com' is not a price source \(ADR 0039\)$"),
+        (
+            "https://www.bitstamp.net.example.com/",
+            r"^'www\.bitstamp\.net\.example\.com' is not a price source \(ADR 0039\)$",
+        ),
+        ("https://www.bitstamp.net:8443/", _NOT_BITSTAMP),  # another port
+        ("https://www.bitstamp.net:443/", _NOT_BITSTAMP),  # even the default
+        ("https://user@www.bitstamp.net/", _PLAIN),
+        ("https://www.bitstamp.net/#x", _PLAIN),
+        ("https://WWW.BITSTAMP.NET/", _NOT_BITSTAMP),  # only the exact names
+        ("https://www.bitstamp.net:99999/", _INVALID),
+        ("https://www.bitstamp.net/a b", _INVALID),
+        ("https://www.bitstamp.net/café", _INVALID),
+        ("ftp://www.bitstamp.net/", _PLAIN),
     ],
 )
-def test_only_https_to_a_price_source_is_fetched(url: str) -> None:
-    with pytest.raises(FetchError):
+def test_only_https_to_a_price_source_is_fetched(url: str, message: str) -> None:
+    with pytest.raises(FetchError, match=message):
         with open_url(url, max_bytes=1):
             pass
 
@@ -242,19 +250,23 @@ def test_a_loopback_proxy_is_accepted(host: str) -> None:
     assert Proxy(host, 9050).host == host
 
 
+_LOOPBACK = "^the SOCKS5 proxy must be a loopback address, such as 127.0.0.1$"
+_PORT = "^the SOCKS5 proxy needs a port from 1 to 65535$"
+
+
 @pytest.mark.parametrize(
-    ("host", "port"),
+    ("host", "port", "message"),
     [
-        ("10.0.0.1", 9050),
-        ("localhost", 9050),
-        ("tor.example", 9050),
-        ("127.0.0.1", 0),
-        ("127.0.0.1", 65536),
-        ("127.0.0.1", True),
+        ("10.0.0.1", 9050, _LOOPBACK),
+        ("localhost", 9050, _LOOPBACK),
+        ("tor.example", 9050, _LOOPBACK),
+        ("127.0.0.1", 0, _PORT),
+        ("127.0.0.1", 65536, _PORT),
+        ("127.0.0.1", True, _PORT),
     ],
 )
-def test_only_a_loopback_proxy_with_a_port_is_accepted(host: str, port: int) -> None:
-    with pytest.raises(FetchError):
+def test_only_a_loopback_proxy_with_a_port_is_accepted(host: str, port: int, message: str) -> None:
+    with pytest.raises(FetchError, match=message):
         Proxy(host, port)
 
 
@@ -579,14 +591,17 @@ def test_an_unexpected_error_in_the_socks_handshake_still_closes_the_socket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     server = FakeServer(b"", socks=socks_ok(), http=False)
-    closed: list[bool] = []
+    closed: list[int] = []  # the peer port of each socket closed: the fake server's own close is another
     real_close = socket.socket.close
 
     def boom(sock: socket.socket, *args: Any) -> None:
         raise RuntimeError("unexpected")
 
     def close(self: socket.socket) -> None:
-        closed.append(True)
+        try:
+            closed.append(self.getpeername()[1])
+        except OSError:  # not connected
+            pass
         real_close(self)
 
     monkeypatch.setattr(fetch, "socks5_connect", boom)
@@ -594,7 +609,7 @@ def test_an_unexpected_error_in_the_socks_handshake_still_closes_the_socket(
     with pytest.raises(RuntimeError, match="unexpected"):
         with open_url("https://www.ecb.europa.eu/", Proxy("127.0.0.1", server.port), max_bytes=1):
             pass
-    assert closed
+    assert server.port in closed  # the client's socket to the proxy, closed by open_url
     monkeypatch.undo()
     server.close()
 
@@ -615,9 +630,17 @@ def test_a_cancel_takes_effect_during_the_body(direct: list[FakeServer]) -> None
 def test_a_body_closed_twice_closes_the_response_once(direct: list[FakeServer]) -> None:
     direct.append(FakeServer(ok(b"abc")))
     with open_url(URL, max_bytes=10) as body:
+        closes: list[int] = []
+        response_close = body._response.close
+
+        def counted() -> None:
+            closes.append(1)
+            response_close()
+
+        body._response.close = counted  # type: ignore[method-assign]
         body.close()
         body.close()
-        assert body.closed
+        assert body.closed and closes == [1]
 
 
 def test_a_socks_reply_that_drips_is_cut_at_the_deadline_not_after_it() -> None:

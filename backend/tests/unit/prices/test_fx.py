@@ -56,13 +56,14 @@ def test_a_weekend_uses_the_latest_earlier_rate_within_a_week() -> None:
     rates = {date(2024, 1, 5): {"USD": 1_000_000, "GBP": 500_000}}
     prices = [usd(date(2024, 1, d), "10.00") for d in (4, 5, 6, 12, 13)]
     got = to_display(prices, rates)
-    assert [(p.currency, p.day.day) for p in got] == [
-        ("EUR", 5),
-        ("EUR", 6),
-        ("EUR", 12),
-        ("GBP", 5),
-        ("GBP", 6),
-        ("GBP", 12),
+    # every converted day uses the 5th's rate: EUR 10 / 1 = 10.00, GBP 10.00 * 0.5 = 5.00
+    assert got == [
+        shown(date(2024, 1, 5), "EUR", "10.00"),
+        shown(date(2024, 1, 6), "EUR", "10.00"),
+        shown(date(2024, 1, 12), "EUR", "10.00"),
+        shown(date(2024, 1, 5), "GBP", "5.00"),
+        shown(date(2024, 1, 6), "GBP", "5.00"),
+        shown(date(2024, 1, 12), "GBP", "5.00"),
     ]
     # the 4th is before any rate; the 13th is eight days after the last one: gaps, not stale values
 

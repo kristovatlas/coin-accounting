@@ -101,10 +101,11 @@ def test_a_file_too_large_or_too_long_is_refused(monkeypatch: pytest.MonkeyPatch
 def test_a_file_exactly_at_the_limits_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(csv_import, "MAX_ROWS", 2)
     body = f"{HEADER}\n2024-01-01,USD,1\n2024-01-02,USD,1\n".encode()
-    assert len(parse(body)["USD"]) == 2
+    both = {"USD": [row("2024-01-01", "USD", "1.00"), row("2024-01-02", "USD", "1.00")]}
+    assert parse(body) == both
     padded = body + b"\n" * (csv_import.MAX_BYTES - len(body))  # blank lines may end the file
     assert len(padded) == csv_import.MAX_BYTES
-    assert len(parse(padded)["USD"]) == 2
+    assert parse(padded) == both
 
 
 def test_a_bad_row_after_good_ones_still_refuses_the_whole_file() -> None:
@@ -138,14 +139,8 @@ def test_the_currencies_come_back_in_alphabetical_order() -> None:
 def test_a_display_price_converted_from_an_import_stays_identifiable() -> None:
     (usd,) = parse(f"{HEADER}\n2024-01-02,USD,2\n".encode())["USD"]
     shown = to_display([usd], {date(2024, 1, 2): {"USD": 2_000_000, "GBP": 1_000_000}})
-    assert [(p.currency, p.price, p.method) for p in shown] == [
-        ("EUR", Decimal("1.00"), "fx"),
-        ("GBP", Decimal("1.00"), "fx"),
+    # EUR: 2 / 2 = 1.00; GBP: 1.00 * 1 = 1.00; the source names the ECB and the import
+    assert shown == [
+        DailyPrice(date(2024, 1, 2), "EUR", Decimal("1.00"), "fx", "ecb:eurofxref-hist*csv-import"),
+        DailyPrice(date(2024, 1, 2), "GBP", Decimal("1.00"), "fx", "ecb:eurofxref-hist*csv-import"),
     ]
-    assert all(p.source.endswith("*" + csv_import.SOURCE) for p in shown)
-
-
-def test_imported_prices_are_marked_as_imported_for_every_currency() -> None:
-    got = parse(f"{HEADER}\n2024-01-02,USD,1\n2024-01-02,EUR,1\n2024-01-02,GBP,1\n".encode())
-    assert {p.method for s in got.values() for p in s} == {"import"}
-    assert {p.source for s in got.values() for p in s} == {"csv-import"}
