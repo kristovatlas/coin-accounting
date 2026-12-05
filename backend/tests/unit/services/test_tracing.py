@@ -131,19 +131,30 @@ def test_refusals_carry_storages_fixed_message_never_the_value(
     event = bought(conn, wallet)
     service.add_link(event, TXID, 0, 600)
     before = log(conn)
-    attempts: tuple[Callable[[], object], ...] = (
-        lambda: service.set_tracking_start(exchange, START),  # not a wallet
-        lambda: service.set_tracking_start(9999, START),  # no such account
-        lambda: service.clear_tracking_start(exchange),  # cleared as set: not a wallet
-        lambda: service.clear_tracking_start(9999),  # no such account
-        lambda: service.set_tracking_start(wallet, datetime(2027, 1, 1, tzinfo=UTC)),  # after now
-        lambda: service.add_link(event, OTHER, 0, 1),  # another transaction's output
-        lambda: service.add_link(event, TXID, 1, 401),  # more sats than arrived
-        lambda: service.remove_link(event, TXID, 7),  # not linked
+    wallets_only = "only a self-custody account has a tracking start"
+    attempts: tuple[tuple[Callable[[], object], str], ...] = (
+        (lambda: service.set_tracking_start(exchange, START), wallets_only),
+        (lambda: service.set_tracking_start(9999, START), "no such account"),
+        (lambda: service.clear_tracking_start(exchange), wallets_only),  # cleared as set
+        (lambda: service.clear_tracking_start(9999), "no such account"),
+        (
+            lambda: service.set_tracking_start(wallet, datetime(2027, 1, 1, tzinfo=UTC)),
+            "the tracking start can't be later than when it is entered",
+        ),
+        (
+            lambda: service.add_link(event, OTHER, 0, 1),  # another transaction's output
+            "an event's links name the outputs of one transaction",
+        ),
+        (
+            lambda: service.add_link(event, TXID, 1, 401),  # more sats than arrived
+            "an event's links hold no more sats than arrived",
+        ),
+        (lambda: service.remove_link(event, TXID, 7), "the event doesn't link that output"),
     )
-    for attempt in attempts:
+    for attempt, message in attempts:
         with pytest.raises(ImportRefused) as refused:
             attempt()
+        assert str(refused.value) == message
         assert OTHER not in str(refused.value) and TXID not in str(refused.value)
     assert log(conn) == before
 

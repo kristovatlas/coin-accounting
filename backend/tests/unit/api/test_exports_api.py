@@ -170,13 +170,19 @@ def test_a_download_is_the_file_itself_and_writes_nothing_t108(w: Exporting) -> 
 
 
 def test_holdings_export_takes_a_date(w: Exporting) -> None:
-    w.sale()
+    # sale()'s events, the buy's id kept: 100,000 sats for $50.00, 40,000 of them sold
+    buy = w.add("buy", w.exchange, "2025-01-02T12:00:00Z", 100_000, usd="50.00")
+    w.add("sell", w.exchange, "2025-03-01T12:00:00Z", 40_000, usd="12.50")
     reply = w.post("/api/exports/holdings", {"as_of": "2025-12-31"})
     assert reply.status == 201, reply.body
     assert reply.json() == {"name": "holdings-2025-12-31-20261129t120000z.csv"}
     rows, _, envelope = _parts((w.data.root / "exports" / reply.json()["name"]).read_bytes().decode("utf-8"))
-    assert rows[1][3:5] == ["60000", "30.00"]  # what is left of the lot
-    assert rows[1][5:7] == ["", ""]  # no loss basis: empty, not "None"
+    assert rows == [
+        ["lot", "account", "acquired", "sats", "basis", "loss_basis", "loss_from", "term", "loss_term"],
+        # what is left of the lot: 60,000 sats, 60% of $50.00; no loss basis: empty, not "None"; held
+        # under a year on 2025-12-31
+        [str(buy), str(w.exchange), "2025-01-02", "60000", "30.00", "", "", "short", ""],
+    ]
     assert ["as_of", "2025-12-31"] in envelope
 
 
@@ -434,24 +440,35 @@ def test_a_csv_export_names_each_choice_automatic_mode_set_aside_adr0021(w: Expo
     assert [v for k, v in envelope[1:] if k == "automatic_unused_choice"] == [f"event {sale}"]
 
 
+_EXPORT_PARAM = "holdings take as_of (YYYY-MM-DD) and every other report a year (YYYY), not both"
+
+
 @pytest.mark.parametrize(
-    ("path", "body"),
+    ("path", "body", "error"),
     [
-        ("/api/exports/8949", {"year": "2025", "format": "json"}),  # JSON is the audit trail's only
-        ("/api/exports/holdings", {"year": "2025"}),  # holdings take a date
-        ("/api/exports/8949", {"as_of": "2025-12-31"}),  # every other report a year
-        ("/api/exports/8949", {"year": "2025", "as_of": "2025-12-31"}),
-        ("/api/exports/8949", {}),
-        ("/api/exports/8949", {"year": "1999"}),  # outside the rule sets
-        ("/api/exports/holdings", {"as_of": "2025-02-30"}),
+        (  # JSON is the audit trail's only
+            "/api/exports/8949",
+            {"year": "2025", "format": "json"},
+            "only the audit trail is exported as JSON; every report is exported as CSV",
+        ),
+        ("/api/exports/holdings", {"year": "2025"}, _EXPORT_PARAM),  # holdings take a date
+        ("/api/exports/8949", {"as_of": "2025-12-31"}, _EXPORT_PARAM),  # every other report a year
+        ("/api/exports/8949", {"year": "2025", "as_of": "2025-12-31"}, _EXPORT_PARAM),
+        ("/api/exports/8949", {}, _EXPORT_PARAM),
+        (  # outside the rule sets
+            "/api/exports/8949",
+            {"year": "1999"},
+            "a tax year is a whole number from 2013 to 2026",
+        ),
+        ("/api/exports/holdings", {"as_of": "2025-02-30"}, "as_of is a date, YYYY-MM-DD"),
     ],
 )
 def test_a_bad_export_request_is_a_fixed_refusal_and_writes_nothing(
-    w: Exporting, path: str, body: dict[str, Any]
+    w: Exporting, path: str, body: dict[str, Any], error: str
 ) -> None:
     reply = w.post(path, body)
     assert reply.status == 422, reply.body
-    assert set(reply.json()) == {"error"}
+    assert reply.json() == {"error": error}
     assert w.exported() == []
 
 
@@ -459,7 +476,9 @@ def test_a_bad_export_request_is_a_fixed_refusal_and_writes_nothing(
 def test_an_export_takes_no_name_or_other_field_from_the_request_t401(
     w: Exporting, body: dict[str, Any]
 ) -> None:
-    assert w.post("/api/exports/8949", body).status == 422
+    reply = w.post("/api/exports/8949", body)
+    assert reply.status == 422
+    assert reply.json() == {"error": "invalid request"}  # the model's fixed refusal, never the name
     assert w.post("/api/exports/../8949", {"year": "2025"}).status == 404
     assert w.exported() == []
 

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from coinacct.tax.engine import Acquisition, Disposal, EngineError, Event, Pick, Transfer, run
+from coinacct.tax.engine import Acquisition, Disposal, EngineError, Event, MissingLots, Pick, Transfer, run
 from coinacct.tax.reports import (
     POSITIONS,
     Blocked,
@@ -203,7 +203,7 @@ def test_a_bad_override_raises_adr0011(sale: Sale, year: int, match: str) -> Non
         ({"broker": D("1.00")}, "a Broker"),
         ({"reported": False, "broker": Broker(D("1.00"))}, "a sale a form reports"),
         ({"reported": False, "basis_reported": True}, "only on a form"),
-        ({"reason": 5, "override_long": "L"}, "reason"),
+        ({"reason": 5, "override_long": "L"}, "an override's reason is text"),
     ],
 )
 def test_a_sales_facts_are_checked(kw: dict[str, Any], match: str) -> None:
@@ -234,7 +234,8 @@ def test_a_disposal_without_its_sale_facts_raises() -> None:
 
 def test_a_blocking_condition_blocks_the_report_t509() -> None:
     result = run([BUYS[0], sell("s", date(2025, 6, 1), 2_000, "50.00")])  # 1,000 sats have no lots
-    assert form_8949(result, {"s": EXCHANGE_2025}, 2025, blocking=()) == Blocked(result.blocking)
+    blocked = Blocked((MissingLots("s", 1_000, D("25.00")),))  # half of the 50.00 proceeds
+    assert form_8949(result, {"s": EXCHANGE_2025}, 2025, blocking=()) == blocked
 
 
 def test_the_callers_blocking_conditions_block_the_report_too_t506() -> None:

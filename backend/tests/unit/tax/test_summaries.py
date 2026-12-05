@@ -17,8 +17,10 @@ from coinacct.tax.engine import (
     Disposal,
     EngineError,
     Event,
+    MissingLots,
     Pick,
     Transfer,
+    UnknownBasis,
     Wallet,
     run,
 )
@@ -93,7 +95,7 @@ def test_an_empty_income_year_totals_nothing() -> None:
 def test_the_income_summary_is_blocked_while_anything_blocks_t509() -> None:
     gift = Acquisition("g", "w", date(2025, 1, 2), "gift_in", 1, None, D("1.00"), date(2024, 1, 1))
     events: list[Event] = [gift, INCOME[0]]
-    assert income(events) == Blocked(run(events).blocking)
+    assert income(events) == Blocked((UnknownBasis("g"),))
     assert income([INCOME[0]], blocking=["unconfirmed tx"]) == Blocked(("unconfirmed tx",))
 
 
@@ -129,7 +131,7 @@ def test_the_income_summary_is_the_runs_income_t509() -> None:
         income_summary(events, run(events[:2]), 2025, blocking=())
 
 
-def test_the_income_summary_shows_the_late_warnings_and_a_stopped_replay_t508() -> None:
+def test_the_income_summary_shows_the_late_warnings_of_a_replay_that_ran_through_t508() -> None:
     late = Disposal(
         "s",
         "x",
@@ -207,12 +209,16 @@ def test_the_year_summary_matches_form_8949s_totals() -> None:
     # long: the old lot and g1 (between its bases, on the donor's side, tacked from 2020); g2's loss
     # under the FMV is held from the gift date (2024-02-02), so short-term
     assert (summary.long.rows, summary.short.rows) == (2, 3)
+    # long: old 1,000 sats sold for 40.00 on a 10.00 basis, g1 for 8.00 on an 8.00 basis (no gain);
+    # short: g2 5.00 on its 6.00 FMV basis, new 500 sats 20.00 on 20.00, new 250 sats 5.00 on 10.00
+    assert summary.long == Term(2, D("48.00"), D("18.00"), D("30.00"))
+    assert summary.short == Term(3, D("30.00"), D("36.00"), D("-6.00"))
 
 
 def test_the_year_summary_is_blocked_while_anything_blocks() -> None:
     events: list[Event] = [sell("s", date(2025, 6, 1), 10, "1.00")]
     result = run(events)
-    assert year_summary(events, result, 2025, blocking=()) == Blocked(result.blocking)
+    assert year_summary(events, result, 2025, blocking=()) == Blocked((MissingLots("s", 10, D("1.00")),))
 
 
 def test_the_year_summary_is_blocked_by_the_callers_conditions_too() -> None:
@@ -313,8 +319,7 @@ def test_holdings_without_a_price_have_no_value() -> None:
 
 def test_holdings_are_blocked_while_anything_blocks_t509() -> None:
     gift = Acquisition("g", "w", date(2025, 1, 2), "gift_in", 1, None, D("1.00"), date(2024, 1, 1))
-    result = run([gift])
-    assert hold([gift], date(2025, 2, 1)) == Blocked(result.blocking)
+    assert hold([gift], date(2025, 2, 1)) == Blocked((UnknownBasis("g"),))
     bought: list[Event] = [Acquisition("b", "x", date(2025, 1, 1), "buy", 1, D("1.00"))]
     assert hold(bought, date(2025, 2, 1), blocking=["unconfirmed tx"]) == Blocked(("unconfirmed tx",))
 
@@ -438,10 +443,10 @@ def test_an_inherited_gifts_loss_side_runs_from_the_gift_date_t510() -> None:
 
 
 @pytest.mark.parametrize(
-    ("price", "unrealized"),
-    [("10000.00", "0.00"), ("6000.00", "0.00"), ("5990.00", "-0.01")],
+    ("price", "proceeds", "unrealized"),
+    [("10000.00", "10.00", "0.00"), ("6000.00", "6.00", "0.00"), ("5990.00", "5.99", "-0.01")],
 )
-def test_a_gifts_unrealized_edges_match_a_sale_t510(price: str, unrealized: str) -> None:
+def test_a_gifts_unrealized_edges_match_a_sale_t510(price: str, proceeds: str, unrealized: str) -> None:
     gift = Acquisition(
         "g", "w", date(2025, 1, 10), "gift_in", 100_000, D("10.00"), D("6.00"), date(2020, 1, 1)
     )
@@ -449,8 +454,7 @@ def test_a_gifts_unrealized_edges_match_a_sale_t510(price: str, unrealized: str)
     assert isinstance(found, Holdings)
     (row,) = found.rows
     assert row.unrealized == D(unrealized)
-    value = value_of(100_000, D(price))
-    sale = Disposal("s", "w", date(2025, 6, 1), at(date(2025, 6, 1)), "sell", 100_000, value)
+    sale = Disposal("s", "w", date(2025, 6, 1), at(date(2025, 6, 1)), "sell", 100_000, D(proceeds))
     (sold,) = run([gift, sale]).allocations
     assert sold.gain == row.unrealized
 
@@ -584,7 +588,7 @@ def test_holdings_are_blocked_by_a_block_dated_after_them_t509() -> None:
     # PLAN §7: a blocking condition of any date blocks every report, holdings as of earlier ones too
     later_gift = Acquisition("g", "x", date(2025, 9, 1), "gift_in", 5, None, D("1.00"), date(2024, 1, 1))
     events: list[Event] = [Acquisition("b", "x", date(2025, 1, 1), "buy", 10, D("1.00")), later_gift]
-    assert hold(events, date(2025, 6, 1)) == Blocked(run(events).blocking)
+    assert hold(events, date(2025, 6, 1)) == Blocked((UnknownBasis("g"),))
 
 
 def test_a_partly_sold_and_moved_gift_lot_matches_a_sale_of_the_rest_t510() -> None:
@@ -605,9 +609,9 @@ def test_a_partly_sold_and_moved_gift_lot_matches_a_sale_of_the_rest_t510() -> N
         True,
         False,
     )
-    rest = Disposal(
-        "r", "y", date(2025, 6, 1), at(date(2025, 6, 1)), "sell", 60_000, value_of(60_000, D("5000.00"))
-    )
+    # the rest, 60,000 sats at $5,000 a coin, is worth $3.00: under the $3.60 loss basis
+    assert row.unrealized == D("-0.60")
+    rest = Disposal("r", "y", date(2025, 6, 1), at(date(2025, 6, 1)), "sell", 60_000, D("3.00"))
     (sold,) = [a for a in run([*events, rest]).allocations if a.disposal == "r"]
     assert (sold.gain, sold.long_term) == (row.unrealized, row.loss_long_term)
 

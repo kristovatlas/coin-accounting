@@ -708,7 +708,9 @@ def test_an_output_index_isnt_read_as_an_event(conn: sqlite3.Connection, account
     wallet, _ = accounts
     bought = ev.add_event(conn, buy(wallet), at=AT)
     sale = ev.add_event(conn, ev.Event("sell", wallet, WHEN, 1_000, D("50.00")), at=AT)
-    ev.identify(conn, sale, (ev.Choice(f"{bought}#57", 1_000),), WHEN, at=AT)
+    choice = (ev.Choice(f"{bought}#57", 1_000),)
+    ev.identify(conn, sale, choice, WHEN, at=AT)
+    assert ev.identification(conn, sale) == (choice, WHEN)
 
 
 def test_a_choice_made_within_the_second_it_is_recorded_in_is_accepted(
@@ -974,7 +976,9 @@ def test_lot_ids_the_engine_builds_are_accepted(
     wallet, _ = accounts
     bought = ev.add_event(conn, buy(wallet), at=AT)
     sale = ev.add_event(conn, ev.Event("sell", wallet, WHEN, 1_000, D("50.00")), at=AT)
-    ev.identify(conn, sale, (ev.Choice(lot.format(b=bought), 1_000),), WHEN, at=AT)
+    choice = (ev.Choice(lot.format(b=bought), 1_000),)
+    ev.identify(conn, sale, choice, WHEN, at=AT)
+    assert ev.identification(conn, sale) == (choice, WHEN)
 
 
 @pytest.mark.parametrize(
