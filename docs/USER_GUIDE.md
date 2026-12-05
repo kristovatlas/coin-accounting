@@ -6,7 +6,7 @@ Each section says what to do, **what you should see**, and **what would be wrong
 
 ## The screen
 
-Everything is on one page. At the top are the connection status ("Connected to Bitcoin Core (main)." or "Offline mode:" with the reasons) and **Quit**. Below them, in this order: **Holdings**, **Events**, **Transaction graph**, **Sell planner**, **Import**, **Coin tracing**, **Reports** and **Prices**. Most sections load once and have their own **Refresh** button. After a change in one section, press Refresh in another to see its effect there.
+Everything is on one page. At the top are the connection status ("Connected to Bitcoin Core (main)." or "Offline mode:" with the reasons) and **Quit**. Below them, in this order: **Holdings**, **Events**, **Transaction graph**, **Sell planner**, **Import**, **Coin tracing**, **Reports** and **Prices**. Most sections load once and have their own **Refresh** button. After a change in one section, press Refresh in another to see its effect there. **Import** has no Refresh: after adding an exchange under Events, reload the browser tab (the session survives a reload) to see it in Import's Owner list.
 
 A few terms used throughout:
 
@@ -29,11 +29,11 @@ A few terms used throughout:
    - **Gap limit** (descriptors only, 1 to 1000, default 20): how many unused addresses in a row the app scans past the last used one before it stops looking.
 5. Click **Preview**. Then click **Import**.
 
-Only public data is accepted: a private key (xprv, WIF) anywhere in the text refuses the whole upload, and nothing of it is stored.
+Only public data is accepted: a private key (xprv, WIF) in the text refuses the whole upload, and nothing of it is stored. The check looks for whole keys only (#312), so never paste a real private key, not even to test it; to test the refusal, use a made-up or testnet key.
 
 **You should see:** the preview lists the new addresses (a descriptor's with their index numbers), any already known and which wallet they stay in, and any lines skipped as not addresses of this chain. After Import: "Imported N new addresses. … They are being scanned." or "Imported the descriptor. Its addresses are being scanned."
 
-**Wrong:** a valid address of your chain listed as skipped; an address that was already in another wallet moved to this one (an import never moves addresses); a private key accepted.
+**Wrong:** a valid address of your chain listed as skipped; an address that was already in another wallet moved to this one (an import never moves addresses); a made-up or testnet private key accepted.
 
 ### The sync and its progress (Holdings section)
 
@@ -146,7 +146,7 @@ The **Sell planner** section (section 3, not part of Reports) also shows each co
 
 **Not supported:** lost or stolen coins, forks and airdrops, state taxes (only US federal tax is figured), gift-tax basis adjustments under §1015(d), and tax years outside 2013 to 2026. If one of these applies to you, the figures don't account for it. Each report lists these under "Not supported".
 
-**Coin-tracing blocks with no fix in v1:** a transaction that spends inputs that aren't yours (a coinjoin or other shared transaction), spends coins of several of your accounts, has more than one leaving event (two payments, or a payment and a deposit), pays two identical outputs (same value and script) that would get different lots, or spends everything to the fee. The report says so ("Recording an event won't unblock it"); report it as a v1 limit, not a bug (ADR 0041 §3).
+**Coin-tracing blocks with no fix in v1:** a transaction that spends inputs that aren't yours (a coinjoin or other shared transaction), spends coins of several of your accounts, has more than one leaving event (two payments, or a payment and a deposit), pays two identical outputs (same value and script) that would get different lots, or spends everything to the fee. When no event names the transaction, the report says so ("Recording an event won't unblock it"). When an event does, it shows only a code: "Event N can't be traced: " followed by `shared`, `several_accounts`, `several_leaving_events`, `identical_outputs` or `fee_only` (#653). Either way, it's a v1 limit, not a bug (ADR 0041 §3).
 
 **Not in v1:** the income summary's rows don't name the payer or source; unrealized gains, or any value at today's price (holdings are shown "without a price"); setting an account's standing lot order, or switching an exchange account between FIFO and choosing lots, after it's created (#319); overriding a sale's Form 8949 box (#360, #301); clearing a block caused by a transaction a reorg removed (#359).
 

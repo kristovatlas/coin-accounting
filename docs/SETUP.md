@@ -20,7 +20,7 @@ The app is meant for a **single-user machine**. Other OS accounts on the same ma
 - **Bitcoin Core 31.1 or newer**, set up as in step 2.
 - **An encrypted volume** for the data directory (step 3).
 - **No other users** on the machine (see above).
-- **Swap and hibernation encrypted, or off** (THREAT_MODEL T-404): the app's memory, with your records and the RPC password, can be written there. macOS always encrypts swap, but the hibernation image is protected only with FileVault on: check with `fdesetup status` (or System Settings, Privacy & Security) and turn it on, or turn hibernation off (`sudo pmset -a hibernatemode 0`). On Linux, check with `swapon --show` and your distribution's settings: swap on an encrypted volume (as with full-disk encryption), or none, and hibernation the same.
+- **Swap and hibernation encrypted, or off** (THREAT_MODEL T-404): the app's memory, with your records and the RPC password, can be written there. macOS always encrypts swap, but the hibernation image is protected only with FileVault on: check with `fdesetup status` (or System Settings, Privacy & Security) and turn it on, or turn hibernation off (`sudo pmset -a hibernatemode 0`, then delete `/private/var/vm/sleepimage`). FileVault is the simpler choice. On Linux, check with `swapon --show` and your distribution's settings: swap on an encrypted volume (as with full-disk encryption), or none, and hibernation the same.
 
 ## 2. Bitcoin Core
 
@@ -58,6 +58,8 @@ Turning on an index on an existing node makes Core build it in the background, w
    rpcallowip=127.0.0.1
    rpcwhitelist=ro-client:getblockchaininfo,getnetworkinfo,getindexinfo,getblockcount,getbestblockhash,getblockhash,getblockheader,getblock,getrawtransaction,gettxout,gettxspendingprevout,scanblocks,getdescriptoractivity,getchaintips,deriveaddresses,getdescriptorinfo
    ```
+
+   Use a new username of its own, with just this one `rpcwhitelist` line. Core adds up repeated `rpcbind` and `rpcallowip` lines, so remove any others from `bitcoin.conf` (and from Core's command line) that would open RPC beyond `127.0.0.1`.
 
    `server=1` is needed only for Bitcoin-Qt; `bitcoind` serves RPC anyway. Use `127.0.0.1` in the app's `config.toml` too: `::1` works only if you also add `rpcbind=::1` and `rpcallowip=::1`.
 4. **Other RPC users.** Once any `rpcwhitelist` line exists, Core gives every *other* RPC user an empty whitelist, so they can call nothing (this can include `bitcoin-cli` using Core's cookie file). If you need them to keep full access, add `rpcwhitelistdefault=0`. The app's user keeps its own whitelist either way.
@@ -151,9 +153,11 @@ Mount the encrypted volume, start Bitcoin Core, then, **on Linux with `$XDG_RUNT
 make run DATA_DIR=<volume>/coinacct
 ```
 
-**On macOS, don't use that:** use the macOS command below.
+**On macOS, or Linux without `$XDG_RUNTIME_DIR`, don't use that:** use the launcher command below (on Linux, the one under Browser privacy), with `--no-browser` and a private window.
 
 You can set `COINACCT_DATA_DIR` in the environment instead of passing `DATA_DIR`. There is no default, so the app never saves the path. Your shell's history may: it is on plain disk, and the path reveals the volume. On macOS (and on Linux without `$XDG_RUNTIME_DIR`) the launch file sits in the data directory, so a normal browser window also records the volume path in its history (#116). There, start the app with `--no-browser` every time and open the launch file in a private window (below); `make run` can't pass that flag.
+
+**Your terminal.** Its scrollback holds the RPC password `rpcauth.py` printed and paths on the volume, and some terminals save it (macOS Terminal restores window contents; iTerm2 and tmux can log). Turn off restoring and logging for this work, and clear the scrollback once you no longer need it (Cmd-K in macOS Terminal; elsewhere `clear && printf '\e[3J'`).
 
 **Your shell's history.** To keep this command, the macOS one below and every other command with the volume's path (setup, launch, backups) out of it, do one of these:
 

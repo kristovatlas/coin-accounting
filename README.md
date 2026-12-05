@@ -6,7 +6,7 @@ It produces estimates and records, not tax advice.
 
 ## Getting started
 
-You need Bitcoin Core 31.1 or newer (unpruned, with three indexes and a read-only RPC user) and an encrypted volume for the app's data. [`docs/SETUP.md`](docs/SETUP.md) covers both, then installing (`make toolchain`, `make bootstrap`, `make frontend`) and running (`make run DATA_DIR=<folder on the volume>` on Linux; on macOS, the launcher command SETUP gives, with a private window). [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) walks through using the app.
+You need Bitcoin Core 31.1 or newer (unpruned, with three indexes and a read-only RPC user) and an encrypted volume for the app's data. [`docs/SETUP.md`](docs/SETUP.md) covers both, then installing (`make toolchain`, `make bootstrap`, `make frontend`) and running (`make run DATA_DIR=<folder on the volume>` on a Linux desktop with `$XDG_RUNTIME_DIR`; otherwise, and on macOS, the launcher command with `--no-browser` and a private window, as SETUP step 5 says). [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) walks through using the app.
 
 How a release is cut and tested: [`docs/RELEASE.md`](docs/RELEASE.md).
 
