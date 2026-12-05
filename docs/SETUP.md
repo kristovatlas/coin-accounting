@@ -20,7 +20,7 @@ The app is meant for a **single-user machine**. Other OS accounts on the same ma
 - **Bitcoin Core 31.1 or newer**, set up as in step 2.
 - **An encrypted volume** for the data directory (step 3).
 - **No other users** on the machine (see above).
-- **Swap and hibernation encrypted, or off** (THREAT_MODEL T-404): the app's memory, with your records and the RPC password, can be written there. macOS encrypts both by default. On Linux, check with `swapon --show` and your distribution's settings: swap on an encrypted volume (as with full-disk encryption), or none, and hibernation the same.
+- **Swap and hibernation encrypted, or off** (THREAT_MODEL T-404): the app's memory, with your records and the RPC password, can be written there. macOS always encrypts swap, but the hibernation image is protected only with FileVault on: check with `fdesetup status` (or System Settings, Privacy & Security) and turn it on, or turn hibernation off (`sudo pmset -a hibernatemode 0`). On Linux, check with `swapon --show` and your distribution's settings: swap on an encrypted volume (as with full-disk encryption), or none, and hibernation the same.
 
 ## 2. Bitcoin Core
 
@@ -114,7 +114,7 @@ password = "<password>"
 
 - `host` must be a **literal loopback address**: `127.0.0.1` or `::1` (see step 2 for `::1`). Names, even `localhost`, are refused.
 - `port` is Core's RPC port: 8332 on mainnet unless you changed it (`rpcport=`, or the tunnel's local port).
-- `user` and `password` are the ones from step 2. The password is the plain one `rpcauth.py` printed, not the hash. Type it, or pause any clipboard manager while you copy it (T-109).
+- `user` and `password` are the ones from step 2. The password is the plain one `rpcauth.py` printed, not the hash. Type it rather than copy it (T-109). If you do copy it, turn off any clipboard manager and clipboard sync (such as Universal Clipboard) first, and copy something else over it before turning them back on.
 - Any other key or section is an error, so a typo can't silently fall back to a default.
 
 The file must be a regular file (not a link), owned by you, on the same filesystem as the data directory, and readable by you only:
@@ -145,11 +145,13 @@ make frontend
 
 ## 5. Run the app
 
-Mount the encrypted volume, start Bitcoin Core, then:
+Mount the encrypted volume, start Bitcoin Core, then, **on Linux with `$XDG_RUNTIME_DIR`** (most desktops):
 
 ```
 make run DATA_DIR=<volume>/coinacct
 ```
+
+**On macOS, don't use that:** use the macOS command below.
 
 You can set `COINACCT_DATA_DIR` in the environment instead of passing `DATA_DIR`. There is no default, so the app never saves the path. Your shell's history may: it is on plain disk, and the path reveals the volume. On macOS (and on Linux without `$XDG_RUNTIME_DIR`) the launch file sits in the data directory, so a normal browser window also records the volume path in its history (#116). There, start the app with `--no-browser` every time and open the launch file in a private window (below); `make run` can't pass that flag.
 
@@ -214,10 +216,10 @@ Quit before you dismount the volume. If the volume disappears while the app runs
 Your events, tags, tracking starts and lot choices are typed in by hand, so back them up:
 
 1. Quit the app first, so the database is closed.
-2. Copy the whole data directory (`db.sqlite` and any `db.sqlite-wal` or `db.sqlite-shm` beside it, `config.toml`, `exports/`) to **another encrypted volume** only.
+2. Copy the whole data directory (`db.sqlite` and any `db.sqlite-wal` or `db.sqlite-shm` beside it, `config.toml`, `exports/`) to **another encrypted volume** only, keeping its modes (`cp -a` or `rsync -a`, not a Finder copy). After a restore, check `chmod 700` on the directory and `chmod 600` on `config.toml`; on macOS, start once with `--confirm-encrypted-volume` again (step 5).
 3. Never copy it to plain disk or to a cloud-synced folder.
 
-If the volume's container file is in a cloud-synced folder, dismount the volume before the sync runs, so the sync never copies a container that is changing.
+Keep the volume's container file out of cloud-synced folders: the provider would hold a copy to attack offline, and see when it changes. If it must be there, dismount the volume before the sync runs, so the sync never copies a container that is changing.
 
 ## Troubleshooting
 
