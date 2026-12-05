@@ -20,7 +20,7 @@ from coinacct.api.app import create_app
 from coinacct.api.session import Sessions
 from coinacct.domain.secret import Secret
 from coinacct.prices.fetch import FetchError, Proxy
-from coinacct.services import jobs, price_cache
+from coinacct.services import jobs, price_cache, price_jobs
 from coinacct.services import settings as settings_service
 from coinacct.services.jobs import JobWorker
 from coinacct.services.price_cache import PriceReader
@@ -388,6 +388,150 @@ def test_the_status_never_pairs_a_done_job_with_an_older_last_refresh(
     assert second["refresh_job"]["state"] == "done"
     assert second["last_refresh"]["batch"] == second["refresh_job"]["batch"]
     assert second["refresh_job"]["id"] == job
+
+
+def _job(world: World, job_id: int | str) -> Reply:
+    return call(world.app, "GET", f"/api/jobs/{job_id}", headers=world.auth)
+
+
+def _ended(world: World, job_id: int) -> Any:
+    wait_for(lambda: _job(world, job_id).json().get("state") not in ("queued", "running"))
+    reply = _job(world, job_id)
+    assert reply.status == 200
+    return reply.json()
+
+
+def test_the_job_route_needs_a_session_t104(world: World) -> None:
+    world.choose({"mode": "direct"})
+    world.cache.go.set()
+    job = world.refresh().json()["job"]
+    reply = call(world.app, "GET", f"/api/jobs/{job}")
+    assert reply.status == 401 and b"prices" not in reply.body
+    bad = call(world.app, "GET", f"/api/jobs/{job}", headers={"Authorization": "Bearer not-a-session"})
+    assert bad.status == 401
+
+
+@pytest.mark.parametrize("job_id", ["999", "0", "-1", "123456789012345678901234567890"])
+def test_an_unknown_job_is_a_404_that_never_repeats_the_id(world: World, job_id: str) -> None:
+    reply = _job(world, job_id)
+    assert (reply.status, reply.json()) == (404, {"error": "no such job"})
+    assert job_id.encode() not in reply.body
+
+
+@pytest.mark.parametrize("job_id", ["abc", "1.5", "1e3"])
+def test_a_job_id_that_isnt_a_whole_number_is_refused(world: World, job_id: str) -> None:
+    reply = _job(world, job_id)
+    assert (reply.status, reply.json()) == (422, {"error": "invalid request"})
+
+
+def test_a_chain_job_isnt_reported_as_a_price_job(world: World) -> None:
+    """The route reports price refresh jobs only; the tip poller's chain jobs have no SPA progress."""
+    sync = world.worker.submit("sync", lambda cancelled: None)
+    wait_for(lambda: (j := world.worker.job(sync)) is not None and j.state is jobs.State.DONE)
+    assert (_job(world, sync).status, _job(world, sync).json()) == (404, {"error": "no such job"})
+
+
+def test_the_job_route_reports_each_state_arch3(world: World) -> None:
+    """queued (behind a chain sync), running, then done with its batch: the SPA polls this route for
+    the job id the refresh route returned (architecture §3)."""
+    world.choose({"mode": "direct"})
+    block = threading.Event()
+    world.worker.submit("sync", lambda cancelled: block.wait(5))
+    try:
+        job = world.refresh().json()["job"]
+        assert _job(world, job).json() == {
+            "id": job,
+            "name": "prices",
+            "state": "queued",
+            "error": None,
+            "batch": None,
+        }
+    finally:
+        block.set()
+    assert world.cache.started.wait(5)
+    assert _job(world, job).json()["state"] == "running"
+    world.cache.go.set()
+    assert _ended(world, job) == {"id": job, "name": "prices", "state": "done", "error": None, "batch": 1}
+
+
+def test_the_job_route_reports_a_failure_with_its_fixed_message_only_t403(world: World) -> None:
+    def fail(cancelled: threading.Event) -> int | None:
+        raise OSError("/home/someone/secret/path.db is unreadable")  # never shown
+
+    world.choose({"mode": "direct"})
+    world.cache.then = fail
+    world.cache.go.set()
+    job = world.refresh().json()["job"]
+    out = _ended(world, job)
+    assert out == {"id": job, "name": "prices", "state": "failed", "error": price_jobs.FAILED, "batch": None}
+    assert "/home" not in str(out)
+
+
+def test_the_job_route_reports_a_cancelled_refresh(world: World) -> None:
+    world.choose({"mode": "direct"})
+    world.cache.then = lambda cancelled: None
+    job = world.refresh().json()["job"]
+    assert world.cache.started.wait(5)
+    world.worker.cancel(job)
+    world.cache.go.set()
+    assert _ended(world, job) == {
+        "id": job,
+        "name": "prices",
+        "state": "cancelled",
+        "error": None,
+        "batch": None,
+    }
+
+
+def test_a_superseded_jobs_outcome_is_still_readable(world: World) -> None:
+    """A client polling a refresh that a later one has followed still learns how its own ended; the
+    status route reports the latest."""
+    world.choose({"mode": "direct"})
+    world.cache.go.set()
+    batches = iter([1, 2])
+    world.cache.then = lambda cancelled: next(batches)
+    first = world.refresh().json()["job"]
+    assert _ended(world, first)["batch"] == 1
+    second = world.refresh().json()["job"]
+    assert _ended(world, second)["batch"] == 2
+    assert _job(world, first).json() == {
+        "id": first,
+        "name": "prices",
+        "state": "done",
+        "error": None,
+        "batch": 1,
+    }
+    assert world.job()["id"] == second
+
+
+def test_only_the_last_kept_refresh_jobs_are_reported(world: World) -> None:
+    world.choose({"mode": "direct"})
+    world.cache.go.set()
+    ids = []
+    for _ in range(price_jobs.KEPT + 1):
+        ids.append(world.refresh().json()["job"])
+        assert _ended(world, ids[-1])["state"] == "done"
+    assert (_job(world, ids[0]).status, _job(world, ids[0]).json()) == (404, {"error": "no such job"})
+    assert all(_job(world, i).json()["state"] == "done" for i in ids[1:])
+
+
+def test_a_damaged_batch_never_hides_the_jobs_outcome_t408(world: World) -> None:
+    """The status route refuses a damaged batch (T-408); the job's own route, read from memory, still
+    reports how the refresh ended, so the view stops polling and shows it."""
+    world.choose({"mode": "direct"})
+    world.cache.then = lambda cancelled: _store_batch(world.db)
+    world.cache.go.set()
+    job = world.refresh().json()["job"]
+    assert _ended(world, job)["state"] == "done"
+    world.db.execute("DROP TRIGGER price_batch_is_append_only_update")  # damage that bypasses the module
+    world.db.execute("UPDATE price_batch SET flags = '{}'")
+    status = call(world.app, "GET", "/api/prices/status", headers=world.auth)
+    assert status.status == 422 and "backup" in status.json()["error"]
+    reply = _job(world, job)
+    assert (reply.status, reply.json()) == (
+        200,
+        {"id": job, "name": "prices", "state": "done", "error": None, "batch": 1},
+    )
 
 
 class FakeCache:

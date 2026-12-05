@@ -14,7 +14,8 @@ T-301, T-303, T-304).
 - **An import** (`PriceCache.import_csv`) parses the user's file (`prices.csv_import`), refuses it
   whole on any bad row, and stores it with the file's SHA-256 (T-303).
 - The clock is the caller's: `now` gives the batch's moment, and its UTC date bounds which days are
-  complete.
+  complete. `PriceReader.stale_today` uses its own `now` to say whether the reference rate is stale as
+  of today, by the rule a refresh applies (`services.prices.usd_stale`), not as of the last refresh.
 
 Refusals are `ImportRefused` with a fixed message: the parsers' and storage's own messages never
 repeat a value, and a stored-data refusal names its remedy (T-408).
@@ -125,8 +126,16 @@ class PriceReader:
     """The cached prices and the last refresh, read from a reader connection (architecture §3), for
     the API's price routes."""
 
-    def __init__(self, open_reader: Callable[[], Connection]) -> None:
+    def __init__(
+        self, open_reader: Callable[[], Connection], now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    ) -> None:
         self._open_reader = open_reader
+        self._now = now
+
+    def stale_today(self, through: date | None) -> bool:
+        """Whether the reference rate's last priced day `through` is stale as of today's UTC date, by
+        the rule a refresh applies to the day it runs (`services.prices.usd_stale`)."""
+        return price_service.usd_stale(through, _moment(self._now).astimezone(UTC).date())
 
     def prices(self, currency: str) -> list[store.Price]:
         """Every cached price in `currency`, by day; each names the batch that wrote it."""

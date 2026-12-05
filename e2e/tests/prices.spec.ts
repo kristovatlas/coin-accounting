@@ -54,12 +54,15 @@ test("the first run asks how to reach the price sources; a failed refresh stores
     await expect(prices.locator("#prices-refresh")).toBeEnabled();
     await prices.locator("#prices-refresh").click();
     const job = prices.locator("#price-refresh-job");
+    // The view polls the job's own route (GET /api/jobs/<id>, architecture §3) until it ends.
     await expect(job).toHaveAttribute("data-state", "failed", { timeout: 60_000 });
     await expect(job).toContainText("A price source couldn't be used: www.bitstamp.net:");
     await expect(job).toContainText("Nothing was stored, and the cached prices are unchanged");
     await expect(job).not.toContainText(String(port)); // the message never repeats the setting
     await expect(prices.locator("#prices-none")).toBeVisible();
     await expect(prices.locator("#prices-refresh")).toBeEnabled(); // it can be tried again
+    await expect(prices.locator("#price-refresh-wait")).toHaveCount(0); // polling has stopped
+    await expect(prices.locator("#price-proxy-running-note")).toHaveCount(0); // the choice wasn't changed
 
     // Change the choice to direct, and see it saved (but don't refresh: that would reach the internet).
     await prices.locator("#price-proxy-change").click();
@@ -69,6 +72,9 @@ test("the first run asks how to reach the price sources; a failed refresh stores
     await page.reload();
     await expect(page.locator("#prices #price-proxy")).toContainText("Directly");
     await expect(page.locator("#prices #prices-none")).toBeVisible();
+    // On load, the view shows the latest refresh job this run from the status route, already ended.
+    await expect(page.locator("#prices #price-refresh-job")).toHaveAttribute("data-state", "failed");
+    await expect(page.locator("#prices #price-refresh-wait")).toHaveCount(0);
 
     expect(await violations()).toEqual([]);
   } finally {

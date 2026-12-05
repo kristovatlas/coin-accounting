@@ -87,12 +87,19 @@ def _refresh(proxy: Proxy | None, stop: Callable[[], bool], complete_before: dat
     for currency, series in (("USD", usd), *display.items()):
         gaps[currency], outliers[currency] = check(series)
     through = reference[-1].day if reference else None
-    stale = through is None or complete_before - through > STALE_USD
+    stale = usd_stale(through, complete_before)
     inner, reference_outliers = check(reference)
     reference_gaps = _covering(inner, reference, FIRST_DAY, complete_before - timedelta(days=1))
     return Refreshed(
         usd, flagged, reference_gaps, reference_outliers, display, gaps, outliers, hashes, through, stale
     )
+
+
+def usd_stale(through: date | None, complete_before: date) -> bool:
+    """Whether the reference rate's last priced day `through` is stale against `complete_before`, the
+    first incomplete day (a refresh's UTC date, or today's for the status route): more than STALE_USD
+    before it, or no day at all."""
+    return through is None or complete_before - through > STALE_USD
 
 
 def _covering(inner: list[Gap], series: Sequence[DailyPrice], first: date, last: date) -> list[Gap]:

@@ -81,8 +81,10 @@ Routes:
 - Prices (bearer; PLAN §6, ADR 0039), through `services.price_cache.PriceReader`, from the cache only
   (no download): `GET /api/prices?currency=USD|EUR|GBP`, every cached price in that currency by day,
   each with its method, source and the batch that wrote it; `GET /api/prices/status`, the last
-  refresh (when, the reference rate's last day and staleness, each source's SHA-256, how many review
-  flags of each kind) and the reference rate's last day any refresh priced (`reference_through`;
+  refresh (when, the reference rate's last day, its staleness as the refresh found it (`usd_stale`)
+  and as of today's UTC date by the same rule (`usd_stale_today`, from the reader's clock), each
+  source's SHA-256, how many review flags of each kind) and the reference rate's last day any refresh
+  priced (`reference_through`;
   later days may be Bitstamp's fill, ADR 0039), and the latest refresh job this run (`refresh_job`:
   its id, state, a failure's fixed message and the batch it stored). A damaged price is a 422 with
   the backup remedy, a busy DB 503, any other
@@ -91,7 +93,12 @@ Routes:
   job id; refused with a fixed message as a 409 while the user hasn't chosen how to reach the sources
   or while a refresh is queued or running, and as a 503 before the job worker runs ("not ready") or
   once shutdown has begun; a damaged stored choice is the 422 T-408 refusal with its remedy, and a
-  busy DB a 503 (ADR 0039: only when the user asks).
+  busy DB a 503 (ADR 0039: only when the user asks). `GET /api/jobs/{id}` (architecture §3: the SPA
+  polls its job) reports one of the last `price_jobs.KEPT` price refresh jobs this run, from memory
+  only, so a DB refusal never hides it: `{"id", "name": "prices", "state":
+  queued|running|done|failed|cancelled, "error": a failure's fixed message or null, "batch": the
+  stored batch or null}`; any other id (an older refresh, a chain job, which the tip poller runs with
+  no progress to show, or none) is a 404 `{"error": "no such job"}`, which never repeats the id.
 - History (bearer; PLAN §3), through `services.history.History`, from the chain cache only, as of the
   last finished sync (`as_of`; each address's `scanned_to` says how far its own history is scanned):
   - `GET /api/addresses[?tax_account_id=N]`: every address, with its owner, balance, UTXO count and
@@ -1682,6 +1689,7 @@ def _price_routes(
                 "at": last.at.isoformat(),
                 "usd_through": None if last.usd_through is None else last.usd_through.isoformat(),
                 "usd_stale": last.usd_stale,
+                "usd_stale_today": reader.stale_today(last.usd_through),
                 "hashes": dict(sorted(last.hashes.items())),
                 "flags": {k: _flag_count(v) for k, v in sorted(last.flags.items())},
             }
@@ -1703,6 +1711,22 @@ def _price_routes(
         except price_jobs.RefreshRefused as e:  # a fixed message (T-403)
             return JSONResponse({"error": str(e)}, status_code=e.status)
         return JSONResponse({"job": job_id}, status_code=202)
+
+    @app.get("/api/jobs/{job_id}", dependencies=authenticated)
+    def read_job(job_id: int) -> Response:
+        # From memory only: a DB refusal on the status route never hides how a job ended.
+        job = refresher.outcome(job_id)
+        if job is None:
+            return JSONResponse({"error": "no such job"}, status_code=404)  # fixed: never the id
+        return JSONResponse(
+            {
+                "id": job.id,
+                "name": price_jobs.JOB_NAME,
+                "state": job.state,
+                "error": job.error,
+                "batch": job.batch,
+            }
+        )
 
 
 def _flag_count(value: object) -> int:

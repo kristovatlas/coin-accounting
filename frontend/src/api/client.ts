@@ -821,7 +821,8 @@ export type PriceStatus = {
     batch: number;
     at: string;
     usd_through: string | null;
-    usd_stale: boolean;
+    usd_stale: boolean; // as the refresh found it, when it ran
+    usd_stale_today: boolean; // by the same rule, as of today's UTC date
     hashes: Record<string, string>;
     flags: Record<string, number>;
   } | null;
@@ -834,3 +835,6 @@ export const setPriceProxy = (session: string, proxy: PriceProxy) =>
   call<{ price_proxy: PriceProxy }>(session, "POST", "/api/settings/price-proxy", proxy);
 export const getPriceStatus = (session: string) => call<PriceStatus>(session, "GET", "/api/prices/status");
 export const refreshPrices = (session: string) => call<{ job: number }>(session, "POST", "/api/prices/refresh", {});
+/** One of the last price refresh jobs this run (architecture §3: the SPA polls its job); a 404 for any other id. */
+export type JobStatus = RefreshJob & { name: string };
+export const getJob = (session: string, id: number) => call<JobStatus>(session, "GET", `/api/jobs/${id}`);

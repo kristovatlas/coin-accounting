@@ -1,7 +1,9 @@
 // Prices (PLAN §6, ADR 0039): how a refresh reaches the price sources (the first-run choice, direct or a
 // local SOCKS5 proxy such as Tor, T-302), the Refresh button, and the latest refresh. Prices are fetched
 // only when the user clicks Refresh, and the requests are the same for every user (T-301). A refresh runs
-// as a job on the app's job worker; this view polls its status while it runs. Online, chain updates wait
+// as a job on the app's job worker; this view polls that job (`GET /api/jobs/<id>`, architecture §3) while
+// it is queued or running, then reads the status once for the new summary, so a status read the DB refuses
+// (T-408) never hides how the job ended or keeps the view polling. Online, chain updates wait
 // behind it on that worker, so the view says so while it runs (services/price_jobs.py). The settings and
 // the status load separately, so one failing never hides the other; a damaged or unreadable choice shows
 // the form to choose again (T-408). The attribution is always
@@ -10,17 +12,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
+  getJob,
   getPriceStatus,
   getSettings,
   type PriceProxy,
   type PriceStatus,
+  type RefreshJob,
   refreshPrices,
   setPriceProxy,
 } from "../api/client";
 
 const POLL_MS = 1000;
-// After this many status reads fail in a row, stop waiting to see an accepted refresh's job: Refresh is
-// enabled again (the server refuses with a 409 if one is really queued or running).
+// After this many reads of the job fail in a row, stop polling it: Refresh is enabled again (the server
+// refuses with a 409 if one is really queued or running).
 const MAX_MISSES = 3;
 const DIGITS = /^[0-9]{1,5}$/;
 
@@ -35,6 +39,16 @@ const FLAG_NAMES: Record<string, string> = {
   outliers: "jumps in a currency's series",
 };
 
+function ongoing(job: RefreshJob | null): boolean {
+  return job !== null && (job.state === "queued" || job.state === "running");
+}
+
+/** The job a status read names replaces the one shown only if it is newer (ids only grow): the job's own
+ * route is what says how the shown one is doing. */
+function adopt(current: RefreshJob | null, named: RefreshJob | null): RefreshJob | null {
+  return named !== null && (current === null || named.id > current.id) ? named : current;
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : "Something went wrong.";
 }
@@ -42,7 +56,7 @@ function message(error: unknown): string {
 function describe(proxy: PriceProxy): string {
   return proxy.mode === "direct"
     ? "Directly: the price sources see your IP address."
-    : `Through the SOCKS5 proxy at ${proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host}:${proxy.port}: the price sources see the proxy's exit (for Tor, a Tor exit), not this machine.`;
+    : `Through the SOCKS5 proxy at ${proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host}:${proxy.port}: if that is your own Tor (or other proxy), the price sources see its exit (for Tor, a Tor exit), not this machine. The app trusts whatever listens on that port on this machine.`;
 }
 
 /** The first-run choice, and the form to change it later. */
@@ -123,10 +137,12 @@ export function Prices({ session }: { session: string }) {
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [status, setStatus] = useState<PriceStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
-  const [awaiting, setAwaiting] = useState<number | null>(null); // a refresh accepted, its job not yet seen
-  const [misses, setMisses] = useState(0); // status reads failed in a row
+  const [job, setJob] = useState<RefreshJob | null>(null); // the refresh shown: polled while it runs
+  const [misses, setMisses] = useState(0); // reads of the job failed in a row
+  const [jobError, setJobError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const [changing, setChanging] = useState(false);
+  const [changedDuringRun, setChangedDuringRun] = useState(false); // a new choice saved while one ran
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const settingsSeq = useRef(0);
@@ -140,12 +156,9 @@ export function Prices({ session }: { session: string }) {
       if (mine !== statusSeq.current) return;
       setStatus(p);
       setStatusError(null);
-      setMisses(0);
+      setJob((current) => adopt(current, p.refresh_job)); // on first load, or another client's newer refresh
     } catch (e) {
-      if (mine === statusSeq.current) {
-        setStatusError(message(e));
-        setMisses((m) => m + 1);
-      }
+      if (mine === statusSeq.current) setStatusError(message(e));
     }
   }, [session]);
 
@@ -166,32 +179,41 @@ export function Prices({ session }: { session: string }) {
     void Promise.allSettled([readSettings(), readStatus()]);
   }, [readSettings, readStatus]);
 
-  const job = status?.refresh_job ?? null;
+  const running = ongoing(job) && misses < MAX_MISSES;
+  const jobId = job?.id ?? null;
 
-  // Stop waiting on an accepted refresh once a status read shows its job, or a later one (job ids only
-  // grow, so another client's newer refresh counts), or once reads keep failing. From then on, whether a
-  // refresh runs comes from the job's state alone.
   useEffect(() => {
-    if (awaiting === null) return;
-    if ((job !== null && job.id >= awaiting) || misses >= MAX_MISSES) setAwaiting(null);
-  }, [awaiting, job, misses]);
+    if (!running) setChangedDuringRun(false);
+  }, [running]);
 
-  const running = (job !== null && (job.state === "queued" || job.state === "running")) || awaiting !== null;
-
-  // While a refresh is queued or running, poll its status; each poll, failed or not, arms the next.
+  // While the refresh is queued or running, poll its job; each poll, failed or not, arms the next. Once it
+  // has ended, read the status once for the new summary, and stop.
   useEffect(() => {
-    if (!running) return;
+    if (!running || jobId === null) return;
     let live = true;
     const timer = window.setTimeout(() => {
-      void readStatus().finally(() => {
-        if (live) setTick((t) => t + 1);
-      });
+      void getJob(session, jobId)
+        .then((reply) => {
+          if (!live) return;
+          setJob((current) => (current !== null && current.id === reply.id ? reply : current));
+          setMisses(0);
+          setJobError(null);
+          if (!ongoing(reply)) void readStatus();
+        })
+        .catch((e: unknown) => {
+          if (!live) return;
+          setMisses((m) => m + 1);
+          setJobError(message(e));
+        })
+        .finally(() => {
+          if (live) setTick((t) => t + 1);
+        });
     }, POLL_MS);
     return () => {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [running, tick, readStatus]);
+  }, [running, jobId, tick, session, readStatus]);
 
   async function onSave(choice: PriceProxy) {
     setBusy(true);
@@ -203,6 +225,7 @@ export function Prices({ session }: { session: string }) {
       setProxyProblem(null);
       setSettingsError(null);
       setChanging(false);
+      if (running && job?.state === "running") setChangedDuringRun(true); // a queued one reads the new choice
     } catch (e) {
       setError(message(e));
     } finally {
@@ -216,11 +239,13 @@ export function Prices({ session }: { session: string }) {
     try {
       const reply = await refreshPrices(session);
       setMisses(0);
-      setAwaiting(reply.job);
+      setJobError(null);
+      setChangedDuringRun(false);
+      setJob({ id: reply.job, state: "queued", error: null, batch: null });
     } catch (e) {
-      setError(message(e)); // a 409 may mean one started elsewhere: the status read below shows it
-    } finally {
+      setError(message(e)); // a 409 may mean one started elsewhere: the status read shows it
       await readStatus();
+    } finally {
       setBusy(false);
     }
   }
@@ -252,7 +277,8 @@ export function Prices({ session }: { session: string }) {
           </button>
         </p>
       )}
-      {job?.state === "running" && proxy && ( // a queued refresh reads the choice when it starts (T-302)
+      {job?.state === "running" && running && proxy && (changing || changedDuringRun) && (
+        // only once the user changes the choice mid-run; a queued refresh reads it when it starts (T-302)
         <p id="price-proxy-running-note">
           The running refresh keeps the route it started with; the next one uses the new choice.
         </p>
@@ -277,6 +303,12 @@ export function Prices({ session }: { session: string }) {
           {job.state === "failed" && (job.error ?? "The refresh failed; nothing was stored.")}
         </p>
       )}
+      {ongoing(job) && !running && (
+        <p id="price-refresh-job-error">
+          The refresh's progress can't be read{jobError ? `: ${jobError}` : "."} Refresh is available again; the app
+          refuses it if one is still running.
+        </p>
+      )}
       {running && (
         <p id="price-refresh-wait">
           Chain updates wait while prices refresh; reports of traced wallets may block until it finishes.
@@ -291,11 +323,12 @@ export function Prices({ session }: { session: string }) {
         <dl id="prices-last">
           <dt>When (UTC)</dt>
           <dd id="prices-last-at">{last.at}</dd>
-          <dt>Reference rate's last day</dt>
-          <dd id="prices-usd-through">{last.usd_through ?? "none"}</dd>
-          <dt>Up to date</dt>
-          <dd id="prices-stale">
-            {last.usd_stale ? "No: the reference rate's last day is more than a week old. Review before relying on it." : "Yes"}
+          <dt>USD prices current as of today</dt>
+          <dd id="prices-stale" data-stale={last.usd_stale_today ? "yes" : "no"}>
+            {last.usd_stale_today
+              ? "No: the reference rate's last day is more than a week before today (UTC). Refresh, and review before relying on it."
+              : "Yes"}{" "}
+            <span id="prices-usd-through">(reference rate through {last.usd_through ?? "none"})</span>
           </dd>
           <dt>To review</dt>
           <dd>

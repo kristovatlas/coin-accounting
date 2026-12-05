@@ -19,8 +19,10 @@ T-302, T-304, T-403, T-408).
   until it has finished and the next pass has run (ADR 0041 §5). The Prices view says so while a
   refresh is queued or running. Whether a refresh should get a worker of its own is the owner's call;
   until then, the scheduling stays as §3 states it.
-- **Its outcome is kept in memory** for the status route, this run only: queued, running, done (with
-  the batch's id), failed (with a fixed message) or cancelled. The worker keeps only an error's class
+- **Its outcome is kept in memory** for the job and status routes, this run only: queued, running,
+  done (with the batch's id), failed (with a fixed message) or cancelled. The last `KEPT` refresh jobs
+  are kept by id, not just the latest, so a client polling a job that another refresh has since
+  followed still learns how it ended (`outcome`). The worker keeps only an error's class
   name, so the job records the message itself: a refusal's own fixed message (`ImportRefused`, whose
   stored-data refusals name their remedy, T-408), a download failure's (`FetchError`: its message is
   composed of fixed text, the F3 host and an exception's class name, never a user value; one that
@@ -42,9 +44,10 @@ from coinacct.prices.fetch import HOSTS, FetchError, Proxy
 from coinacct.services.imports import Busy, ImportRefused
 from coinacct.services.jobs import JobWorker, State
 
-__all__ = ["JOB_NAME", "Outcome", "PriceRefresh", "RefreshRefused"]
+__all__ = ["JOB_NAME", "KEPT", "Outcome", "PriceRefresh", "RefreshRefused"]
 
 JOB_NAME: Final = "prices"
+KEPT: Final = 16  # how many refresh jobs' outcomes are kept, by id: the newest
 
 NOT_CHOSEN: Final = "Choose how to reach the price sources first"
 ALREADY: Final = "A price refresh is already queued or running"
@@ -82,8 +85,7 @@ class Cache(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    """The latest refresh job this run: its id, state, the fixed message of a failure, the batch it
-    stored."""
+    """A refresh job this run: its id, state, the fixed message of a failure, the batch it stored."""
 
     id: int
     state: Literal["queued", "running", "done", "failed", "cancelled"]
@@ -106,7 +108,7 @@ def failure_message(error: BaseException) -> str:
 
 
 class PriceRefresh:
-    """Starts price refreshes on the job worker and remembers the latest's outcome."""
+    """Starts price refreshes on the job worker and remembers the outcomes of the last `KEPT`."""
 
     def __init__(
         self,
@@ -121,7 +123,8 @@ class PriceRefresh:
         self._lock = threading.Lock()
         self._worker: JobWorker | None = None
         self._latest: int | None = None
-        self._finished: dict[int, Outcome] = {}
+        self._kept: list[int] = []  # the last KEPT refresh jobs' ids, oldest first
+        self._finished: dict[int, Outcome] = {}  # the outcomes they recorded
 
     def attach(self, worker: JobWorker | None) -> None:
         """The started job worker, once the launcher has started it (§3)."""
@@ -157,7 +160,10 @@ class PriceRefresh:
                 raise RefreshRefused(STOPPING, 503) from None
             ids.append(job_id)
             self._latest = job_id
-            self._finished.clear()  # only the latest is reported
+            self._kept.append(job_id)
+            for old in self._kept[:-KEPT]:  # only the newest KEPT are reported
+                self._finished.pop(old, None)
+            del self._kept[:-KEPT]
             return job_id
 
     def latest(self) -> Outcome | None:
@@ -166,6 +172,14 @@ class PriceRefresh:
             if self._latest is None or self._worker is None:
                 return None
             return self._state(self._worker, self._latest)
+
+    def outcome(self, job_id: int) -> Outcome | None:
+        """Refresh job `job_id`, if it is one of the last `KEPT` this run; None otherwise (another
+        kind of job, an older refresh, or no such job)."""
+        with self._lock:
+            if job_id not in self._kept or self._worker is None:
+                return None
+            return self._state(self._worker, job_id)
 
     def _state(self, worker: JobWorker, job_id: int) -> Outcome:
         finished = self._finished.get(job_id)
@@ -206,5 +220,5 @@ class PriceRefresh:
     ) -> None:
         with self._lock:  # `start` holds it until the id is in `ids`
             job_id = ids[0]
-            if self._latest == job_id:
+            if job_id in self._kept:
                 self._finished[job_id] = Outcome(job_id, state, error, batch)
