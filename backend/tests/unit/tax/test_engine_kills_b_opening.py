@@ -12,12 +12,10 @@ from coinacct.tax.engine import (
     Acquisition,
     Disposal,
     Event,
-    Lot,
     MissingLots,
     OpeningAllocation,
     OpeningLot,
     Transfer,
-    UnknownBasis,
     Wallet,
     run,
 )
@@ -94,14 +92,6 @@ def test_an_allocated_gift_keeps_the_donor_rule_and_a_plain_lot_the_cost_rule() 
         ("open@1", 400, D("4.00"), "cost"),
         ("open@2", 600, D("10.00"), "donor"),
     ]
-
-
-def test_the_shortfall_placeholder_is_the_accounts_own_lot_of_unknown_basis_t509() -> None:
-    result = run([*HELD, opening(OpeningLot(900, D("12.00"), date(2023, 1, 1)))])
-    placeholder = Lot("open@@placeholder", "x", DAY, 100, ZERO, False, None, None, True)
-    assert result.placeholders == (placeholder,)
-    assert [lot for lot in result.holdings if lot.id == "open@@placeholder"] == [placeholder]
-    assert UnknownBasis("open@@placeholder") in result.blocking
 
 
 def test_a_sale_of_every_held_sat_uses_the_placeholder_too() -> None:

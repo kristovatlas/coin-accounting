@@ -160,8 +160,9 @@ def test_a_tracking_start_within_the_second_it_is_entered_in_is_accepted(
     conn: sqlite3.Connection, accounts: tuple[int, int]
 ) -> None:
     wallet, _ = accounts
-    tr.set_tracking_start(conn, wallet, datetime(2026, 10, 14, 12, 0, 0, 500_000, tzinfo=UTC), at=AT)
-    assert tr.tracking_start(conn, wallet) is not None
+    start = datetime(2026, 10, 14, 12, 0, 0, 500_000, tzinfo=UTC)  # half a second after AT
+    tr.set_tracking_start(conn, wallet, start, at=AT)
+    assert tr.tracking_start(conn, wallet) == tr.TrackingStart(start, datetime.fromisoformat(AT))
 
 
 def test_only_a_self_custody_account_has_a_tracking_start(
