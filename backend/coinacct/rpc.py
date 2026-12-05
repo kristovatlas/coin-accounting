@@ -22,6 +22,7 @@ import http.client
 import ipaddress
 import itertools
 import json
+import math
 import threading
 from collections.abc import Sequence
 from decimal import Decimal
@@ -124,10 +125,11 @@ class RpcClient:
         require_loopback(host)
         if not 1 <= port <= 65535:
             raise ValueError("the RPC port must be from 1 to 65535")
-        if max_concurrency < 1 or max_response_bytes < 1 or timeout <= 0:
+        if max_concurrency < 1 or max_response_bytes < 1:
             raise ValueError("limits must be positive")
-        if scan_timeout is not None and scan_timeout <= 0:
-            raise ValueError("limits must be positive")
+        # Written so NaN fails too; an infinite timeout would wait forever (T-212).
+        if not 0 < timeout < math.inf or (scan_timeout is not None and not 0 < scan_timeout < math.inf):
+            raise ValueError("timeouts must be positive and finite")
         self._host, self._port, self._timeout = host, port, timeout
         self._scan_timeout = timeout if scan_timeout is None else scan_timeout
         self._max_response_bytes = max_response_bytes

@@ -7,10 +7,11 @@ behaviour (whitelist refusal, auth, real replies) is tested on regtest in tests/
 from __future__ import annotations
 
 import base64
+import http.client
 import json
+import math
 import socket
 import threading
-import time
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
@@ -20,6 +21,7 @@ import pytest
 from coinacct.domain.secret import Secret
 from coinacct.rpc import (
     ALLOWED_METHODS,
+    DEFAULT_TIMEOUT,
     RpcAuthError,
     RpcCallError,
     RpcClient,
@@ -28,7 +30,7 @@ from coinacct.rpc import (
     RpcResponseTooLargeError,
     RpcTransportError,
 )
-from tests.stub_http import Reply, jsonrpc_result, serve
+from tests.stub_http import ConnectionRecorder, Reply, jsonrpc_result, serve
 
 PASSWORD = "stub-password-value"
 PARAM = "wpkh(tpubSECRETPARAM)"
@@ -187,34 +189,48 @@ def test_an_unreachable_node_is_a_transport_error() -> None:
         client(port).call("getblockcount")
 
 
-def test_only_a_scanblocks_start_waits_for_the_scan_timeout() -> None:
-    # A node that takes 0.5 s to answer: past the 0.2 s timeout, inside the 5 s scan timeout.
-    def slow(body: Any) -> Reply:
-        time.sleep(0.5)
-        return jsonrpc_result({"completed": True})
-
-    with serve(slow) as stub:
-        c = RpcClient("127.0.0.1", stub.port, "ro-client", Secret(PASSWORD), timeout=0.2, scan_timeout=5)
-        assert c.call("scanblocks", ["start", [PARAM], 0, 9]) == {"completed": True}
-        others: list[tuple[str, list[Any]]] = [
-            ("getdescriptoractivity", [["00" * 32], [PARAM], False]),
-            ("scanblocks", ["status"]),
-            ("scanblocks", ["abort"]),
-        ]
-        for method, params in others:
-            with pytest.raises(RpcTransportError, match="TimeoutError"):
-                c.call(method, params)
-        # Without a scan timeout, a scan has the client's timeout too.
-        with pytest.raises(RpcTransportError, match="TimeoutError"):
-            RpcClient("127.0.0.1", stub.port, "ro-client", Secret(PASSWORD), timeout=0.2).call(
-                "scanblocks", ["start", [PARAM], 0, 9]
-            )
+@pytest.fixture
+def connections(monkeypatch: pytest.MonkeyPatch) -> ConnectionRecorder:
+    recorder = ConnectionRecorder()
+    monkeypatch.setattr(http.client, "HTTPConnection", recorder)
+    return recorder
 
 
-@pytest.mark.parametrize("scan_timeout", [0, -1.0])
-def test_a_scan_timeout_must_be_positive(scan_timeout: float) -> None:
-    with pytest.raises(ValueError, match="positive"):
-        RpcClient("127.0.0.1", 8332, "u", Secret("p"), scan_timeout=scan_timeout)
+def test_only_a_scanblocks_start_gets_the_scan_timeout(connections: ConnectionRecorder) -> None:
+    c = RpcClient("127.0.0.1", 8332, "ro-client", Secret(PASSWORD), timeout=7.0, scan_timeout=900.0)
+    assert c.call("scanblocks", ["start", [PARAM], 0, 9]) == {"completed": True}
+    c.call("scanblocks", ["status"])
+    c.call("scanblocks", ["abort"])
+    c.call("getdescriptoractivity", [["00" * 32], [PARAM], False])
+    c.call("getblockcount")
+    assert connections.calls == [
+        ("scanblocks", "start", 900.0),
+        ("scanblocks", "status", 7.0),
+        ("scanblocks", "abort", 7.0),
+        ("getdescriptoractivity", ["00" * 32], 7.0),
+        ("getblockcount", None, 7.0),
+    ]
+
+
+def test_without_a_scan_timeout_a_scan_gets_the_client_timeout(connections: ConnectionRecorder) -> None:
+    RpcClient("127.0.0.1", 8332, "ro-client", Secret(PASSWORD), timeout=7.0).call(
+        "scanblocks", ["start", [PARAM], 0, 9]
+    )
+    RpcClient("127.0.0.1", 8332, "ro-client", Secret(PASSWORD)).call("scanblocks", ["start", [PARAM], 0, 9])
+    assert connections.calls == [("scanblocks", "start", 7.0), ("scanblocks", "start", DEFAULT_TIMEOUT)]
+
+
+@pytest.mark.parametrize("value", [0, -1.0, math.nan, math.inf, -math.inf])
+def test_a_scan_timeout_must_be_positive_and_finite(value: float) -> None:
+    # An infinite socket timeout waits forever, which T-212 forbids; NaN compares false to anything.
+    with pytest.raises(ValueError, match="positive and finite"):
+        RpcClient("127.0.0.1", 8332, "u", Secret("p"), scan_timeout=value)
+
+
+@pytest.mark.parametrize("value", [0, -1.0, math.nan, math.inf, -math.inf])
+def test_a_timeout_must_be_positive_and_finite(value: float) -> None:
+    with pytest.raises(ValueError, match="positive and finite"):
+        RpcClient("127.0.0.1", 8332, "u", Secret("p"), timeout=value)
 
 
 def test_non_json_parameters_are_refused_before_sending() -> None:

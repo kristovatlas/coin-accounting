@@ -72,8 +72,8 @@ from coinacct.storage.db import Connection, transaction
 
 FILTER_INDEX: Final = "basic block filter index"
 # PLAN §1, sized by M1's mainnet perf check (the owner's, 2026-12-04): `scanblocks` reads about one
-# block per disk seek, 8-10 ms a block on a hard drive whatever the scripts, so a range of 10,000
-# blocks takes about 70 s there (50,000 took 380-520 s, past the client's default 120 s timeout).
+# block per disk seek, 7-10 ms a block on a hard drive whatever the scripts, so a range of 10,000
+# blocks takes about 70 s there (50,000 took 376-412 s, past the client's default 120 s timeout).
 RANGE_BLOCKS: Final = 10_000
 # How long the chain jobs' client waits for one `scanblocks start` (`rpc.RpcClient`'s `scan_timeout`);
 # every other call keeps the default 120 s. 15 minutes: over ten times M1's 70 s per range, for a
