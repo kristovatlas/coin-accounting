@@ -174,6 +174,8 @@ def test_the_complete_days_end_at_the_moments_utc_date(conn: sqlite3.Connection)
     with pytest.raises(ImportRefused) as refused:
         imports.import_csv(b"date,currency,price\n2025-01-11,USD,1.00\n")  # not over yet
     assert str(refused.value) == "the price file can't be used: check it against the documented format"
+    # the refused file stored nothing: the USD prices are still the earlier day's alone
+    assert [(p.day, p.price) for p in store.prices(conn, "USD")] == [(date(2025, 1, 10), Decimal("1.00"))]
 
 
 def test_a_moment_without_a_zone_is_refused_before_any_download(conn: sqlite3.Connection) -> None:
