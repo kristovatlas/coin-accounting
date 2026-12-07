@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 /** Each stored event's kind, txid and valuation source, in id order, read through the API. */
 async function storedFields(page: Page): Promise<[string, string | null, string | null][]> {
@@ -32,11 +32,13 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     await page.goto(pathToFileURL(app.launchFile).href);
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Cold wallet");
     await expect(page.locator("#new-wallet-manual")).toHaveCount(0); // a wallet's lots follow its coins
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Cold wallet"]); // created
     // An exchange account whose lots are chosen by hand, through the Events view's form (#319).
+    await openTab(page, "Events");
     await page.locator("#exchange-name").fill("Broker");
     await page.locator("#exchange-by-hand").check();
     await page.locator("#exchange-add").click();
@@ -95,6 +97,7 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     // the form made custodial accounts at one exchange of that name: Broker chosen by hand, Broker savings
     // automatic and issuing 1099-DA; the hand-picked wallet is refused
     expect(created).toEqual([422, ["custodial", false, false], ["custodial", true, true], ["Broker"], true]);
+    await openTab(page, "Events");
     await page.locator("#events-refresh").click();
     await expect(page.locator("#event-account option")).toHaveText(["Account…", "Cold wallet", "Broker", "Broker savings"]);
 
@@ -149,6 +152,7 @@ test("events are entered, refused when malformed, a lot is chosen, and a chosen 
     ]);
     await expect(rows.filter({ hasText: "Spend" }).locator(".choose")).toHaveCount(0);
     for (const kind of ["Gift given", "Spend", "Buy (exchange)"]) {
+      await openTab(page, "Events");
       await rows.filter({ hasText: kind }).locator(".remove").click();
     }
     await expect(rows).toHaveCount(0);

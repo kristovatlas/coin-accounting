@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-import { MINED_TO, startApp, stop, watchCsp } from "./app";
+import { MINED_TO, openTab, startApp, stop, watchCsp } from "./app";
 
 test("the sell planner lists unlinked coins as no known link, and a recorded withdrawal links one certainly", async ({
   page,
@@ -22,8 +22,10 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
   try {
     await page.goto(pathToFileURL(app.launchFile).href);
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
+    await openTab(page, "Sell planner");
     await expect(page.locator("#planner-note")).toContainText("Known links only");
 
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Miner");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Miner"]);
@@ -33,8 +35,10 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
 
     // Refresh until the plan covers the scanned address: then it says nothing is missing for coverage.
+    await openTab(page, "Sell planner");
     const groups = page.locator("#sell-planner .planner-group");
     await expect(async () => {
+      await openTab(page, "Sell planner");
       await page.locator("#planner-refresh").click();
       await expect(page.locator("#planner-as-of")).toHaveText("As of block 101.", { timeout: 2_000 });
       await expect(page.locator("#planner-incomplete")).toHaveCount(0, { timeout: 2_000 });
@@ -100,6 +104,7 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     expect(created).toEqual([201, 201, 201]);
 
     // Every coin is at the one address, so the withdrawn coin links the others too, by reuse.
+    await openTab(page, "Sell planner");
     await page.locator("#planner-refresh").click();
     const linked = groups.filter({ has: page.locator(".planner-set", { hasText: "Known to: An exchange" }) });
     await expect(linked).toHaveCount(1);
@@ -129,6 +134,7 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       asked.push(d.message());
       void d.accept();
     });
+    await openTab(page, "Sell planner");
     await received.locator(".planner-remove-link").click();
     await expect(page.locator("#planner-overrides li")).toHaveCount(1);
     expect(asked).toHaveLength(1);
@@ -166,6 +172,7 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
     expect(await violations()).toEqual([]);
     await page.reload();
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
+    await openTab(page, "Sell planner");
     await expect(row).toHaveCount(1);
     await row.getByLabel("Who can link this coin").selectOption({ label: "An employer" });
     await row.locator(".planner-add-link button").click();
@@ -204,6 +211,7 @@ test("the sell planner lists unlinked coins as no known link, and a recorded wit
       return [await withdraw(null), await withdraw("11".repeat(32))];
     });
     expect(ids.map((r) => r.status)).toEqual([201, 201]);
+    await openTab(page, "Sell planner");
     await page.locator("#planner-refresh").click();
     await expect(page.locator("#planner-no-txid")).toContainText("name no transaction");
     await expect(page.locator("#planner-no-txid li")).toHaveText([String(ids[0].id)]);

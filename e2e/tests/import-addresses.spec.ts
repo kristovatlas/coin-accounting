@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 // BIP173-style regtest P2WPKH addresses for synthetic programs 7001 and 7002.
 const FIRST = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqx6evpqw46";
@@ -31,6 +31,7 @@ test("an address list is previewed, imported, and a private key is refused unrep
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // A wallet to import into.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Cold storage");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account")).toHaveValue(/\d+/);
@@ -83,6 +84,7 @@ test("a public descriptor is previewed through the node and imported", async ({ 
   try {
     await page.goto(pathToFileURL(app.launchFile).href);
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Descriptor wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Descriptor wallet"]);

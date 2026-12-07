@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 /** A POST through the API with the page's own session (the UI has no form for custodial accounts, #319). */
 async function post(page: Page, path: string, body: object): Promise<number> {
@@ -47,6 +47,7 @@ test("a year's Form 8949 is saved to the exports folder, then downloaded after t
       sats: 40_000,
       usd: "10.00",
     });
+    await openTab(page, "Reports");
     await page.locator("#report-year").selectOption("2025");
     await page.locator("#reports-refresh").click();
     const report = page.locator("#report-8949");
@@ -96,6 +97,7 @@ test("a blocked report offers no export", async ({ page }) => {
     const account = await post(page, "/api/tax-accounts", { name: "Broker", kind: "custodial", entity_id: exchange });
     // a sale with no purchase before it: no lots to come from
     await post(page, "/api/events", { kind: "sell", account, at: "2024-03-01T10:00:00Z", sats: 40_000, usd: "30.00" });
+    await openTab(page, "Reports");
     await page.locator("#report-year").selectOption("2024");
     await page.locator("#reports-refresh").click();
     await expect(page.locator("#report-8949 .report-blocked")).toBeVisible();

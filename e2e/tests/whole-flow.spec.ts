@@ -14,7 +14,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { netFindings, startApp, stop, watchCsp } from "./app";
+import { netFindings, openTab, startApp, stop, watchCsp } from "./app";
 
 // A public BIP32 test vector's account key (no private key), as in import-addresses.spec.ts.
 const TPUB =
@@ -51,6 +51,7 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // 1. Import a descriptor into a new wallet.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Cold wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Cold wallet"]);
@@ -74,8 +75,10 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    await openTab(page, "Holdings");
     const row = page.locator("#holdings-addresses tbody tr", { hasText: chain.wallet_address });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(row.locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
@@ -85,6 +88,7 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     // exchange's.
     const node = (id: string) => page.locator(`#graph-nodes [data-node="${id}"]`);
     const funded = `out:${chain.funding_txid}:0`;
+    await openTab(page, "Graph");
     await page.locator("#graph-txid").fill(chain.funding_txid);
     await page.locator("#graph-open").click();
     await expect(page.locator("#graph-panel-txid")).toHaveText(chain.funding_txid);
@@ -114,10 +118,12 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
 
     // 4. Each wallet's tracking start, in the Coin tracing view: before the wallet's coin arrived, so
     // the coin must be linked to the acquisition it came from (step 6).
+    await openTab(page, "Coin tracing");
     await page.locator("#tracing-refresh").click();
     const starts = page.locator("#tracking-starts tbody tr");
     await expect(starts).toHaveCount(2);
     for (const name of ["Cold wallet", "Hot wallet"]) {
+      await openTab(page, "Coin tracing");
       const wallet = starts.filter({ hasText: name });
       await wallet.getByLabel(`Tracking start for ${name} (UTC)`).fill("2024-01-01T00:00");
       await wallet.locator(".set-start").click();
@@ -132,9 +138,11 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
       entity_id: exchange,
       automatic: true,
     });
+    await openTab(page, "Events");
     await page.locator("#events-refresh").click();
     const rows = page.locator("#events-list tbody tr");
     const record = async (kind: string, name: string, at: string, btc: string, usd: string, count: number) => {
+      await openTab(page, "Events");
       await page.locator("#event-kind").selectOption(kind);
       await page.locator("#event-account").selectOption({ label: name });
       await page.locator("#event-at").fill(at);
@@ -154,6 +162,7 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     await record("buy", "Broker", "2025-01-10T10:00", "0.001", "80.00", 3); // $32.00 for 0.0004
 
     // 6. The purchase arrived in the wallet's coin: link it, in the Coin tracing view.
+    await openTab(page, "Coin tracing");
     await page.locator("#tracing-refresh").click();
     await page.locator("#links-event").fill(bought);
     await page.locator("#links-show").click();
@@ -166,6 +175,7 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     // 7. The deposit to the exchange: 0.001 BTC leaves the wallet, 0.00099 reaches the Broker account and
     // 0.00001 is the network fee, whose basis stays with the lot (ADR 0043). The Events form has no
     // transaction field yet (#319), so it is recorded through the API, with the deposit's txid.
+    await openTab(page, "Events");
     const wallet = await page.locator("#event-account option", { hasText: "Hot wallet" }).getAttribute("value");
     await post(page, "/api/events", {
       kind: "deposit",
@@ -190,9 +200,11 @@ test("a descriptor is imported, the graph expanded and a deposit address tagged,
     // The chain sync may not yet have covered the wallets' scripts to the tip (ADR 0048) or cached the
     // transactions the link and the deposit name (`services.named_txs`): retry until it has, and the
     // report isn't blocked.
+    await openTab(page, "Reports");
     await page.locator("#report-year").selectOption("2025");
     const report = page.locator("#report-8949");
     await expect(async () => {
+      await openTab(page, "Reports");
       await page.locator("#reports-refresh").click();
       await expect(report.locator(".form8949-box tbody tr")).toHaveCount(1, { timeout: 2_000 });
     }).toPass({ timeout: 90_000 });

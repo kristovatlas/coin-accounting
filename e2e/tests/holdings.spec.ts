@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-import { MINED_TO, startApp, stop, watchCsp } from "./app";
+import { MINED_TO, openTab, startApp, stop, watchCsp } from "./app";
 
 test("an imported address shows its scanned balance, outputs and history", async ({ page }) => {
   const violations = await watchCsp(page);
@@ -14,6 +14,7 @@ test("an imported address shows its scanned balance, outputs and history", async
     await page.goto(pathToFileURL(app.launchFile).href);
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Miner");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Miner"]);
@@ -24,8 +25,10 @@ test("an imported address shows its scanned balance, outputs and history", async
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
 
     // The import asked the chain jobs for a sync; refresh until it has scanned the address.
+    await openTab(page, "Holdings");
     const row = page.locator("#holdings-addresses tbody tr", { hasText: MINED_TO });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(row.locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });

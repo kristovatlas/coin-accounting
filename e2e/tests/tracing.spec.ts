@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { MINED_TO, startApp, stop, watchCsp } from "./app";
+import { MINED_TO, openTab, startApp, stop, watchCsp } from "./app";
 
 /** A POST through the API with the page's own session (same origin, under the CSP). Throws on a refusal,
  * so a setup step can't fail silently. */
@@ -41,11 +41,14 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
   try {
     await page.goto(pathToFileURL(app.launchFile).href);
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
+    await openTab(page, "Coin tracing");
     await expect(page.locator("#tracing")).toContainText("No self-custody wallet yet.");
 
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Cold wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Cold wallet"]);
+    await openTab(page, "Coin tracing");
     await page.locator("#tracing-refresh").click();
 
     // The tracking start: none, set, then cleared.
@@ -73,6 +76,7 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
       sats: 100_000,
       usd: "50.00",
     });
+    await openTab(page, "Coin tracing");
     await page.locator("#links-event").fill("zero");
     await page.locator("#links-show").click();
     await expect(page.locator("#tracing-error")).toHaveText("Enter the event's number, as the Events list shows it.");
@@ -82,6 +86,7 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     await expect(page.locator("#links-panel")).toContainText("No links.");
     await expect(page.locator("#tracing-error")).toHaveCount(0);
     // T-105: the link fields exist only while a panel is open, so they are checked here.
+    await openTab(page, "Coin tracing");
     for (const id of ["#link-txid", "#link-vout", "#link-btc"]) {
       await expect(page.locator(id), id).toHaveAttribute("autocomplete", "off");
       await expect(page.locator(id), id).toHaveAttribute("spellcheck", "false");
@@ -147,19 +152,23 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     // A cached, confirmed transaction takes an override within two hours of its block's time, which
     // is listed and then withdrawn. The miner's address, imported and scanned, has one; opening it in
     // the graph caches it.
+    await openTab(page, "Import");
     await page.locator("#kind-addresses").check();
     await page.locator("#import-text").fill(MINED_TO);
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    await openTab(page, "Holdings");
     const mined = page.locator("#holdings-addresses tbody tr", { hasText: MINED_TO });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(mined.locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
     const outpoint = (await page.locator("#holdings-utxos .txid").first().textContent())?.trim() ?? "";
     const [txid] = outpoint.split(":");
     expect(txid).toMatch(/^[0-9a-f]{64}$/);
+    await openTab(page, "Graph");
     await page.locator("#graph-txid").fill(txid);
     const [opened] = await Promise.all([
       page.waitForResponse((r) => r.url().endsWith("/api/graph/tx") && r.request().method() === "POST"),
@@ -169,6 +178,7 @@ test("a wallet's tracking start is set and cleared, an event's links open, and b
     // The override's time comes from the cached block's own time (one minute later, to the minute), never the wall clock.
     const blockTime = ((await opened.json()) as { block_time: number | null }).block_time;
     expect(typeof blockTime).toBe("number");
+    await openTab(page, "Coin tracing");
     await page.locator("#override-txid").fill(txid);
     const minute = new Date(((blockTime ?? 0) + 60) * 1000).toISOString().slice(0, 16); // `fill` takes no seconds
     await page.locator("#override-at").fill(minute);

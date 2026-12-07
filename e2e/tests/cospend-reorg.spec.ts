@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 test("the graph withholds the co-spend suggestion for a transaction a reorg removed, and says why", async ({
   page,
@@ -24,6 +24,7 @@ test("the graph withholds the co-spend suggestion for a transaction a reorg remo
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // The user's wallet holds the first coin's address, scanned.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Hot wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Hot wallet"]);
@@ -32,17 +33,21 @@ test("the graph withholds the co-spend suggestion for a transaction a reorg remo
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    await openTab(page, "Holdings");
     const holding = (address: string) => page.locator("#holdings-addresses tbody tr", { hasText: address });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(holding(chain.wallet_address).locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
 
     // Before the reorg: the confirmed co-spend (opened, so the app caches it) suggests the unrecorded
     // coin's address as the user's.
+    await openTab(page, "Graph");
     const suggestions = page.locator("#graph-cospend-list .graph-cospend-item");
     const withheld = page.locator("#graph-cospend-withheld");
     const open = async () => {
+      await openTab(page, "Graph");
       await page.locator("#graph-txid").fill(chain.cospend_txid);
       await page.locator("#graph-open").click();
       await expect(page.locator("#graph-panel-txid")).toHaveText(chain.cospend_txid);
@@ -62,6 +67,7 @@ test("the graph withholds the co-spend suggestion for a transaction a reorg remo
     // suggests nothing: a reorg removed it once, and what was built on it waits for review.
     await expect(async () => {
       await open();
+      await openTab(page, "Graph");
       await expect(withheld).toHaveCount(1, { timeout: 2_000 });
     }).toPass({ timeout: 120_000 });
     await expect(withheld).toHaveText(

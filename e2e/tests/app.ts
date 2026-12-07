@@ -446,3 +446,14 @@ export async function watchCsp(page: Page): Promise<() => Promise<string[]>> {
     ...(await page.evaluate(() => (window as unknown as { __csp?: string[] }).__csp ?? [])),
   ];
 }
+
+/** The tab bar's labels (frontend/src/main.tsx, #655). */
+export type Tab = "Holdings" | "Import" | "Events" | "Graph" | "Coin tracing" | "Sell planner" | "Reports" | "Prices";
+
+/** Shows a view: every view stays mounted, but only the open tab's is visible, so a spec opens the
+ * tab before it touches that view. Opening the tab that is already open changes nothing. */
+export async function openTab(page: Page, name: Tab): Promise<void> {
+  const tab = page.getByRole("tab", { name, exact: true });
+  await tab.click();
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+}

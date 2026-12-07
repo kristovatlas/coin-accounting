@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-import { MINED_TO, startApp, stop, watchCsp } from "./app";
+import { MINED_TO, openTab, startApp, stop, watchCsp } from "./app";
 
 test("a transaction opens in the graph, and its flag and its output's tag are saved and logged", async ({ page }) => {
   const violations = await watchCsp(page);
@@ -22,6 +22,7 @@ test("a transaction opens in the graph, and its flag and its output's tag are sa
 
     // An address with history: the miner's, in a wallet of its own, held by a wallet app. Both are
     // made after the graph view loaded, so its lists must catch up.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Miner");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Miner"]);
@@ -32,8 +33,10 @@ test("a transaction opens in the graph, and its flag and its output's tag are sa
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    await openTab(page, "Holdings");
     const row = page.locator("#holdings-addresses tbody tr", { hasText: MINED_TO });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(row.locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
@@ -44,6 +47,7 @@ test("a transaction opens in the graph, and its flag and its output's tag are sa
 
     // Open it: the transaction is selected, and its outputs are listed. The note says what the graph
     // can't show (PLAN §4), and Cytoscape added no inline <style> (the CSP check below, ADR 0037).
+    await openTab(page, "Graph");
     await expect(page.locator("#graph-known-links")).toContainText("known links only");
     await page.locator("#graph-txid").fill(txid);
     await page.locator("#graph-open").click();

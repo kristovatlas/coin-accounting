@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 test("the sell planner infers a common-input link as a heuristic, and lists a likely mix nobody marked", async ({
   page,
@@ -26,6 +26,7 @@ test("the sell planner infers a common-input link as a heuristic, and lists a li
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // The user's wallet holds the three addresses, scanned.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Hot wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Hot wallet"]);
@@ -35,10 +36,13 @@ test("the sell planner infers a common-input link as a heuristic, and lists a li
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 3 new addresses.");
+    await openTab(page, "Holdings");
     const holding = (address: string) => page.locator("#holdings-addresses tbody tr", { hasText: address });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       for (const address of mine) {
+        await openTab(page, "Holdings");
         await expect(holding(address).locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
       }
     }).toPass({ timeout: 60_000 });
@@ -57,6 +61,7 @@ test("the sell planner infers a common-input link as a heuristic, and lists a li
     });
     const node = (id: string) => page.locator(`#graph-nodes [data-node="${id}"]`);
     const open = async (txid: string) => {
+      await openTab(page, "Graph");
       await page.locator("#graph-txid").fill(txid);
       await page.locator("#graph-open").click();
       await expect(page.locator("#graph-panel-txid")).toHaveText(txid);
@@ -81,6 +86,7 @@ test("the sell planner infers a common-input link as a heuristic, and lists a li
     await expect(page.locator("#graph-mixing-detected")).toContainText("nobody has marked it");
 
     // The plan, once it covers every address through the tip (block 111).
+    await openTab(page, "Sell planner");
     const remaining = `${chain.funding_txid}:3`; // B's second coin
     const mixed = `${chain.mix_txid}:0`; // D's coin
     const row = (outpoint: string) =>
@@ -88,6 +94,7 @@ test("the sell planner infers a common-input link as a heuristic, and lists a li
         has: page.locator("td.planner-outpoint", { hasText: new RegExp(`^${outpoint}$`) }),
       });
     await expect(async () => {
+      await openTab(page, "Sell planner");
       await page.locator("#planner-refresh").click();
       await expect(page.locator("#planner-as-of")).toHaveText("As of block 111.", { timeout: 2_000 });
       await expect(page.locator("#planner-incomplete")).toHaveCount(0, { timeout: 2_000 });
