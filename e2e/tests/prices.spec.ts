@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 /** A loopback port nothing listens on: bound by the OS, then released. */
 async function closedPort(): Promise<number> {
@@ -30,6 +30,7 @@ test("the first run asks how to reach the price sources; a failed refresh stores
     await page.goto(pathToFileURL(app.launchFile).href);
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
+    await openTab(page, "Prices");
     const prices = page.locator("#prices");
     await expect(prices.locator("#price-attribution")).toHaveText(
       "USD prices: Coin Metrics reference rate (CC BY-NC 4.0, non-commercial use). Cross-check and EUR/GBP: Bitstamp. FX: European Central Bank.",

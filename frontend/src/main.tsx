@@ -1,6 +1,6 @@
 // The app shell (M0.3): claims the session, shows the node status and offers Quit. React renders
 // all text, so chain data and error messages are always escaped (T-104); no inline styles (CSP).
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode, useEffect, useState, type KeyboardEvent } from "react";
 import { createRoot } from "react-dom/client";
 
 import { claimSession, getStatus, quit, SessionError, takeBootstrapToken, type NodeStatus } from "./api/client";
@@ -23,6 +23,105 @@ type State =
   | { kind: "ready"; session: string; status: NodeStatus }
   | { kind: "stopped" }
   | { kind: "error"; message: string };
+
+// One tab per view (#655). Every view stays mounted and only the active one is shown, so state,
+// running jobs and polling don't depend on which tab is open. The URL hash is the bootstrap
+// token's alone (T-110), so the open tab is remembered in sessionStorage, never in the URL.
+const TABS = [
+  { id: "holdings", label: "Holdings" },
+  { id: "import", label: "Import" },
+  { id: "events", label: "Events" },
+  { id: "graph", label: "Graph" },
+  { id: "tracing", label: "Coin tracing" },
+  { id: "planner", label: "Sell planner" },
+  { id: "reports", label: "Reports" },
+  { id: "prices", label: "Prices" },
+] as const;
+type TabId = (typeof TABS)[number]["id"];
+const TAB_KEY = "tab";
+
+function initialTab(): TabId {
+  const saved = window.sessionStorage.getItem(TAB_KEY);
+  return TABS.find((t) => t.id === saved)?.id ?? TABS[0].id;
+}
+
+function view(id: TabId, session: string) {
+  switch (id) {
+    case "holdings":
+      return <Holdings session={session} />;
+    case "import":
+      return <Imports session={session} />;
+    case "events":
+      return <Events session={session} />;
+    case "graph":
+      return <Graph session={session} />;
+    case "tracing":
+      return <Tracing session={session} />;
+    case "planner":
+      return <SellPlanner session={session} />;
+    case "reports":
+      return <Reports session={session} />;
+    case "prices":
+      return <Prices session={session} />;
+  }
+}
+
+function Views({ session }: { session: string }) {
+  const [active, setActive] = useState<TabId>(initialTab);
+
+  function open(id: TabId) {
+    setActive(id);
+    window.sessionStorage.setItem(TAB_KEY, id);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLElement>) {
+    // Arrow keys move between tabs, Home and End to the first and last, as in the WAI-ARIA tabs pattern.
+    const i = TABS.findIndex((t) => t.id === active);
+    let to: number;
+    if (event.key === "ArrowRight") to = (i + 1) % TABS.length;
+    else if (event.key === "ArrowLeft") to = (i - 1 + TABS.length) % TABS.length;
+    else if (event.key === "Home") to = 0;
+    else if (event.key === "End") to = TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const next = TABS[to].id;
+    open(next);
+    document.getElementById(`tab-${next}`)?.focus();
+  }
+
+  return (
+    <>
+      <nav className="tabs" role="tablist" aria-label="Views" onKeyDown={onKeyDown}>
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            id={`tab-${t.id}`}
+            type="button"
+            role="tab"
+            aria-selected={t.id === active}
+            aria-controls={`panel-${t.id}`}
+            tabIndex={t.id === active ? 0 : -1}
+            onClick={() => open(t.id)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </nav>
+      {TABS.map((t) => (
+        <div
+          key={t.id}
+          id={`panel-${t.id}`}
+          className="tab-panel"
+          role="tabpanel"
+          aria-labelledby={`tab-${t.id}`}
+          hidden={t.id !== active}
+        >
+          {view(t.id, session)}
+        </div>
+      ))}
+    </>
+  );
+}
 
 function describe(status: NodeStatus): string {
   return status.online
@@ -74,14 +173,7 @@ function App() {
           <button id="quit" type="button" disabled={quitting} onClick={() => onQuit(state.session)}>
             Quit
           </button>
-          <Holdings session={state.session} />
-          <Events session={state.session} />
-          <Graph session={state.session} />
-          <SellPlanner session={state.session} />
-          <Imports session={state.session} />
-          <Tracing session={state.session} />
-          <Reports session={state.session} />
-          <Prices session={state.session} />
+          <Views session={state.session} />
         </>
       )}
     </main>

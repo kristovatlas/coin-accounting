@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 const REPORTS = ["report-8949", "report-income", "report-summary", "report-holdings", "report-audit-trail"];
 
@@ -36,6 +36,7 @@ async function open(page: Page, launchFile: string, year: string) {
   await page.goto(pathToFileURL(launchFile).href);
   await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
   return async () => {
+    await openTab(page, "Reports");
     await page.locator("#report-year").selectOption(year);
     await page.locator("#reports-refresh").click();
   };
@@ -58,6 +59,7 @@ test("the reports view shows a year's sale, its audit trail and every report's e
     });
     await load();
 
+    await openTab(page, "Reports");
     const row = page.locator("#report-8949 .form8949-box tbody tr");
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("0.00040000 BTC");
@@ -80,6 +82,7 @@ test("the reports view shows a year's sale, its audit trail and every report's e
       await expect(report.locator(".envelope-confirmations")).toHaveText("6");
       await expect(report.locator(".envelope-input-hash")).toHaveText(/^[0-9a-f]{64}$/);
       await expect(report.locator(".envelope-unsupported li").filter({ hasText: "state taxes" })).toHaveCount(1);
+      await openTab(page, "Reports");
       await expect(report.locator(".report-position-late")).toContainText("ADR 0040");
       await expect(report.locator(".report-suggested")).toHaveCount(0); // nothing suggests one applies (T-507)
     }
@@ -114,6 +117,7 @@ test("a year whose sale has no lots is blocked, and still shows its envelope and
     await post(page, "/api/events", { kind: "buy", account: old, at: "2016-05-01T10:00:00Z", sats: 1_000, usd: "5.00" });
     await load();
 
+    await openTab(page, "Reports");
     const report = page.locator("#report-8949");
     await expect(report.locator("h3")).toHaveText("Form 8949, 2024");
     await expect(report.locator(".report-blocked")).toContainText(`Event ${sale}:`);
@@ -178,6 +182,7 @@ test("a stale choice of lots is warned about on every report, before its figures
 
     for (const id of REPORTS) {
       const report = page.locator(`#${id}`);
+      await openTab(page, "Reports");
       await expect(report.locator(".report-blocked")).toHaveCount(0);
       const stale = report.locator(".report-stale");
       await expect(stale).toContainText(`Event ${sale}:`);

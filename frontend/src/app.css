@@ -94,3 +94,33 @@
 .graph-cospend-shared {
   font-weight: bold;
 }
+
+/* The tab bar (main.tsx, #655): one tab per view; only the active view is shown. */
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin: 1rem 0;
+  border-bottom: 1px solid #bbbbbb;
+}
+
+.tabs [role="tab"] {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid #bbbbbb;
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+  background: #f2f2f2;
+  cursor: pointer;
+  font: inherit;
+}
+
+.tabs [role="tab"][aria-selected="true"] {
+  background: #ffffff;
+  font-weight: bold;
+  margin-bottom: -1px;
+  border-bottom: 1px solid #ffffff;
+}
+
+.tab-panel[hidden] {
+  display: none;
+}

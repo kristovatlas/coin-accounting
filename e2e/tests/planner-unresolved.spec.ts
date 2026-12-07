@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 /** A POST through the API with the page's own session: the new row's id. Throws on a refusal. */
 async function post(page: Page, path: string, body: object): Promise<number> {
@@ -46,6 +46,7 @@ test("the sell planner lists transactions not held whole, and an override it can
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // The user's wallet holds the payer's, the change's and the received coin's addresses, scanned.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Hot wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Hot wallet"]);
@@ -55,19 +56,24 @@ test("the sell planner lists transactions not held whole, and an override it can
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 3 new addresses.");
+    await openTab(page, "Holdings");
     const holding = (address: string) => page.locator("#holdings-addresses tbody tr", { hasText: address });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       for (const address of mine) {
+        await openTab(page, "Holdings");
         await expect(holding(address).locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
       }
     }).toPass({ timeout: 60_000 });
 
     // Nothing opened in the graph yet: the plan covers every address through the tip, but holds none of
     // the wallet's transactions whole, and says links through them may be missing.
+    await openTab(page, "Sell planner");
     const uncached = page.locator("#planner-uncached");
     const listed = async () => (await uncached.locator("li.txid").allTextContents()).sort();
     await expect(async () => {
+      await openTab(page, "Sell planner");
       await page.locator("#planner-refresh").click();
       await expect(page.locator("#planner-as-of")).toHaveText("As of block 110.", { timeout: 2_000 });
       await expect(page.locator("#planner-incomplete")).toHaveCount(0, { timeout: 2_000 });
@@ -79,10 +85,12 @@ test("the sell planner lists transactions not held whole, and an override it can
 
     // Opening the payment and the receipt in the graph holds them whole: only the funding is left listed.
     for (const txid of [chain.payment_txid, chain.receipt_txid]) {
+      await openTab(page, "Graph");
       await page.locator("#graph-txid").fill(txid);
       await page.locator("#graph-open").click();
       await expect(page.locator("#graph-panel-txid")).toHaveText(txid);
     }
+    await openTab(page, "Sell planner");
     await page.locator("#planner-refresh").click();
     await expect.poll(listed).toEqual([chain.funding_txid]);
     await expect(page.locator("#planner-partial")).toHaveCount(0); // Core sent each input's spent coin
@@ -114,8 +122,10 @@ test("the sell planner lists transactions not held whole, and an override it can
     await override(chain.receipt_txid, 0);
     await override(chain.funding_txid, 1);
 
+    await openTab(page, "Sell planner");
     const unresolved = page.locator("#planner-unresolved");
     await expect(async () => {
+      await openTab(page, "Sell planner");
       await page.locator("#planner-refresh").click();
       await expect(unresolved).toHaveCount(1, { timeout: 2_000 });
     }).toPass({ timeout: 30_000 });

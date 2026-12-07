@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 /** A POST through the API with the page's own session. Throws on a refusal. */
 async function post(page: Page, path: string, body: object): Promise<number> {
@@ -41,6 +41,7 @@ test("a co-spend suggestion is shown, withheld while flagged, rejected, undone a
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // The user's wallet holds the first coin's address, scanned.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Hot wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Hot wallet"]);
@@ -49,8 +50,10 @@ test("a co-spend suggestion is shown, withheld while flagged, rejected, undone a
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    await openTab(page, "Holdings");
     const holding = (address: string) => page.locator("#holdings-addresses tbody tr", { hasText: address });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(holding(chain.owned_address).locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
@@ -62,6 +65,7 @@ test("a co-spend suggestion is shown, withheld while flagged, rejected, undone a
       if (new URL(request.url()).pathname === "/api/graph/tx") reads += 1;
     });
     const node = (id: string) => page.locator(`#graph-nodes [data-node="${id}"]`);
+    await openTab(page, "Graph");
     const suggestions = page.locator("#graph-cospend-list .graph-cospend-item");
     await page.locator("#graph-txid").fill(chain.cospend_txid);
     await page.locator("#graph-open").click();
@@ -69,6 +73,7 @@ test("a co-spend suggestion is shown, withheld while flagged, rejected, undone a
     // Only the wallet's input is recorded: both other addresses are suggested as the user's.
     await expect(suggestions).toHaveCount(2);
     for (const address of [chain.tagged_address, chain.unknown_address]) {
+      await openTab(page, "Graph");
       const item = suggestions.filter({ hasText: address });
       await expect(item.locator("span.graph-cospend-owner")).toHaveText("Perhaps You, in Hot wallet");
     }
@@ -136,6 +141,7 @@ test("a co-spend suggestion is shown, withheld while flagged, rejected, undone a
     await node(`out:${chain.funding_txid}:2`).click();
     await expect(page.locator("#graph-panel-owner")).toHaveText("Owner: You (Change)");
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(holding(chain.unknown_address).locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });

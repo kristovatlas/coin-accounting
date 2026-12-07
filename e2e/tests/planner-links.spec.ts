@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 /** A POST through the API with the page's own session: the new row's id. Throws on a refusal. */
 async function post(page: Page, path: string, body: object): Promise<number> {
@@ -44,6 +44,7 @@ test("the sell planner links a payment's change certainly, and suggests an unrec
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // The user's wallet holds the payer's, the change's and the received coin's addresses, scanned.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Hot wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Hot wallet"]);
@@ -53,10 +54,13 @@ test("the sell planner links a payment's change certainly, and suggests an unrec
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 3 new addresses.");
+    await openTab(page, "Holdings");
     const holding = (address: string) => page.locator("#holdings-addresses tbody tr", { hasText: address });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       for (const address of mine) {
+        await openTab(page, "Holdings");
         await expect(holding(address).locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
       }
     }).toPass({ timeout: 60_000 });
@@ -65,6 +69,7 @@ test("the sell planner links a payment's change certainly, and suggests an unrec
     // too, so the cache holds both transactions whole.
     const exchange = await post(page, "/api/entities", { name: "An exchange", kind: "exchange" });
     const node = (id: string) => page.locator(`#graph-nodes [data-node="${id}"]`);
+    await openTab(page, "Graph");
     await page.locator("#graph-txid").fill(chain.payment_txid);
     await page.locator("#graph-open").click();
     await expect(page.locator("#graph-panel-txid")).toHaveText(chain.payment_txid);
@@ -78,6 +83,7 @@ test("the sell planner links a payment's change certainly, and suggests an unrec
     await expect(page.locator("#graph-panel-txid")).toHaveText(chain.receipt_txid);
 
     // The plan, once it covers every address through the tip (block 110).
+    await openTab(page, "Sell planner");
     const groups = page.locator("#sell-planner .planner-group");
     const change = `${chain.payment_txid}:1`;
     const received = `${chain.receipt_txid}:0`;
@@ -86,6 +92,7 @@ test("the sell planner links a payment's change certainly, and suggests an unrec
         has: page.locator("td.planner-outpoint", { hasText: new RegExp(`^${outpoint}$`) }),
       });
     await expect(async () => {
+      await openTab(page, "Sell planner");
       await page.locator("#planner-refresh").click();
       await expect(page.locator("#planner-as-of")).toHaveText("As of block 110.", { timeout: 2_000 });
       await expect(page.locator("#planner-incomplete")).toHaveCount(0, { timeout: 2_000 });
@@ -139,6 +146,7 @@ test("the sell planner links a payment's change certainly, and suggests an unrec
       sats: 99_000, // the receipt's one output: harness.payment's FUNDING - FEE_SATS
       txid: chain.receipt_txid,
     });
+    await openTab(page, "Sell planner");
     await page.locator("#planner-refresh").click();
     const receivedLink = row(received).locator(".planner-link", { hasText: "received from them" });
     await expect(receivedLink).toHaveClass(/planner-certain/);

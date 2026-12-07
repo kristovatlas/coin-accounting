@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { MINED_TO, startApp, stop, watchCsp } from "./app";
+import { MINED_TO, openTab, startApp, stop, watchCsp } from "./app";
 
 /** A call to the app's API with the page's own session (same origin, under the CSP). */
 async function api(page: Page, method: "GET" | "POST", path: string, body?: object): Promise<[number, unknown]> {
@@ -42,6 +42,7 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // 1. The wallet.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Miner");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Miner"]);
@@ -49,6 +50,7 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     // 2. Its tracking start, after its coins arrived: those no link covers draw from its pool (ADR 0041 §4).
     // Set before the import, whose sync then caches the transactions paying a traced wallet (a start set
     // later waits for the next block's sync, which regtest never mines).
+    await openTab(page, "Coin tracing");
     await page.locator("#tracing-refresh").click();
     const start = page.locator("#tracking-starts tbody tr").filter({ hasText: "Miner" });
     await start.getByLabel("Tracking start for Miner (UTC)").fill("2025-06-01T00:00");
@@ -56,17 +58,21 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     await expect(start.locator("td").nth(1)).toHaveText(/^2025-06-01T00:00:00/);
 
     // The miner's address, scanned.
+    await openTab(page, "Import");
     await page.locator("#import-text").fill(MINED_TO);
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    await openTab(page, "Holdings");
     const address = page.locator("#holdings-addresses tbody tr", { hasText: MINED_TO });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(address.locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
 
     // 3. The purchase the coins came from, before them: 5,000 BTC for $5,000.00, $1.00 a BTC.
+    await openTab(page, "Events");
     await page.locator("#events-refresh").click();
     const rows = page.locator("#events-list tbody tr:not(.opening-row)");
     await page.locator("#event-kind").selectOption("p2p_buy");
@@ -88,6 +94,7 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     const [oldest] = [...utxos].sort((a, b) => a.height - b.height);
     expect(oldest.sats).toBe(5_000_000_000);
     const linked = `${oldest.txid}:${oldest.vout}`;
+    await openTab(page, "Coin tracing");
     await page.locator("#tracing-refresh").click();
     await page.locator("#links-event").fill(buy);
     await page.locator("#links-show").click();
@@ -99,6 +106,7 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
 
     // 5. An allocation of all 5,000 BTC, in the Events view: it can't replace the linked 50.
     const allocate = async (btc: string, basis: string, count: number): Promise<string> => {
+      await openTab(page, "Events");
       await page.locator("#events-refresh").click();
       await page.locator("#event-kind").selectOption("opening_allocation_2025");
       await page.locator("#event-account").selectOption({ label: "Miner" });
@@ -119,9 +127,11 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
 
     // The Reports view's block names the linked BTC it can't replace (`opening_mismatch` with `linked`).
     // The chain sync may not yet cover the wallet's script to the tip (ADR 0048): retry until the block shows.
+    await openTab(page, "Reports");
     await page.locator("#report-year").selectOption("2025");
     const trail = page.locator("#report-audit-trail");
     await expect(async () => {
+      await openTab(page, "Reports");
       await page.locator("#reports-refresh").click();
       await expect(trail.locator(".report-blocked")).toContainText(
         `Event ${tooMuch}, the 2025 opening allocation, allocates 5000.00000000 BTC, but its coin-traced wallet held only 4950.00000000 BTC at the start of 2025 that it can replace. The other 50.00000000 BTC trace back to your links`,
@@ -130,6 +140,7 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     }).toPass({ timeout: 90_000 });
 
     // 6. Removed, and the 4,950 BTC it can replace allocated instead ($4,950.00, the basis it replaces).
+    await openTab(page, "Events");
     await page.locator("#events-refresh").click();
     await rows.filter({ hasText: "2025 opening allocation" }).locator(".remove").click();
     await expect(rows).toHaveCount(1);
@@ -138,8 +149,10 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     expect(opening).not.toBe(tooMuch);
 
     // 7. The reports are unblocked, and the audit trail shows the drawn part of the purchase replaced.
+    await openTab(page, "Reports");
     const entry = trail.locator(`.audit-entry[data-event="${opening}"]`);
     await expect(async () => {
+      await openTab(page, "Reports");
       await page.locator("#reports-refresh").click();
       await expect(entry).toHaveCount(1, { timeout: 2_000 });
     }).toPass({ timeout: 90_000 });
@@ -163,8 +176,10 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     );
 
     // 9. The sell planner shows the same lots on the coins.
+    await openTab(page, "Sell planner");
     const coins = page.locator("#sell-planner .planner-utxos tbody tr");
     await expect(async () => {
+      await openTab(page, "Sell planner");
       await page.locator("#planner-refresh").click();
       await expect(page.locator("#planner-basis-blocked")).toHaveCount(0, { timeout: 2_000 });
       await expect(page.locator("#sell-planner .planner-basis")).toHaveCount(100, { timeout: 2_000 });

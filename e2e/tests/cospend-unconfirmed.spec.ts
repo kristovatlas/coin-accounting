@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 test("the graph withholds the co-spend suggestion for an unconfirmed transaction, and says why", async ({
   page,
@@ -24,6 +24,7 @@ test("the graph withholds the co-spend suggestion for an unconfirmed transaction
     await expect(page.locator("#status")).toHaveText("Connected to Bitcoin Core (regtest).");
 
     // The user's wallet holds the first coin's address, scanned.
+    await openTab(page, "Import");
     await page.locator("#new-wallet-name").fill("Hot wallet");
     await page.locator("#new-wallet").click();
     await expect(page.locator("#import-account option")).toHaveText(["Hot wallet"]);
@@ -32,14 +33,17 @@ test("the graph withholds the co-spend suggestion for an unconfirmed transaction
     await page.locator("#preview-button").click();
     await page.locator("#import-button").click();
     await expect(page.locator("#import-result")).toContainText("Imported 1 new address.");
+    await openTab(page, "Holdings");
     const holding = (address: string) => page.locator("#holdings-addresses tbody tr", { hasText: address });
     await expect(async () => {
+      await openTab(page, "Holdings");
       await page.locator("#holdings-refresh").click();
       await expect(holding(chain.wallet_address).locator(".scan")).toHaveText("scanned", { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
 
     // The co-spend, opened from the mempool: unconfirmed, with the wallet's coin and the unrecorded one
     // among its inputs. Nothing is suggested, and the panel says why.
+    await openTab(page, "Graph");
     await page.locator("#graph-txid").fill(chain.cospend_txid);
     await page.locator("#graph-open").click();
     await expect(page.locator("#graph-panel-txid")).toHaveText(chain.cospend_txid);

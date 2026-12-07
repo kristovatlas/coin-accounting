@@ -6,7 +6,7 @@ Each section says what to do, **what you should see**, and **what would be wrong
 
 ## The screen
 
-Everything is on one page. At the top are the connection status ("Connected to Bitcoin Core (main)." or "Offline mode:" with the reasons) and **Quit**. Below them, in this order: **Holdings**, **Events**, **Transaction graph**, **Sell planner**, **Import**, **Coin tracing**, **Reports** and **Prices**. Most sections load once and have their own **Refresh** button. After a change in one section, press Refresh in another to see its effect there. **Import** has no Refresh: after adding an exchange under Events, reload the browser tab (the session survives a reload) to see it in Import's Owner list.
+At the top are the connection status ("Connected to Bitcoin Core (main)." or "Offline mode:" with the reasons) and **Quit**. Below them is a row of tabs, one per view: **Holdings**, **Import**, **Events**, **Graph** (the transaction graph), **Coin tracing**, **Sell planner**, **Reports** and **Prices**. Click a tab to show its view; the arrow keys move between tabs too (Home and End go to the first and last). Switching tabs keeps what you typed and lets running jobs carry on, and the app remembers the open tab when you reload. Most views load once and have their own **Refresh** button. After a change in one view, press Refresh in another to see its effect there. **Import** has no Refresh: after adding an exchange under Events, reload the browser tab (the session survives a reload) to see it in Import's Owner list.
 
 A few terms used throughout:
 
@@ -18,7 +18,7 @@ A few terms used throughout:
 
 ## 1. Getting your history in
 
-### Wallets and addresses (Import section)
+### Wallets and addresses (Import tab)
 
 1. Under **Into**, keep **Owner** set to **Me**. Type a name in **New wallet name** and click **Add wallet**. Make one wallet per self-custody wallet you want counted separately. Once you have wallets, choose the one to import into in the wallet list under **Into**, and check it before every import: imported addresses can't be moved to another wallet later.
 2. Optionally, under **Wallet clients**, add the app or device that holds it: type a name, choose its kind (hardware, mobile, desktop, web, paper or other) and click **Add client**, which ticks it. Later imports can tick it again. This is a label only.
@@ -35,7 +35,7 @@ Only public data is accepted: a private key (xprv, WIF) in the text refuses the 
 
 **Wrong:** a valid address of your chain listed as skipped; an address that was already in another wallet moved to this one (an import never moves addresses); a made-up or testnet private key accepted.
 
-### The sync and its progress (Holdings section)
+### The sync and its progress (Holdings tab)
 
 After an import, the app scans the chain for every transaction paying or spending those addresses, using your node. It checks for new blocks every 30 seconds and keeps up from then on. The first scan of a wallet reads through the whole chain from its "Scan from block", one bounded range at a time, so on a hard drive it can take a long time. Price refreshes and syncs share one queue, so a sync waits while prices download.
 
@@ -52,7 +52,7 @@ In **Holdings**, press **Refresh** to see progress:
 
 **Wrong:** an address with ordinary activity that stays "not scanned yet" while the app is online; a balance that differs from your wallet once everything is scanned; a coin your wallet shows that is missing here.
 
-### Exchange records and other events (Events section)
+### Exchange records and other events (Events tab)
 
 There is **no exchange CSV import in v1** (it is listed under "Later" in PLAN). Exchange activity, and anything else with a dollar value, is entered by hand as *events*.
 
@@ -69,7 +69,7 @@ There is **no exchange CSV import in v1** (it is listed under "Later" in PLAN). 
 
 ## 2. Tags: who owns what
 
-A *tag* records whose an address is. You tag in the **Transaction graph** section:
+A *tag* records whose an address is. You tag in the **Graph** tab:
 
 1. Find a transaction ID: in Holdings, from an address's **History** or from **Unspent outputs** (the part before the `:`).
 2. Paste it into **Transaction id** and click **Open**. The transaction and its outputs appear in the graph, and as buttons in a list under it.
@@ -77,7 +77,7 @@ A *tag* records whose an address is. You tag in the **Transaction graph** sectio
 4. Click a **transaction** to mark it as **A mixing transaction (CoinJoin, PayJoin)** and **Save**. If the app thinks it looks like a CoinJoin and nobody has marked it, it says so; it never marks one by itself.
 5. **Change history** lists every change to a tag or flag, and what made it.
 
-You can also import a list of someone else's addresses (for example an exchange's deposit addresses) in the Import section by choosing that owner instead of **Me**.
+You can also import a list of someone else's addresses (for example an exchange's deposit addresses) in the Import tab by choosing that owner instead of **Me**.
 
 Owners you can create in the app are exchanges only (Events → Add an exchange account), and the app counts exchanges as knowing your identity. Other kinds (an employer, a person) can't be created from the screens in v1.
 
@@ -91,7 +91,7 @@ Owners you can create in the app are exchanges only (Events → Add an exchange 
 
 The question here: *which identity-knowing parties can tie each of your coins to you?* Two places answer it. There is no separate cluster screen, and graph badges for this are not in v1 (#493).
 
-### Co-spend suggestions (Transaction graph)
+### Co-spend suggestions (Graph tab)
 
 When a transaction spends several inputs, they usually belong to one wallet: the *common-input heuristic*. When you open a transaction (section 2), the side panel's **Co-spend suggestions** lists addresses spent together with ones you've tagged, with a likely owner ("Perhaps …"). **Accept** tags the address; **Reject** remembers that it isn't theirs. Nothing changes until you choose. Rejections are listed under **Rejected suggestions**, each with **Undo**.
 
@@ -118,7 +118,7 @@ To correct one, use **They can't link this** on a link, or choose an owner under
 
 ## 4. Coin tracing and transfers between your wallets
 
-In your own wallets, the app follows each coin: when you move coins, their lots (and so their basis and acquisition date) move with them. This is *coin tracing*. Two things set it up, in the **Coin tracing** section:
+In your own wallets, the app follows each coin: when you move coins, their lots (and so their basis and acquisition date) move with them. This is *coin tracing*. Two things set it up, in the **Coin tracing** tab:
 
 - **Tracking starts.** Each wallet needs one, entered in UTC like every time in the app (the app refuses a start in the future). Coins the wallet received before it draw from the wallet's recorded acquisitions and withdrawals in general; coins received after it must be linked to a specific one. **Until a wallet has a tracking start, every report is blocked** with "Wallet account N has no tracking start". The choice decides how much linking you do:
   - **Now** (the current UTC time, or any UTC time after the wallet's last receipt): coins it holds draw from its recorded acquisitions and withdrawals; only later receipts need links. The least work, and the simplest for a first test.
@@ -142,7 +142,7 @@ Where to look, in **Reports** (choose the **Tax year**: the reports load, and **
 - **Lots held at the end of the year:** each lot's account, acquisition date, BTC, basis and term, "without a price".
 - Income and the audit trail are also there; their tax-form use is in PLAN §8. Each report can be saved to the data folder (`exports/`, on the volume) or downloaded, after a warning that downloads land outside the volume.
 
-The **Sell planner** section (section 3, not part of Reports) also shows each coin's basis and short- or long-term, for a sale today.
+The **Sell planner** tab (section 3, not part of Reports) also shows each coin's basis and short- or long-term, for a sale today.
 
 **Not supported:** lost or stolen coins, forks and airdrops, state taxes (only US federal tax is figured), gift-tax basis adjustments under §1015(d), and tax years outside 2013 to 2026. If one of these applies to you, the figures don't account for it. Each report lists these under "Not supported".
 

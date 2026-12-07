@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 
 import { expect, type Page, test } from "@playwright/test";
 
-import { startApp, stop, watchCsp } from "./app";
+import { openTab, startApp, stop, watchCsp } from "./app";
 
 /** A call to the app's API with the page's own session (same origin, under the CSP). */
 async function api(page: Page, method: "GET" | "POST", path: string, body?: object): Promise<[number, unknown]> {
@@ -43,6 +43,7 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
       automatic: false,
     });
     expect(status).toBe(201);
+    await openTab(page, "Events");
     await page.locator("#events-refresh").click();
     await expect(page.locator("#event-account option")).toHaveText(["Account…", "Broker"]);
     const rows = page.locator("#events-list tbody tr:not(.opening-row)");
@@ -51,6 +52,7 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
       if (r.method() === "POST" && new URL(r.url()).pathname === "/api/events") sent += 1;
     });
 
+    await openTab(page, "Events");
     await page.locator("#event-kind").selectOption("buy");
     await page.locator("#event-account").selectOption({ label: "Broker" });
     await page.locator("#event-at").fill("2024-06-01T10:00");
@@ -134,6 +136,7 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     expect(second.allocations.map((p) => [p.lot, p.basis])).toEqual([[`${opening}@2`, "6.00"]]);
 
     // The Reports view shows it: the lots replaced and allocated, and the dates whose basis moved.
+    await openTab(page, "Reports");
     await page.locator("#report-year").selectOption("2025");
     await page.locator("#reports-refresh").click();
     const entry = page.locator(`#report-audit-trail .audit-entry[data-event="${opening}"]`);
@@ -154,6 +157,7 @@ test("a 2025 opening allocation is entered with its lots, one is chosen, and the
     // allocation replaces and what it keeps (ADR 0041 §5, ADR 0052).
     const [walletStatus] = await api(page, "POST", "/api/tax-accounts", { name: "Wallet", kind: "self_custody" });
     expect(walletStatus).toBe(201);
+    await openTab(page, "Events");
     await page.locator("#events-refresh").click();
     await page.locator("#event-kind").selectOption("opening_allocation_2025");
     await page.locator("#event-account").selectOption({ label: "Wallet" });
