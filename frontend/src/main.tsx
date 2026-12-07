@@ -75,12 +75,16 @@ function Views({ session }: { session: string }) {
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
-    // Arrow keys move between tabs, as in the WAI-ARIA tabs pattern.
-    const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
-    if (step === 0) return;
-    event.preventDefault();
+    // Arrow keys move between tabs, Home and End to the first and last, as in the WAI-ARIA tabs pattern.
     const i = TABS.findIndex((t) => t.id === active);
-    const next = TABS[(i + step + TABS.length) % TABS.length].id;
+    let to: number;
+    if (event.key === "ArrowRight") to = (i + 1) % TABS.length;
+    else if (event.key === "ArrowLeft") to = (i - 1 + TABS.length) % TABS.length;
+    else if (event.key === "Home") to = 0;
+    else if (event.key === "End") to = TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const next = TABS[to].id;
     open(next);
     document.getElementById(`tab-${next}`)?.focus();
   }

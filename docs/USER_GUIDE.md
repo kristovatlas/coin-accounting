@@ -6,7 +6,7 @@ Each section says what to do, **what you should see**, and **what would be wrong
 
 ## The screen
 
-At the top are the connection status ("Connected to Bitcoin Core (main)." or "Offline mode:" with the reasons) and **Quit**. Below them is a row of tabs, one per view: **Holdings**, **Import**, **Events**, **Graph** (the transaction graph), **Coin tracing**, **Sell planner**, **Reports** and **Prices**. Click a tab to show its view; the arrow keys move between tabs too. Switching tabs keeps what you typed and lets running jobs carry on, and the app remembers the open tab when you reload. Most views load once and have their own **Refresh** button. After a change in one view, press Refresh in another to see its effect there. **Import** has no Refresh: after adding an exchange under Events, reload the browser tab (the session survives a reload) to see it in Import's Owner list.
+At the top are the connection status ("Connected to Bitcoin Core (main)." or "Offline mode:" with the reasons) and **Quit**. Below them is a row of tabs, one per view: **Holdings**, **Import**, **Events**, **Graph** (the transaction graph), **Coin tracing**, **Sell planner**, **Reports** and **Prices**. Click a tab to show its view; the arrow keys move between tabs too (Home and End go to the first and last). Switching tabs keeps what you typed and lets running jobs carry on, and the app remembers the open tab when you reload. Most views load once and have their own **Refresh** button. After a change in one view, press Refresh in another to see its effect there. **Import** has no Refresh: after adding an exchange under Events, reload the browser tab (the session survives a reload) to see it in Import's Owner list.
 
 A few terms used throughout:
 

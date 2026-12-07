@@ -193,7 +193,6 @@ test("a stale choice of lots is warned about on every report, before its figures
       (ids) =>
         ids.map((id) => {
           const section = document.getElementById(id);
-          await openTab(page, "Reports");
           const warning = section?.querySelector(".report-stale");
           const figures = section?.querySelector("table, ol.audit-trail");
           if (!warning || !figures) return null;

@@ -701,6 +701,8 @@ function OutputPanel(props: {
 export function Graph({ session }: { session: string }) {
   const container = useRef<HTMLDivElement | null>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
+  // Set when the elements changed while the canvas had no size (its tab hidden): fit once it has one.
+  const fitPending = useRef(false);
   const [graph, setGraph] = useState<GraphModel>(emptyGraph);
   const [selected, setSelected] = useState<string | null>(null);
   // The co-spend answer of the transaction just opened, for its panel to take once instead of reading it
@@ -746,7 +748,16 @@ export function Graph({ session }: { session: string }) {
       if (event.target === cy) select(null);
     });
     cyRef.current = cy;
+    // Cytoscape resizes its own canvas when the container's size changes; the fit is the view's.
+    const observer = new ResizeObserver(() => {
+      if (fitPending.current && cy.width() > 0 && cy.height() > 0) {
+        fitPending.current = false;
+        cy.fit(undefined, 30);
+      }
+    });
+    observer.observe(container.current);
     return () => {
+      observer.disconnect();
       cy.destroy();
       cyRef.current = null;
     };
@@ -786,7 +797,8 @@ export function Graph({ session }: { session: string }) {
         })),
       ]);
     });
-    cy.fit(undefined, 30);
+    if (cy.width() > 0 && cy.height() > 0) cy.fit(undefined, 30);
+    else fitPending.current = true;
   }, [graph]);
 
   useEffect(() => {

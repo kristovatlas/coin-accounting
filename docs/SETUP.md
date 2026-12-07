@@ -183,7 +183,7 @@ Later starts are the same command without `--confirm-encrypted-volume`. Open the
 
 The top of the page then says either **"Connected to Bitcoin Core (main)."** or **"Offline mode:"** followed by the reasons. The first time, the database is tied to the node's chain (mainnet, testnet, …); after that, a node on another chain means offline mode.
 
-The app's screens are all on one page, in this order: Holdings, Events, Transaction graph, Sell planner, Import, Coin tracing, Reports and Prices. On the first run there is nothing to show yet. The one choice to make is under **Prices**: how the app should reach the price sources (next section). [`USER_GUIDE.md`](USER_GUIDE.md) covers the rest.
+The app's screens are tabs below the header, in this order: Holdings, Import, Events, Graph, Coin tracing, Sell planner, Reports and Prices. On the first run there is nothing to show yet. The one choice to make is on the **Prices** tab: how the app should reach the price sources (next section). [`USER_GUIDE.md`](USER_GUIDE.md) covers the rest.
 
 **Browser privacy.** Browser extensions can read the app's pages (T-111), so use a clean browser profile with extensions disabled, or a private window. Your browser may also keep copies of pages on plain disk (session restore, caches; R-5); a private window keeps fewer. `make run` opens your default browser. To use another profile or a private window, start the app with `--no-browser` instead, from the repository's top directory:
 

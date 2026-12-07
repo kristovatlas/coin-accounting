@@ -61,6 +61,13 @@ test("the views are tabs: one shown at a time, each kept mounted, the open tab r
     await shown("Prices");
     await page.keyboard.press("ArrowRight");
     await shown("Holdings");
+    // Home and End go to the first and the last tab.
+    await page.keyboard.press("End");
+    await shown("Prices");
+    await expect(page.getByRole("tab", { name: "Prices" })).toBeFocused();
+    await page.keyboard.press("Home");
+    await shown("Holdings");
+    await expect(page.getByRole("tab", { name: "Holdings" })).toBeFocused();
 
     // A reload keeps the open tab (sessionStorage) and leaves the address without a hash (T-110).
     await openTab(page, "Coin tracing");

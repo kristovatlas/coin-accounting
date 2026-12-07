@@ -163,7 +163,6 @@ test("a coin-traced wallet's opening allocation replaces its drawn coins' lots a
     // 8. The holdings: the allocated lot on each drawn coin ($50.00 each), the purchase's on the linked one.
     const [holdingsStatus, holdingsBody] = await api(page, "GET", "/api/reports/holdings?as_of=2025-12-31");
     expect(holdingsStatus).toBe(200);
-    await openTab(page, "Events");
     const held = holdingsBody as { blocked?: unknown; coins: { outpoint: string; lot: string; sats: number; basis: string }[] };
     expect(held.blocked).toBeUndefined();
     expect(held.coins).toHaveLength(100);
