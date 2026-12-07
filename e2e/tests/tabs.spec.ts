@@ -55,6 +55,10 @@ test("the views are tabs: one shown at a time, each kept mounted, the open tab r
     await page.keyboard.press("ArrowRight");
     await shown("Graph");
     await expect(page.getByRole("tab", { name: "Graph" })).toBeFocused();
+    // The graph was created while its tab was hidden (0x0): once shown, its canvas takes the panel's size.
+    await expect
+      .poll(() => page.locator("#graph canvas").first().evaluate((c) => (c as HTMLCanvasElement).width))
+      .toBeGreaterThan(0);
     await openTab(page, "Holdings");
     await page.getByRole("tab", { name: "Holdings" }).focus();
     await page.keyboard.press("ArrowLeft");

@@ -748,8 +748,10 @@ export function Graph({ session }: { session: string }) {
       if (event.target === cy) select(null);
     });
     cyRef.current = cy;
-    // Cytoscape resizes its own canvas when the container's size changes; the fit is the view's.
+    // Cytoscape's own resize handler is debounced (100 ms), so its cached size can still be the hidden
+    // panel's 0x0 here: resize first (a documented core call), then fit if a change waited for a size.
     const observer = new ResizeObserver(() => {
+      cy.resize();
       if (fitPending.current && cy.width() > 0 && cy.height() > 0) {
         fitPending.current = false;
         cy.fit(undefined, 30);
