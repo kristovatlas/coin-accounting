@@ -360,7 +360,8 @@ def test_the_input_hash_covers_a_received_coins_block_adr0041(other: UncheckedCo
 
 
 def test_the_input_hash_covers_an_unchecked_wallet_adr0041() -> None:
-    """Which traced wallets the mempool pass couldn't check is part of the input (T-503), in any order."""
+    """Which traced wallets the mempool pass couldn't check, or the chain sync hasn't scanned, is part of
+    the input (T-503), in any order."""
 
     def hashed(*u: UncheckedWallet) -> str:
         return service.input_hash(_run(unchecked=u))
@@ -368,6 +369,11 @@ def test_the_input_hash_covers_an_unchecked_wallet_adr0041() -> None:
     one, two = UncheckedWallet(2), UncheckedWallet(3)
     assert len({hashed(), hashed(one), hashed(two), hashed(one, two)}) == 4
     assert hashed(one, two) == hashed(two, one)
+    # and why: a wallet's unscanned script (ADR 0048, format 10) isn't its unchecked mempool, and a run
+    # holding both reasons for one account is a third input (#518)
+    scan = UncheckedWallet(2, "scan_incomplete")
+    assert len({hashed(one), hashed(scan), hashed(one, scan)}) == 3
+    assert hashed(one, scan) == hashed(scan, one)
 
 
 def test_the_input_hash_sorts_blocks_that_differ_only_in_a_missing_other_event() -> None:
