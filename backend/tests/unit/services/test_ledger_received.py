@@ -17,7 +17,7 @@ from coinacct.chain.mempool import MempoolView, PendingActivity
 from coinacct.domain.chain import Outpoint, Tx, TxIn, TxOut
 from coinacct.services import ledger as ledger_module
 from coinacct.services.imports import ImportRefused
-from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet
+from coinacct.services.ledger import Ledger, Run, Unchecked, UncheckedCoin, UncheckedWallet, run_upto
 from coinacct.storage import accounts as ac
 from coinacct.storage import block_times
 from coinacct.storage import chain_cache as cc
@@ -26,7 +26,7 @@ from coinacct.storage import tracing as tr
 from coinacct.storage.chain_state import Tip, record_chain
 from coinacct.storage.datadir import open_data_dir
 from coinacct.storage.db import open_db, open_reader
-from coinacct.tax.engine import ChainPlace, Received, UnknownBasis, Untraced
+from coinacct.tax.engine import ChainPlace, CoinLot, Received, UnknownBasis, Untraced
 from tests.unit.services.test_ledger import (
     AT,
     KEYHASH,
@@ -161,6 +161,41 @@ def test_a_spend_of_a_coin_that_drew_from_the_pool_is_traced_adr0041(
     assert run.blocking == ()
     assert [a.lot for a in run.result.allocations] == [str(buy)]
     assert coin == f"{h(50)}:0"
+
+
+def test_holdings_as_of_a_date_take_a_received_coins_draws_from_its_block_466(
+    db: tuple[sqlite3.Connection, Ledger], chain: Chain
+) -> None:
+    """`run_upto`, which the holdings report runs: a cut-off before the coin's block leaves it out, with no
+    draws; from its block's date on, it has drawn the pool's lot; once a spend of it has run, the lot holds
+    what the spend left (the coin's 1,000 sats less the 600 spent and the 10-sat fee: the change's 390 on
+    its coin, with the pool's other 4,000, in the same lot)."""
+    conn, ledger = db
+    tr.set_tracking_start(conn, chain.wallet, START, at=AT)
+    buy = pool(chain)
+    coin = receive(chain, sats=1_000)
+    chain.spend(prevout=Outpoint(h(50), 0))
+    run = ledger.run()
+    assert run.blocking == ()
+    before = run_upto(run, ARRIVED.date() - timedelta(days=1))
+    assert (received(run)[0].on, before.draws, before.coins) == (ARRIVED.date(), (), ())
+    assert [(lot.id, lot.sats) for lot in before.holdings] == [(str(buy), 5_000)]
+    drawn = [(f"rx{coin}", str(buy), 1_000)]
+    day = timedelta(days=1)
+    # from the coin's block until the day before the spend: drawn onto the coin, all still held
+    for as_of in (ARRIVED.date(), ARRIVED.date() + day, SPENT.date() - day):
+        held = run_upto(run, as_of)
+        assert [(d.received, d.lot, d.sats) for d in held.draws] == drawn, as_of
+        assert held.coins == (CoinLot(coin, str(buy), 1_000),), as_of
+        assert [(lot.id, lot.sats) for lot in held.holdings] == [(str(buy), 5_000)], as_of
+    # from the spend's date on: the draw stays recorded, the change holds 390 on the same lot, with
+    # the pool's other 4,000
+    for as_of in (SPENT.date(), SPENT.date() + day):
+        after = run_upto(run, as_of)
+        assert [(d.received, d.lot, d.sats) for d in after.draws] == drawn, as_of
+        assert after.coins == (CoinLot(f"{h(2)}:1", str(buy), 390),), as_of
+        assert [(lot.id, lot.sats) for lot in after.holdings] == [(str(buy), 4_390)], as_of
+        assert (after.holdings, after.coins) == (run.result.holdings, run.result.coins), as_of
 
 
 def test_coins_the_wallet_doesnt_receive_from_outside_arent_passed_adr0041(
